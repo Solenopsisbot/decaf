@@ -984,16 +984,19 @@ public class ModClassLoader extends URLClassLoader {
                                         }
                                         if (siteOffset == tagMapping && coe instanceof InvokeInstruction call) {
                                             emitCodecMapping(cob, call, null, "tagMapping");
+                                            sandbox.emitParentResultCheck(cob, call);
                                             return;
                                         }
                                         if (coe instanceof InvokeInstruction call && !floats.isEmpty()
                                                 && floats.contains(siteOffset)) {
                                             emitFloatOptional(cob, call);
+                                            sandbox.emitParentResultCheck(cob, call);
                                             return;
                                         }
                                         if (pair != null && siteOffset == pair.mapping
                                                 && pair.left >= 0 && pair.right >= 0 && coe instanceof InvokeInstruction call) {
                                             emitCodecMapping(cob, call, pair, "pairListMapping");
+                                            sandbox.emitParentResultCheck(cob, call);
                                             return;
                                         }
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
@@ -1840,7 +1843,7 @@ public class ModClassLoader extends URLClassLoader {
                 || !map.name().equalsString("xmap") || !map.type().equalsString(Placeholders.MAP_SIG)) return -1;
         for (var call : List.of(either, map)) {
             if (!call.isInterface() || !call.owner().asInternalName().equals("com/mojang/serialization/Codec")
-                    || needsCustomRewrite(call) || sandbox.fastNeeds(call) || sandbox.needsInvoke(call)
+                    || needsCustomRewrite(call) || sandbox.fastNeeds(call) || sandbox.needsPolicyInvoke(call)
                     || fullFields.routedOwner(call) != null || definesItself(call.owner().asInternalName())
                     || tweakPlan(caller, call) != null) return -1;
         }
@@ -1932,7 +1935,7 @@ public class ModClassLoader extends URLClassLoader {
                 continue;
             for (var op : tail) {
                 if (needsCustomRewrite(op) || tweakPlan(caller, op) != null) return Set.of();
-                if (op instanceof InvokeInstruction call && (sandbox.needsInvoke(call) || sandbox.fastNeeds(call)
+                if (op instanceof InvokeInstruction call && (sandbox.needsPolicyInvoke(call) || sandbox.fastNeeds(call)
                         || fullFields.routedOwner(call) != null)) {
                     return Set.of();
                 }
@@ -2126,7 +2129,7 @@ public class ModClassLoader extends URLClassLoader {
             return null;
         }
         for (var i : ins) {
-            if (i instanceof InvokeInstruction call && (needsCustomRewrite(call) || sandbox.needsInvoke(call)
+            if (i instanceof InvokeInstruction call && (needsCustomRewrite(call) || sandbox.needsPolicyInvoke(call)
                     || sandbox.fastNeeds(call) || fullFields.routedOwner(call) != null
                     || definesItself(call.owner().asInternalName()) || tweakPlan(self, call) != null)) return null;
         }
@@ -2190,6 +2193,13 @@ public class ModClassLoader extends URLClassLoader {
 
     private void rewriteOrdinary(CodeBuilder cob, CodeElement coe, String source, int siteOffset,
             Rewrite.Pass sandboxPass, String enumTargets) {
+        if (coe instanceof InvokeInstruction call && fullFields != null
+                && !sandbox.needsPolicyInvoke(call) && !sandbox.fastNeeds(call)
+                && fullFields.routedOwner(call) == null
+                && listRegistration(cob, call, source)) {
+            sandbox.emitParentResultCheck(cob, call);
+            return;
+        }
         if (sandbox.rewrite(cob, coe, sandboxPass)) return;
         if (coe instanceof InvokeInstruction call && fullFields != null) {
             String symbolic = fullFields.routedOwner(call);

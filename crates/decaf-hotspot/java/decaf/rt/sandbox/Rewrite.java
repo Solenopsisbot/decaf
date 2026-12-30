@@ -56,11 +56,8 @@ public final class Rewrite {
     private static final ClassDesc BRIDGE = ClassDesc.of("decaf.rt.Bridge");
     private static final ClassDesc MOD_THREADS = ClassDesc.of("decaf.rt.sandbox.ModThreads");
     private static final ClassDesc REAL_LOADS = ClassDesc.of("decaf.rt.sandbox.RealLoads");
-    private static final ClassDesc CD_STREAM = ClassDesc.of("java.util.stream.Stream");
     private static final MethodTypeDesc CHECK_STRING = MethodTypeDesc.of(CD_String, CD_String);
-    private static final MethodTypeDesc CHECK_PARENT_OBJECT = MethodTypeDesc.of(CD_Object, CD_Object);
     private static final MethodTypeDesc CHECK_PARENT_VALUE = MethodTypeDesc.of(CD_void, CD_Object);
-    private static final MethodTypeDesc CHECK_PARENT_STREAM = MethodTypeDesc.of(CD_STREAM, CD_STREAM);
     private static final ClassDesc OBJECTS = CD_Object.arrayType();
     private static final ClassDesc FORMAT_CALL = ClassDesc.of("decaf.rt.sandbox.ModThreads$FormatCall");
     private static final MethodTypeDesc ON_CONSTRUCT = MethodTypeDesc.of(
@@ -939,16 +936,21 @@ public final class Rewrite {
         return RealLoads.passReturnCheckKind(owner, i.type().stringValue());
     }
 
+    /**
+     * Emit the post-return {@code RealLoads} observer for an {@code Action.PASS} call that was
+     * rewritten by a caller-side helper (e.g. {@code ModClassLoader}'s DFU codec wrappers).
+     */
+    public void emitParentResultCheck(CodeBuilder code, InvokeInstruction i) {
+        int kind = checkedParentResult(i);
+        if (kind != RealLoads.PASS_NONE) emitParentResultCheck(code, kind);
+    }
+
     private static void emitParentResultCheck(CodeBuilder code, int kind) {
         switch (kind) {
-            case RealLoads.PASS_OBJECT ->
-                    code.invokestatic(REAL_LOADS, "checkParentObject", CHECK_PARENT_OBJECT);
-            case RealLoads.PASS_VALUE ->
-                    code.dup().invokestatic(REAL_LOADS, "checkParentValue", CHECK_PARENT_VALUE);
-            case RealLoads.PASS_WATCHED_VALUE ->
-                    code.dup().invokestatic(REAL_LOADS, "checkParentWatchedValue", CHECK_PARENT_VALUE);
-            case RealLoads.PASS_STREAM ->
-                    code.invokestatic(REAL_LOADS, "checkParentStream", CHECK_PARENT_STREAM);
+            case RealLoads.PASS_UNWATCHED ->
+                    code.dup().invokestatic(REAL_LOADS, "checkParentUnwatched", CHECK_PARENT_VALUE);
+            case RealLoads.PASS_WATCHED ->
+                    code.dup().invokestatic(REAL_LOADS, "checkParentWatched", CHECK_PARENT_VALUE);
             default -> {}
         }
     }

@@ -10,6 +10,7 @@ import java.lang.invoke.CallSite;
 import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandleInfo;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.invoke.MutableCallSite;
 import java.lang.invoke.VarHandle;
@@ -46,6 +47,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.Spliterator;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.BaseStream;
 import java.util.stream.Stream;
 
 /**
@@ -164,7 +166,19 @@ public final class RealLoads {
                 && m.getReturnType() == void.class;
     }
 
+    /** NB3: cache verified EnvType shape per exact Class to avoid repeated reflection allocations. */
+    private static final ClassValue<Boolean> STRICT_ENV_TYPE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> cls) {
+            return computeStrictEnvType(cls);
+        }
+    };
+
     private static boolean isStrictEnvType(Class<?> cls) {
+        return STRICT_ENV_TYPE.get(cls);
+    }
+
+    private static boolean computeStrictEnvType(Class<?> cls) {
         if (!cls.isEnum() || !Modifier.isFinal(cls.getModifiers())) return false;
         Object[] cs = cls.getEnumConstants();
         if (cs == null || cs.length != 2) return false;
@@ -334,13 +348,22 @@ public final class RealLoads {
 
     /** Return-check modes emitted by {@link Rewrite} after {@code Action.PASS} JDK/library calls. */
     static final int PASS_NONE = 0;
-    static final int PASS_OBJECT = 1;
-    static final int PASS_VALUE = 2;
-    static final int PASS_WATCHED_VALUE = 3;
-    static final int PASS_STREAM = 4;
+    static final int PASS_UNWATCHED = 1;
+    static final int PASS_WATCHED = 2;
 
     private static final int MAX_INSPECT_DEPTH = 4;
     private static final int MAX_INSPECT_ELEMENTS = 4096;
+
+    /**
+     * Exact boot-loaded {@code public final} nominal-descriptor classes whose fields hold only
+     * descriptor strings/primitives/nominal {@code ClassDesc}s (never a {@code Class<?>} or
+     * arbitrary {@code Object}); resolving them still goes through {@code Policy} {@code Action.GUARD}.
+     */
+    private static final Set<String> JDK_NOMINAL_DESC_CLASSES = Set.of(
+            "jdk.internal.constant.ClassOrInterfaceDescImpl",
+            "jdk.internal.constant.PrimitiveClassDescImpl",
+            "jdk.internal.constant.ArrayClassDescImpl",
+            "jdk.internal.constant.MethodTypeDescImpl");
 
     /** Exact boot-loaded JDK {@code AnnotatedType} classes whose {@code getType()} reads a final field. */
     private static final Set<String> JDK_ANNOTATED_TYPE_CLASSES = Set.of(
@@ -391,89 +414,92 @@ public final class RealLoads {
                 || value instanceof MethodHandleInfo
                 || value instanceof CallSite
                 || value instanceof Collection<?>
+                || value instanceof Iterable<?>
                 || value instanceof Map<?, ?>
                 || value instanceof Map.Entry<?, ?>
-                || value instanceof Stream<?>
+                || value instanceof BaseStream<?, ?>
                 || value instanceof Iterator<?>
                 || value instanceof Spliterator<?>
                 || value instanceof Enumeration<?>;
     }
 
     /**
-     * F1: whether a {@code Boundary.Site} static return type can carry or embed a {@code Class} or
-     * non-inert parent object. Every non-primitive, non-leaf-value return type is checked at the
-     * single {@code Site.publicCallSite()} exit point.
+     * Exact runtime check for the leaf-inert set of boot-loaded {@code public final} JDK classes
+     * proven unable to carry a {@code Class} or arbitrary {@code Object}. Matches
+     * {@link #isLeafInertDescriptor(String)} one-for-one.
      */
-    static boolean canCarryClassReturnType(Class<?> returnType) {
-        if (returnType == null || returnType == void.class || returnType.isPrimitive()) return false;
-        if (returnType == String.class || returnType == String[].class
-                || returnType == Integer.class || returnType == Long.class
-                || returnType == Boolean.class || returnType == Double.class
-                || returnType == Float.class || returnType == Byte.class
-                || returnType == Short.class || returnType == Character.class
-                || returnType == Void.class
-                || returnType == StringBuilder.class || returnType == StringBuffer.class) {
-            return false;
-        }
-        Class<?> elem = returnType;
-        while (elem.isArray()) elem = elem.getComponentType();
-        return !elem.isPrimitive();
+    private static boolean isLeafInertBootClass(Class<?> rt) {
+        return rt == String.class
+                || rt == Integer.class || rt == Long.class
+                || rt == Boolean.class || rt == Double.class
+                || rt == Float.class || rt == Byte.class
+                || rt == Short.class || rt == Character.class
+                || rt == Void.class
+                || rt == StringBuilder.class || rt == StringBuffer.class;
+    }
+
+    private static boolean isLeafInertDescriptor(String desc) {
+        return switch (desc) {
+            case "Ljava/lang/String;",
+                    "Ljava/lang/Integer;",
+                    "Ljava/lang/Long;",
+                    "Ljava/lang/Boolean;",
+                    "Ljava/lang/Double;",
+                    "Ljava/lang/Float;",
+                    "Ljava/lang/Byte;",
+                    "Ljava/lang/Short;",
+                    "Ljava/lang/Character;",
+                    "Ljava/lang/Void;",
+                    "Ljava/lang/StringBuilder;",
+                    "Ljava/lang/StringBuffer;" -> true;
+            default -> false;
+        };
     }
 
     /**
-     * F1: return-check mode for an {@code Action.PASS} call on a trusted JDK or library owner
-     * ({@code Policy.trusted(owner)}), decided purely from the owner and static return descriptor.
+     * B1 single rule: returns {@code false} ONLY when the declared return descriptor is proven
+     * unable to carry a {@code Class} or non-inert parent object ({@code void}, primitives,
+     * primitive arrays, {@code String}, {@code String[]}, boxed primitives, {@code Void},
+     * {@code StringBuilder}, {@code StringBuffer}). Every other declared return descriptor —
+     * including {@code Object}, every interface, every reference array, and every concrete
+     * container or library type — returns {@code true} and must be inspected.
+     */
+    static boolean canCarryClassReturnDescriptor(String retDesc) {
+        if (retDesc == null || retDesc.isEmpty()) return true;
+        char c0 = retDesc.charAt(0);
+        if (c0 != 'L' && c0 != '[') return false;
+        if (c0 == '[') {
+            if (retDesc.equals("[Ljava/lang/String;")) return false;
+            int elemStart = 1;
+            while (elemStart < retDesc.length() && retDesc.charAt(elemStart) == '[') elemStart++;
+            return elemStart >= retDesc.length() || retDesc.charAt(elemStart) == 'L';
+        }
+        return !isLeafInertDescriptor(retDesc);
+    }
+
+    /**
+     * B1 single rule at {@code Boundary.Site}: delegates directly to
+     * {@link #canCarryClassReturnDescriptor(String)}.
+     */
+    static boolean canCarryClassReturnType(Class<?> returnType) {
+        return returnType != null && canCarryClassReturnDescriptor(returnType.descriptorString());
+    }
+
+    /**
+     * B1 single rule at {@code Rewrite}: skip inspection ONLY when
+     * {@link #canCarryClassReturnDescriptor(String)} proves the declared return descriptor is
+     * leaf-inert. Check {@link #watchedContainerOwner(String)} first so watched owners (including
+     * polymorphic {@code MethodHandle#invoke}/{@code invokeExact}, {@code VarHandle}, reflection,
+     * and non-JDK libraries) can never be downgraded; every watched non-inert return gets the full
+     * {@link #PASS_WATCHED} check (value kind plus containers).
      */
     static int passReturnCheckKind(String owner, String descriptor) {
         int close = descriptor.lastIndexOf(')');
         if (close < 0 || close + 1 >= descriptor.length()) return PASS_NONE;
         String ret = descriptor.substring(close + 1);
-        char c0 = ret.charAt(0);
-        if (c0 != 'L' && c0 != '[') return PASS_NONE;
-        if (ret.equals("Ljava/lang/Object;")) {
-            return watchedContainerOwner(owner) ? PASS_WATCHED_VALUE : PASS_OBJECT;
-        }
-        if (ret.equals("Ljava/lang/String;") || ret.equals("[Ljava/lang/String;")) return PASS_NONE;
-        int elemStart = 0;
-        while (elemStart < ret.length() && ret.charAt(elemStart) == '[') elemStart++;
-        if (elemStart >= ret.length() || ret.charAt(elemStart) != 'L') return PASS_NONE;
-        String elem = ret.substring(elemStart);
-        if (isClassCarryingDescriptor(elem)) return PASS_VALUE;
-        if (watchedContainerOwner(owner)) {
-            if (ret.equals("Ljava/util/stream/Stream;")) return PASS_STREAM;
-            if (isContainerDescriptor(elem)) return PASS_WATCHED_VALUE;
-        }
-        return PASS_NONE;
-    }
-
-    private static boolean isClassCarryingDescriptor(String elemDesc) {
-        return elemDesc.equals("Ljava/lang/Class;")
-                || elemDesc.equals("Ljava/lang/Object;")
-                || elemDesc.equals("Ljava/lang/Enum;")
-                || elemDesc.equals("Ljava/io/Serializable;")
-                || elemDesc.equals("Ljava/lang/annotation/Annotation;")
-                || elemDesc.equals("Ljava/lang/invoke/MethodType;")
-                || elemDesc.equals("Ljava/lang/invoke/MethodHandle;")
-                || elemDesc.equals("Ljava/lang/invoke/VarHandle;")
-                || elemDesc.equals("Ljava/lang/invoke/MethodHandleInfo;")
-                || elemDesc.equals("Ljava/lang/invoke/CallSite;")
-                || elemDesc.startsWith("Ljava/lang/invoke/TypeDescriptor")
-                || elemDesc.startsWith("Ljava/lang/reflect/")
-                || elemDesc.startsWith("Ljava/lang/constant/");
-    }
-
-    private static boolean isContainerDescriptor(String elemDesc) {
-        return elemDesc.equals("Ljava/util/Optional;")
-                || elemDesc.equals("Ljava/util/List;")
-                || elemDesc.equals("Ljava/util/Collection;")
-                || elemDesc.equals("Ljava/util/Set;")
-                || elemDesc.equals("Ljava/util/Iterable;")
-                || elemDesc.equals("Ljava/util/Map;")
-                || elemDesc.equals("Ljava/util/Map$Entry;")
-                || elemDesc.equals("Ljava/util/stream/Stream;")
-                || elemDesc.equals("Ljava/util/Iterator;")
-                || elemDesc.equals("Ljava/util/Spliterator;")
-                || elemDesc.equals("Ljava/util/Enumeration;");
+        if (!canCarryClassReturnDescriptor(ret)) return PASS_NONE;
+        if (watchedContainerOwner(owner)) return PASS_WATCHED;
+        return PASS_UNWATCHED;
     }
 
     private static boolean watchedContainerOwner(String owner) {
@@ -482,8 +508,15 @@ public final class RealLoads {
                 || owner.equals("java/lang/ClassLoader")
                 || owner.equals("java/lang/Module")
                 || owner.equals("java/lang/ModuleLayer")
+                || owner.equals("java/lang/Package")
                 || owner.equals("java/lang/StackWalker")
                 || owner.equals("java/lang/StackWalker$StackFrame")
+                || owner.equals("java/lang/StackFrameInfo")
+                || owner.equals("java/lang/ClassFrameInfo")
+                || owner.equals("java/util/ServiceLoader")
+                || owner.startsWith("java/util/ServiceLoader$")
+                || owner.equals("java/security/AccessController")
+                || owner.equals("java/util/logging/LogManager")
                 || owner.startsWith("java/lang/invoke/")
                 || owner.startsWith("java/lang/reflect/")
                 || owner.startsWith("java/lang/constant/")
@@ -495,62 +528,49 @@ public final class RealLoads {
     private static final byte BOOT_CONTAINER = 2;
     private static final byte BOOT_STREAM = 3;
 
-    /** Fast per-class classification for boot/platform JDK runtime classes returned to mod code. */
+    /**
+     * Fast per-exact-runtime-class classification for boot/platform JDK classes returned on
+     * non-watched {@code Action.PASS} calls. Fail closed: returns {@code BOOT_SAFE} ONLY for
+     * proven leaf-inert classes, primitive arrays, {@code String[]}, and exact nominal-descriptor
+     * boot classes; every unrecognised boot/platform class returns {@code BOOT_INSPECT}.
+     */
     private static final ClassValue<Byte> BOOT_KIND = new ClassValue<>() {
         @Override
         protected Byte computeValue(Class<?> cls) {
-            if (cls == Class.class || cls == Class[].class
-                    || cls == MethodType.class
-                    || MethodHandle.class.isAssignableFrom(cls)
-                    || VarHandle.class.isAssignableFrom(cls)
-                    || MethodHandleInfo.class.isAssignableFrom(cls)
-                    || CallSite.class.isAssignableFrom(cls)
-                    || java.lang.reflect.Member.class.isAssignableFrom(cls)
-                    || Parameter.class.isAssignableFrom(cls)
-                    || RecordComponent.class.isAssignableFrom(cls)
-                    || Type.class.isAssignableFrom(cls)
-                    || AnnotatedType.class.isAssignableFrom(cls)
-                    || Annotation.class.isAssignableFrom(cls)
-                    || Optional.class.isAssignableFrom(cls)) {
-                return BOOT_INSPECT;
+            if (Proxy.isProxyClass(cls) || cls.isHidden()) return BOOT_INSPECT;
+            if (isLeafInertBootClass(cls)) return BOOT_SAFE;
+            if (cls.isArray()) {
+                if (cls == String[].class) return BOOT_SAFE;
+                Class<?> elem = cls;
+                while (elem.isArray()) elem = elem.getComponentType();
+                return elem.isPrimitive() ? BOOT_SAFE : BOOT_INSPECT;
             }
-            if (Stream.class.isAssignableFrom(cls)
+            if (cls.getClassLoader() == null && JDK_NOMINAL_DESC_CLASSES.contains(cls.getName())) {
+                return BOOT_SAFE;
+            }
+            if (BaseStream.class.isAssignableFrom(cls)
                     || Iterator.class.isAssignableFrom(cls)
                     || Spliterator.class.isAssignableFrom(cls)
                     || Enumeration.class.isAssignableFrom(cls)) {
                 return BOOT_STREAM;
             }
-            if (cls.isArray()) {
-                Class<?> elem = cls;
-                while (elem.isArray()) elem = elem.getComponentType();
-                if (elem.isPrimitive() || elem == String.class || elem == StackTraceElement.class) {
-                    return BOOT_SAFE;
-                }
-                return BOOT_INSPECT;
-            }
             if (Collection.class.isAssignableFrom(cls) || Map.class.isAssignableFrom(cls)
                     || Map.Entry.class.isAssignableFrom(cls)) {
                 return BOOT_CONTAINER;
             }
-            return BOOT_SAFE;
+            return BOOT_INSPECT;
         }
     };
 
     /**
-     * F1 single exit-point filter for {@code Boundary.Site}: inspects any returned {@code Class},
-     * {@code Class[]}, {@code MethodType}, {@code MethodHandle}, {@code VarHandle}, {@code Enum},
-     * {@code java.lang.reflect.*} member/type, {@code Annotation}, {@code Optional}, pure JDK
-     * {@code Collection}/{@code Map}, {@code Stream}, or non-inert parent object. Fails closed
-     * ({@code EXACT_OUTSIDE}) if a returned container/array/stream/graph cannot be inspected cheaply.
+     * F1 single exit-point filter for {@code Boundary.Site}: inspects any returned value whose
+     * declared return type is not leaf-inert. Fails closed ({@code EXACT_OUTSIDE}) if a returned
+     * container, array, stream, iterable, reflective object, or unrecognised JDK object cannot be
+     * proven clean.
      */
     public static Object checkParentResult(decaf.rt.ModClassLoader mods, Class<?> expectedType, Object answer) {
         if (answer == null || decaf.rt.Placeholders.isPlaceholder(answer)) return answer;
-        Class<?> rt = answer.getClass();
-        if (rt == String.class || rt == Integer.class || rt == Long.class
-                || rt == Boolean.class || rt == Double.class || rt == Float.class
-                || rt == Byte.class || rt == Short.class || rt == Character.class) {
-            return answer;
-        }
+        if (isLeafInertBootClass(answer.getClass())) return answer;
         inspectValue(mods, answer, true, null, 0);
         return answer;
     }
@@ -560,55 +580,45 @@ public final class RealLoads {
         checkParentResult(mods, Object.class, answer);
     }
 
-    /** F1 {@code Rewrite} hook for {@code Action.PASS} calls returning {@code Object}. */
-    public static Object checkParentObject(Object answer) {
-        if (answer == null) return null;
+    /**
+     * B1 {@code Rewrite} hook for non-watched {@code Action.PASS} JDK calls with non-inert return
+     * descriptors (e.g. {@code List#get}, {@code Optional#get}, {@code Arrays#copyOf},
+     * {@code Stream#of}). Preserves exact reference identity ({@code dup} + {@code void}).
+     */
+    public static void checkParentUnwatched(Object answer) {
+        if (answer == null) return;
         Class<?> rt = answer.getClass();
-        if (rt == String.class || rt == Integer.class || rt == Long.class
-                || rt == Boolean.class || rt == Double.class || rt == Float.class
-                || rt == Byte.class || rt == Short.class || rt == Character.class) {
-            return answer;
-        }
-        if (decaf.rt.Placeholders.isPlaceholder(answer)) return answer;
+        if (isLeafInertBootClass(rt)) return;
+        if (decaf.rt.Placeholders.isPlaceholder(answer)) return;
         decaf.rt.ModClassLoader mods = activeModLoader();
         ClassLoader cl = rt.getClassLoader();
-        if (mods != null && cl == mods && !rt.isArray()) return answer;
+        if (mods != null && cl == mods && !rt.isArray() && !Proxy.isProxyClass(rt)) return;
         if (cl == null || cl == ClassLoader.getPlatformClassLoader()) {
             byte kind = BOOT_KIND.get(rt);
-            if (kind == BOOT_SAFE || kind == BOOT_CONTAINER || kind == BOOT_STREAM) return answer;
+            if (kind == BOOT_SAFE || kind == BOOT_CONTAINER || kind == BOOT_STREAM) return;
         }
         inspectValue(mods, answer, false, null, 0);
-        return answer;
     }
 
-    /** F1 {@code Rewrite} hook for {@code Action.PASS} calls returning typed Class-carrying values. */
-    public static void checkParentValue(Object answer) {
-        if (answer == null || decaf.rt.Placeholders.isPlaceholder(answer)) return;
-        inspectValue(activeModLoader(), answer, false, null, 0);
-    }
-
-    /** F1 {@code Rewrite} hook for watched {@code Action.PASS} container/parent-library returns. */
-    public static void checkParentWatchedValue(Object answer) {
-        if (answer == null || decaf.rt.Placeholders.isPlaceholder(answer)) return;
+    /**
+     * B1 {@code Rewrite} hook for watched {@code Action.PASS} calls (including polymorphic
+     * {@code MethodHandle#invoke}/{@code invokeExact}, {@code VarHandle}, reflection, and
+     * trusted non-JDK libraries) with non-inert return descriptors. Always runs the full check
+     * ({@code inspectContainers = true}) while preserving exact identity ({@code dup} + {@code void}).
+     */
+    public static void checkParentWatched(Object answer) {
+        if (answer == null) return;
+        Class<?> rt = answer.getClass();
+        if (isLeafInertBootClass(rt)) return;
+        if (decaf.rt.Placeholders.isPlaceholder(answer)) return;
         inspectValue(activeModLoader(), answer, true, null, 0);
-    }
-
-    /** F1 {@code Rewrite} hook for watched {@code Action.PASS} calls returning {@code Stream}. */
-    public static Stream<?> checkParentStream(Stream<?> stream) {
-        if (stream == null || decaf.rt.Placeholders.isPlaceholder(stream)) return stream;
-        inspectStream(activeModLoader(), stream);
-        return stream;
     }
 
     private static void inspectValue(decaf.rt.ModClassLoader mods,
             Object value, boolean inspectContainers, IdentityHashMap<Object, Boolean> seen, int depth) {
         if (value == null || decaf.rt.Placeholders.isPlaceholder(value)) return;
         Class<?> rt = value.getClass();
-        if (rt == String.class || rt == Integer.class || rt == Long.class
-                || rt == Boolean.class || rt == Double.class || rt == Float.class
-                || rt == Byte.class || rt == Short.class || rt == Character.class) {
-            return;
-        }
+        if (isLeafInertBootClass(rt)) return;
         if (depth > MAX_INSPECT_DEPTH) {
             sign(EXACT_OUTSIDE, "deeply nested result " + rt.getName());
             return;
@@ -628,7 +638,7 @@ public final class RealLoads {
         }
         if (rt.isArray()) {
             checkParentClass(mods, rt);
-            if (value instanceof Object[] arr && rt != String[].class && rt != StackTraceElement[].class) {
+            if (value instanceof Object[] arr && rt != String[].class) {
                 if (arr.length > MAX_INSPECT_ELEMENTS) {
                     sign(EXACT_OUTSIDE, "large array result " + rt.getName() + " length " + arr.length);
                     return;
@@ -734,6 +744,12 @@ public final class RealLoads {
             }
             return;
         }
+        if (rt == MethodHandles.Lookup.class) {
+            MethodHandles.Lookup lk = (MethodHandles.Lookup) value;
+            checkParentClass(mods, lk.lookupClass());
+            checkParentClass(mods, lk.previousLookupClass());
+            return;
+        }
         if (cl == null && rt.getName().equals("java.lang.invoke.InfoFromMemberName")) {
             MethodHandleInfo info = (MethodHandleInfo) value;
             checkParentClass(mods, info.getDeclaringClass());
@@ -809,7 +825,7 @@ public final class RealLoads {
         if (cl == null && rt.getName().equals("sun.reflect.generics.reflectiveObjects.TypeVariableImpl")) {
             // B2: never call TypeVariable#getBounds() eagerly — bounds are parsed lazily and may
             // throw TypeNotPresentException for absent optional dependencies; the mod's own call
-            // to getBounds() is already checked by Rewrite PASS_VALUE / Boundary.Site.
+            // to getBounds() is already checked by Rewrite PASS_WATCHED / Boundary.Site.
             if (seen == null) seen = new IdentityHashMap<>();
             if (seen.put(value, Boolean.TRUE) != null) return;
             var decl = ((TypeVariable<?>) value).getGenericDeclaration();
@@ -834,78 +850,91 @@ public final class RealLoads {
             }
             return;
         }
-        if (value instanceof Stream<?> || value instanceof Iterator<?>
+        String name = rt.getName();
+        if (cl == null && JDK_NOMINAL_DESC_CLASSES.contains(name)) {
+            return;
+        }
+        if (value instanceof BaseStream<?, ?> || value instanceof Iterator<?>
                 || value instanceof Spliterator<?> || value instanceof Enumeration<?>) {
             if (inspectContainers) inspectStream(mods, value);
             return;
         }
+        // B2: unrecognised boot/platform reflective objects fail closed on EVERY path,
+        // regardless of inspectContainers.
         if (value instanceof Type || value instanceof AnnotatedType || value instanceof Annotation
                 || value instanceof MethodHandleInfo || value instanceof CallSite) {
-            if (inspectContainers) {
-                sign(EXACT_OUTSIDE, "uninspectable JDK reflective result " + rt.getName());
-            }
-            return;
-        }
-        if (!inspectContainers) return;
-        String name = rt.getName();
-        if (cl == null && JDK_INDEXABLE_LISTS.contains(name)) {
-            List<?> list = (List<?>) value;
-            int size = list.size();
-            if (size > MAX_INSPECT_ELEMENTS) {
-                sign(EXACT_OUTSIDE, "large list result " + name + " size " + size);
-                return;
-            }
-            if (seen == null) seen = new IdentityHashMap<>();
-            if (seen.put(list, Boolean.TRUE) != null) return;
-            for (int i = 0; i < size; i++) {
-                inspectValue(mods, list.get(i), true, seen, depth + 1);
-            }
-            return;
-        }
-        if (cl == null && (name.equals("java.util.Collections$EmptySet")
-                || name.equals("java.util.Collections$EmptyMap"))) {
-            return;
-        }
-        if (cl == null && JDK_IMMUTABLE_SETS.contains(name)) {
-            Set<?> set = (Set<?>) value;
-            int size = set.size();
-            if (size > MAX_INSPECT_ELEMENTS) {
-                sign(EXACT_OUTSIDE, "large set result " + name + " size " + size);
-                return;
-            }
-            if (seen == null) seen = new IdentityHashMap<>();
-            if (seen.put(set, Boolean.TRUE) != null) return;
-            for (Object elem : set.toArray()) {
-                inspectValue(mods, elem, true, seen, depth + 1);
-            }
-            return;
-        }
-        if (cl == null && JDK_IMMUTABLE_MAPS.contains(name)) {
-            Map<?, ?> map = (Map<?, ?>) value;
-            int size = map.size();
-            if (size > MAX_INSPECT_ELEMENTS) {
-                sign(EXACT_OUTSIDE, "large map result " + name + " size " + size);
-                return;
-            }
-            if (seen == null) seen = new IdentityHashMap<>();
-            if (seen.put(map, Boolean.TRUE) != null) return;
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                inspectValue(mods, entry.getKey(), true, seen, depth + 1);
-                inspectValue(mods, entry.getValue(), true, seen, depth + 1);
-            }
-            return;
-        }
-        if (cl == null && JDK_PURE_MAP_ENTRIES.contains(name)) {
-            Map.Entry<?, ?> entry = (Map.Entry<?, ?>) value;
-            if (seen == null) seen = new IdentityHashMap<>();
-            if (seen.put(entry, Boolean.TRUE) != null) return;
-            inspectValue(mods, entry.getKey(), true, seen, depth + 1);
-            inspectValue(mods, entry.getValue(), true, seen, depth + 1);
+            sign(EXACT_OUTSIDE, "uninspectable JDK reflective result " + name);
             return;
         }
         if (value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof Map.Entry<?, ?>) {
+            if (!inspectContainers) return;
+            if (cl == null && JDK_INDEXABLE_LISTS.contains(name)) {
+                List<?> list = (List<?>) value;
+                int size = list.size();
+                if (size > MAX_INSPECT_ELEMENTS) {
+                    sign(EXACT_OUTSIDE, "large list result " + name + " size " + size);
+                    return;
+                }
+                if (seen == null) seen = new IdentityHashMap<>();
+                if (seen.put(list, Boolean.TRUE) != null) return;
+                for (int i = 0; i < size; i++) {
+                    inspectValue(mods, list.get(i), true, seen, depth + 1);
+                }
+                return;
+            }
+            if (cl == null && (name.equals("java.util.Collections$EmptySet")
+                    || name.equals("java.util.Collections$EmptyMap"))) {
+                return;
+            }
+            if (cl == null && JDK_IMMUTABLE_SETS.contains(name)) {
+                Set<?> set = (Set<?>) value;
+                int size = set.size();
+                if (size > MAX_INSPECT_ELEMENTS) {
+                    sign(EXACT_OUTSIDE, "large set result " + name + " size " + size);
+                    return;
+                }
+                if (seen == null) seen = new IdentityHashMap<>();
+                if (seen.put(set, Boolean.TRUE) != null) return;
+                for (Object elem : set.toArray()) {
+                    inspectValue(mods, elem, true, seen, depth + 1);
+                }
+                return;
+            }
+            if (cl == null && JDK_IMMUTABLE_MAPS.contains(name)) {
+                Map<?, ?> map = (Map<?, ?>) value;
+                int size = map.size();
+                if (size > MAX_INSPECT_ELEMENTS) {
+                    sign(EXACT_OUTSIDE, "large map result " + name + " size " + size);
+                    return;
+                }
+                if (seen == null) seen = new IdentityHashMap<>();
+                if (seen.put(map, Boolean.TRUE) != null) return;
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    inspectValue(mods, entry.getKey(), true, seen, depth + 1);
+                    inspectValue(mods, entry.getValue(), true, seen, depth + 1);
+                }
+                return;
+            }
+            if (cl == null && JDK_PURE_MAP_ENTRIES.contains(name)) {
+                Map.Entry<?, ?> entry = (Map.Entry<?, ?>) value;
+                if (seen == null) seen = new IdentityHashMap<>();
+                if (seen.put(entry, Boolean.TRUE) != null) return;
+                inspectValue(mods, entry.getKey(), true, seen, depth + 1);
+                inspectValue(mods, entry.getValue(), true, seen, depth + 1);
+                return;
+            }
             sign(EXACT_OUTSIDE, "uninspectable container result " + name);
+            return;
         }
+        // B2: non-Collection boot/platform Iterable fails closed unconditionally on every path.
+        if (value instanceof Iterable<?>) {
+            sign(EXACT_OUTSIDE, "uninspectable iterable result " + name);
+            return;
+        }
+        // B2 fail-closed default: any boot/platform runtime class not recognised above and not
+        // in the proven leaf-inert set marks the run not exact.
+        if (isLeafInertBootClass(rt)) return;
+        sign(EXACT_OUTSIDE, "unrecognised JDK result " + name);
     }
 
     /**

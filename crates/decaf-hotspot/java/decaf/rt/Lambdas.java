@@ -243,7 +243,10 @@ public final class Lambdas {
         }
     }
 
-    /** A verified direct, non-capturing Lists::newArrayList reference. */
+    /**
+     * A verified direct or sandbox-forwarded non-capturing {@code Lists::newArrayList} reference
+     * resolving to the parent Guava {@code Lists} class.
+     */
     private static boolean copiesSet(String name, MethodType factory, Object kind,
             Object[] original, MethodHandleInfo target) {
         return name.equals("apply") && "meta".equals(kind) && original.length == 3
@@ -255,6 +258,31 @@ public final class Lambdas {
                 && target.getMethodType().equals(MethodType.methodType(java.util.ArrayList.class, Iterable.class))
                 && original[0].equals(MethodType.methodType(Object.class, Object.class))
                 && original[2].equals(MethodType.methodType(java.util.List.class, java.util.Set.class));
+    }
+
+    private static boolean forwardedCopiesSet(MethodHandles.Lookup caller, String name,
+            MethodType factory, Object kind, Object[] original, String originalTarget) {
+        if (!"com/google/common/collect/Lists#newArrayList(Ljava/lang/Iterable;)Ljava/util/ArrayList;"
+                .equals(originalTarget)
+                || !name.equals("apply") || !"meta".equals(kind) || original.length != 3
+                || factory.parameterCount() != 0 || factory.returnType() != java.util.function.Function.class
+                || !original[0].equals(MethodType.methodType(Object.class, Object.class))
+                || !original[2].equals(MethodType.methodType(java.util.List.class, java.util.Set.class))) {
+            return false;
+        }
+        MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
+        if (info.getReferenceKind() != MethodHandleInfo.REF_invokeStatic
+                || info.getDeclaringClass() != caller.lookupClass()
+                || !info.getName().startsWith("$decaf$sandbox$")
+                || !info.getMethodType().equals(MethodType.methodType(java.util.ArrayList.class, Iterable.class))) {
+            return false;
+        }
+        try {
+            return Class.forName("com.google.common.collect.Lists", false, caller.lookupClass().getClassLoader())
+                    .getClassLoader() == Lambdas.class.getClassLoader();
+        } catch (ClassNotFoundException | LinkageError unavailable) {
+            return false;
+        }
     }
 
     static boolean copiesSet(Object callback) {
@@ -397,7 +425,9 @@ public final class Lambdas {
         Site site;
         if (!originalTarget.isEmpty()) {
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),
-                    originalTarget, null, null, fresh, false, false, null);
+                    originalTarget, null, null, fresh, false,
+                    forwardedCopiesSet(caller, name, factoryType, args[n - 1], original, originalTarget),
+                    null);
         } else {
             MethodHandleInfo info = caller.revealDirect((MethodHandle) original[1]);
             site = new Site(owners, source, siteIndex, factoryType.returnType().getName(),

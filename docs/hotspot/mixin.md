@@ -1430,14 +1430,18 @@ Five fail-closed rules determine when `exact_returns` ends (with no dependence o
    prefixes, snapshotted for initialization at `finish_open_watch` (so post-`open` `<clinit>` marks
    the run), and blocked on any mod or plugin access via `FabricClassLoader.lookUp`,
    `RealLoads.checkParentResult` at `Boundary.Site.publicCallSite()`, `Rewrite`'s post-call
-   `RealLoads.checkParent*` checks on `Action.PASS` class-carrying JDK/library calls, and
-   `FileStreams.jdkClass` for `Object#getClass()` / `Object::getClass`. `RealLoads` inspection is
-   strictly unobservable, non-throwing, and identity-preserving: no `Stream.peek` or iteration of
-   single-use objects; methods are invoked only on exact allowlisted boot/platform JDK classes
-   (reading allowlisted JDK lists by index, checking proxy interfaces via `Class#getInterfaces()`,
-   skipping lazy `TypeVariable`/`WildcardType` bounds); `VarHandle$VarHandleDesc` is refused in
-   `Policy`; and `VarHandle`/`MethodHandle` declaring classes are verified via
-   `describeConstable()` (failing closed when absent or uninspectable at watched boundaries). A
+   `RealLoads.checkParentWatched` / `checkParentUnwatched` hooks on every `Action.PASS` call whose
+   declared return descriptor is not leaf-inert (`RealLoads.canCarryClassReturnDescriptor` — the
+   single rule shared with `Boundary.Site`, giving every watched owner including polymorphic
+   `MethodHandle#invoke`/`invokeExact` the full check), and `FileStreams.jdkClass` for
+   `Object#getClass()` / `Object::getClass`. `RealLoads` inspection is strictly unobservable,
+   non-throwing, and identity-preserving: no `Stream.peek` or iteration of single-use objects;
+   methods are invoked only on exact allowlisted boot/platform JDK classes (reading allowlisted JDK
+   lists by index, checking proxy interfaces via `Class#getInterfaces()`, checking
+   `MethodHandles.Lookup` lookup classes, skipping lazy `TypeVariable`/`WildcardType` bounds);
+   `VarHandle$VarHandleDesc` is refused in `Policy`; `VarHandle`/`MethodHandle` declaring classes
+   are verified via `describeConstable()`; and any unrecognised boot/platform class, non-`Collection`
+   `Iterable`, or uninspectable watched value fails closed unconditionally. A
    process-wide taint latch prevents a later run in the same JVM from starting clean after an
    `Outside` class loaded.
 2. **Parent library targets and absent server classpath lookups:** when a selected Mixin (or a class

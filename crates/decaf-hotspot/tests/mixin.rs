@@ -24844,6 +24844,13 @@ public class B2V6 {
     public static void readFakeProxy() { sum += jdk.proxy1.$Proxy0.x; }
     public static void callFakeProxy() { sum += jdk.proxy1.$Proxy0.ping().length(); }
     public static void callFakeMHProxy() { sum += jdk.MHProxy1.Fake.ping(); }
+    public static void realJdkProxyModLoader() {
+        Runnable r = (Runnable) Proxy.newProxyInstance(
+            B2V6.class.getClassLoader(),
+            new Class<?>[]{ Runnable.class },
+            (p, m, a) -> null);
+        r.run();
+    }
     public static void realJdkProxy() {
         Runnable r = (Runnable) Proxy.newProxyInstance(
             B2V6.class.getClassLoader(),
@@ -24923,7 +24930,11 @@ public class B2V6 {
         "B2 classpath jdk/MHProxy1/Fake must end exact_returns at 1: {r3}"
     );
 
-    // 4. Negative twin: genuine JDK Proxy.newProxyInstance + static-method MHProxy stays exact.
+    // 4. Genuine JDK Proxy using org.objectweb.asm.Opcodes.class.getClassLoader():
+    //    Under bootstrap-jvm-9 Rule 2 (fail-closed default in RealLoads.inspectBootValue),
+    //    Class#getClassLoader() on parent-loaded Opcodes returns
+    //    jdk.internal.loader.ClassLoaders$AppClassLoader, which is not in the leaf-inert set and
+    //    marks exact_returns not exact at 1 while still running cleanly with zero failures.
     let jar4 = rt.jar(
         "b2v6-real.jar",
         json!({"schemaVersion":1,"id":"b2v6d","version":"1",
@@ -24934,8 +24945,38 @@ public class B2V6 {
     let r4 = rt.launch_with(&cwd, &[&jar4], "preLaunch,main,server", &extra, "");
     assert_eq!(r4["failed"], json!([]), "B2 real proxy must not fail: {r4}");
     assert_eq!(
-        r4["exact_returns"]["count"], 3,
-        "B2 genuine JDK Proxy + MHProxy must stay exact: {r4}"
+        r4["exact_returns"]["count"], 1,
+        "B2 org.objectweb.asm.Opcodes.class.getClassLoader() returns AppClassLoader (not leaf-inert), marking at 1: {r4}"
+    );
+    assert!(
+        r4["exact_returns"]["ended_by"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ClassLoaders$AppClassLoader"),
+        "B2 realJdkProxy ended_by must name ClassLoaders$AppClassLoader: {r4}"
+    );
+
+    // 5. Negative twin: genuine JDK Proxy.newProxyInstance on the mod loader stays exact.
+    let jar5 = rt.jar(
+        "b2v6-real-mod.jar",
+        json!({"schemaVersion":1,"id":"b2v6e","version":"1",
+               "entrypoints":{"preLaunch":["demo.B2V6::quiet","demo.B2V6::realJdkProxyModLoader","demo.B2V6::quiet"]}}),
+        &["demo/B2V6"],
+        Vec::new(),
+    );
+    let r5 = rt.launch_with(&cwd, &[&jar5], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r5["failed"],
+        json!([]),
+        "B2 mod-loader real proxy must not fail: {r5}"
+    );
+    assert_eq!(
+        r5["exact_returns"]["count"], 3,
+        "B2 genuine JDK Proxy on mod loader must stay exact: {r5}"
+    );
+    assert!(
+        r5["exact_returns"]["ended_by"].is_null(),
+        "B2 mod-loader real proxy ended_by must be null: {r5}"
     );
 }
 
@@ -26615,4 +26656,638 @@ public class B3V8 {
             "B3 {tag} must fail closed at 1: {r}"
         );
     }
+}
+
+/// B1 (review-bootstrap-jvm-8): single leaf-inert return-type rule across `Rewrite`,
+/// `Boundary.Site`, polymorphic `MethodHandle#invoke`/`invokeExact`, and watched `Action.PASS`
+/// calls (`VarHandle#get`, `Array#get`). Every non-inert supertype (`Cloneable`, `AutoCloseable`,
+/// `BaseStream`, `Comparable`, `Serializable`, `RandomAccess`, `SequencedCollection`,
+/// `java.lang.Iterable`, `Object[]`, concrete `ArrayList`/`HashMap`, `Object`) carrying a
+/// parent-path class (`com.google.gson.Gson` / `FieldNamingPolicy.IDENTITY`) or uninspectable
+/// watched container/stream MUST mark `exact_returns`; clean twins carrying only JDK or mod
+/// values stay exact.
+#[test]
+fn b1_v9_single_rule_supertypes_polymorphic_and_watched_pass() {
+    let work = work("bootstrap-v9-b1-supertypes");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let quiet_plug = plugin("", "return true;");
+    let extra = parent_library_jars(&rt.libs);
+    launch_main_fixture(&rt, &[], &[]);
+
+    // Compile boot-loaded carrier helper on -Xbootclasspath/a so the test can return already-loaded
+    // open_internal parent classes (Gson / FieldNamingPolicy) through watched handles without
+    // triggering ModClassLoader / FabricClassLoader.lookUp before the call site under test.
+    let boot_dir = work.0.join("boot");
+    fs::create_dir_all(&boot_dir).unwrap();
+    let boot_src = write(
+        &work.0.join("boot-src/bootprobe/CarrierV9.java"),
+        r#"package bootprobe;
+import java.io.Serializable;
+import java.util.*;
+import java.util.stream.BaseStream;
+import java.util.stream.Stream;
+public final class CarrierV9 {
+    private static Class<?> gsonClass() {
+        try {
+            return Class.forName("com.google.gson.Gson", false, ClassLoader.getSystemClassLoader());
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError(e);
+        }
+    }
+    private static Comparable<?> gsonEnum() {
+        try {
+            Class<?> c = Class.forName("com.google.gson.FieldNamingPolicy", false, ClassLoader.getSystemClassLoader());
+            return (Comparable<?>) c.getEnumConstants()[0];
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError(e);
+        }
+    }
+    private static ArrayList<Object> listWithGson() {
+        ArrayList<Object> l = new ArrayList<>();
+        l.add(gsonClass());
+        return l;
+    }
+
+    // Dirty carriers (each carries a real parent-path class from SystemClassLoader).
+    public static Cloneable dirtyCloneable() { return new Class<?>[]{ gsonClass() }; }
+    public static AutoCloseable dirtyAutoCloseable() { return Stream.of(gsonClass()); }
+    public static BaseStream<?, ?> dirtyBaseStream() { return Stream.of(gsonClass()); }
+    public static Comparable<?> dirtyComparable() { return gsonEnum(); }
+    public static Serializable dirtySerializable() { return listWithGson(); }
+    public static Serializable dirtySerializableUnmod() {
+        return (Serializable) Collections.unmodifiableList(listWithGson());
+    }
+    public static RandomAccess dirtyRandomAccess() { return listWithGson(); }
+    public static SequencedCollection<?> dirtySequencedCollection() { return listWithGson(); }
+    public static Iterable<?> dirtyIterable() { return listWithGson(); }
+    public static Object[] dirtyObjectArray() { return new Object[]{ listWithGson() }; }
+    public static ArrayList<?> dirtyArrayList() { return listWithGson(); }
+    public static HashMap<?, ?> dirtyHashMap() {
+        HashMap<String, Object> m = new HashMap<>();
+        m.put("g", gsonClass());
+        return m;
+    }
+    public static Object dirtyObject() { return listWithGson(); }
+    public static Object dirtyArrayHolder() { return new Object[]{ listWithGson() }; }
+
+    // Watched VarHandle field carrying a parent-path class behind a supertype field descriptor.
+    public static Cloneable VH_DIRTY_CLONEABLE = new Class<?>[]{ gsonClass() };
+    public static Cloneable VH_CLEAN_CLONEABLE = new String[]{ "ok" };
+
+    // Clean twins (only JDK boot classes/values; identical declared return types).
+    public static Cloneable cleanCloneable() { return new String[]{ "ok" }; }
+    public static Comparable<?> cleanComparable() { return "ok"; }
+    public static Serializable cleanSerializable() { return new ArrayList<>(List.of("ok")); }
+    public static RandomAccess cleanRandomAccess() { return new ArrayList<>(List.of("ok")); }
+    public static SequencedCollection<?> cleanSequencedCollection() { return new ArrayList<>(List.of("ok")); }
+    public static Iterable<?> cleanIterable() { return new ArrayList<>(List.of("ok")); }
+    public static Object[] cleanObjectArray() { return new Object[]{ "ok", Integer.valueOf(1) }; }
+    public static ArrayList<?> cleanArrayList() { return new ArrayList<>(List.of("ok")); }
+    public static Object cleanObject() { return new ArrayList<>(List.of("ok")); }
+    public static Object cleanArrayHolder() { return new Object[]{ new ArrayList<>(List.of("ok")) }; }
+    public static BaseStream<?, ?> cleanNullBaseStream() { return null; }
+}"#,
+    );
+    javac(&[], &[boot_src], &boot_dir);
+
+    let mut compile_extra = extra.clone();
+    compile_extra.push(boot_dir.clone());
+    rt.compile_with(
+        &[
+            ("demo/Plug.java", &quiet_plug),
+            (
+                "demo/B1V9.java",
+                r#"package demo;
+import bootprobe.CarrierV9;
+import java.io.Serializable;
+import java.lang.invoke.*;
+import java.lang.reflect.Array;
+import java.util.*;
+import java.util.stream.BaseStream;
+import java.util.stream.Stream;
+public class B1V9 {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+
+    public static final class ModCloseable implements AutoCloseable {
+        @Override public void close() {}
+    }
+    public static final class ModBean { public final int v = 7; }
+    public enum ModEnum { OK }
+
+    public static AutoCloseable makeModCloseable() { return new ModCloseable(); }
+    public static Comparable<?> makeModEnum() { return ModEnum.OK; }
+    public static Object[] makeModArray() { return new Object[]{ new ModBean(), "ok" }; }
+
+    private static MethodHandle findCarrier(String name, Class<?> ret) throws Exception {
+        return MethodHandles.publicLookup().findStatic(
+                CarrierV9.class, name, MethodType.methodType(ret));
+    }
+
+    // --- Polymorphic MethodHandle#invoke for all 11 supertypes ---
+    public static void invokeCloneable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyCloneable", Cloneable.class);
+        Cloneable v = (Cloneable) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeAutoCloseable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyAutoCloseable", AutoCloseable.class);
+        AutoCloseable v = (AutoCloseable) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeBaseStream() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyBaseStream", BaseStream.class);
+        BaseStream<?, ?> v = (BaseStream<?, ?>) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeComparable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyComparable", Comparable.class);
+        Comparable<?> v = (Comparable<?>) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeSerializable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtySerializable", Serializable.class);
+        Serializable v = (Serializable) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeSerializableUnmod() throws Throwable {
+        MethodHandle mh = findCarrier("dirtySerializableUnmod", Serializable.class);
+        Serializable v = (Serializable) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeRandomAccess() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyRandomAccess", RandomAccess.class);
+        RandomAccess v = (RandomAccess) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeSequencedCollection() throws Throwable {
+        MethodHandle mh = findCarrier("dirtySequencedCollection", SequencedCollection.class);
+        SequencedCollection<?> v = (SequencedCollection<?>) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeIterable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyIterable", Iterable.class);
+        Iterable<?> v = (Iterable<?>) mh.invoke();
+        if (v != null) sum += 1;
+    }
+    public static void invokeObjectArray() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyObjectArray", Object[].class);
+        Object[] v = (Object[]) mh.invoke();
+        if (v != null) sum += v.length;
+    }
+    public static void invokeArrayList() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyArrayList", ArrayList.class);
+        ArrayList<?> v = (ArrayList<?>) mh.invoke();
+        if (v != null) sum += v.size();
+    }
+    public static void invokeHashMap() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyHashMap", HashMap.class);
+        HashMap<?, ?> v = (HashMap<?, ?>) mh.invoke();
+        if (v != null) sum += v.size();
+    }
+    public static void invokeObject() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyObject", Object.class);
+        Object v = mh.invoke();
+        if (v != null) sum += 1;
+    }
+
+    // --- Polymorphic MethodHandle#invokeExact forms ---
+    public static void invokeExactCloneable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyCloneable", Cloneable.class);
+        Cloneable v = (Cloneable) mh.invokeExact();
+        if (v != null) sum += 1;
+    }
+    public static void invokeExactSerializable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtySerializable", Serializable.class);
+        Serializable v = (Serializable) mh.invokeExact();
+        if (v != null) sum += 1;
+    }
+    public static void invokeExactIterable() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyIterable", Iterable.class);
+        Iterable<?> v = (Iterable<?>) mh.invokeExact();
+        if (v != null) sum += 1;
+    }
+    public static void invokeExactArrayList() throws Throwable {
+        MethodHandle mh = findCarrier("dirtyArrayList", ArrayList.class);
+        ArrayList<?> v = (ArrayList<?>) mh.invokeExact();
+        if (v != null) sum += v.size();
+    }
+
+    // --- Watched Action.PASS calls (VarHandle#get with Cloneable descriptor, Array#get) ---
+    public static void watchedPassVarHandleCloneable() throws Throwable {
+        VarHandle vh = MethodHandles.publicLookup().findStaticVarHandle(
+                CarrierV9.class, "VH_DIRTY_CLONEABLE", Cloneable.class);
+        Cloneable v = (Cloneable) vh.get();
+        if (v != null) sum += 1;
+    }
+    public static void watchedPassArrayGet() {
+        Object holder = CarrierV9.dirtyArrayHolder();
+        Object v = Array.get(holder, 0);
+        if (v != null) sum += 1;
+    }
+
+    // --- Clean twins: same declared return types, carrying only JDK or mod classes ---
+    public static void cleanTwins() throws Throwable {
+        Cloneable c1 = (Cloneable) findCarrier("cleanCloneable", Cloneable.class).invoke();
+        Cloneable c2 = (Cloneable) findCarrier("cleanCloneable", Cloneable.class).invokeExact();
+        MethodHandle mhClose = MethodHandles.lookup().findStatic(
+                B1V9.class, "makeModCloseable", MethodType.methodType(AutoCloseable.class));
+        AutoCloseable ac = (AutoCloseable) mhClose.invoke();
+        BaseStream<?, ?> bsNull = (BaseStream<?, ?>) findCarrier("cleanNullBaseStream", BaseStream.class).invoke();
+        Stream<String> plainStream = Stream.of("ok");
+        Comparable<?> cmp1 = (Comparable<?>) findCarrier("cleanComparable", Comparable.class).invoke();
+        Comparable<?> cmp2 = (Comparable<?>) MethodHandles.lookup().findStatic(
+                B1V9.class, "makeModEnum", MethodType.methodType(Comparable.class)).invokeExact();
+        Serializable ser = (Serializable) findCarrier("cleanSerializable", Serializable.class).invokeExact();
+        RandomAccess ra = (RandomAccess) findCarrier("cleanRandomAccess", RandomAccess.class).invoke();
+        SequencedCollection<?> sc = (SequencedCollection<?>) findCarrier("cleanSequencedCollection", SequencedCollection.class).invoke();
+        Iterable<?> it = (Iterable<?>) findCarrier("cleanIterable", Iterable.class).invokeExact();
+        Object[] oa1 = (Object[]) findCarrier("cleanObjectArray", Object[].class).invoke();
+        Object[] oa2 = (Object[]) MethodHandles.lookup().findStatic(
+                B1V9.class, "makeModArray", MethodType.methodType(Object[].class)).invokeExact();
+        ArrayList<?> al = (ArrayList<?>) findCarrier("cleanArrayList", ArrayList.class).invokeExact();
+        Object ob = findCarrier("cleanObject", Object.class).invoke();
+        VarHandle vhClean = MethodHandles.publicLookup().findStaticVarHandle(
+                CarrierV9.class, "VH_CLEAN_CLONEABLE", Cloneable.class);
+        Cloneable vhVal = (Cloneable) vhClean.get();
+        Object arrElem = Array.get(CarrierV9.cleanArrayHolder(), 0);
+        if (c1 == null || c2 == null || ac == null || bsNull != null || cmp1 == null || cmp2 == null
+                || ser == null || ra == null || sc == null || it == null || oa1.length != 2
+                || oa2.length != 2 || al.size() != 1 || ob == null || vhVal == null || arrElem == null
+                || !List.of("ok").equals(plainStream.toList())) {
+            throw new AssertionError("unexpected clean twin value");
+        }
+        sum += 1;
+    }
+}"#,
+            ),
+        ],
+        &compile_extra,
+    );
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let cfg =
+        json!({"required": true, "package": "demo.mixin", "plugin": "demo.Plug", "mixins": []});
+    let jvm_opts = format!("-Xbootclasspath/a:{}", boot_dir.display());
+    let mod_classes = &[
+        "demo/Plug",
+        "demo/B1V9",
+        "demo/B1V9$ModCloseable",
+        "demo/B1V9$ModBean",
+        "demo/B1V9$ModEnum",
+    ];
+
+    for (tag, entry) in [
+        ("invoke-cloneable", "demo.B1V9::invokeCloneable"),
+        ("invoke-autocloseable", "demo.B1V9::invokeAutoCloseable"),
+        ("invoke-basestream", "demo.B1V9::invokeBaseStream"),
+        ("invoke-comparable", "demo.B1V9::invokeComparable"),
+        ("invoke-serializable", "demo.B1V9::invokeSerializable"),
+        (
+            "invoke-serializable-unmod",
+            "demo.B1V9::invokeSerializableUnmod",
+        ),
+        ("invoke-randomaccess", "demo.B1V9::invokeRandomAccess"),
+        ("invoke-sequenced", "demo.B1V9::invokeSequencedCollection"),
+        ("invoke-iterable", "demo.B1V9::invokeIterable"),
+        ("invoke-obj-array", "demo.B1V9::invokeObjectArray"),
+        ("invoke-arraylist", "demo.B1V9::invokeArrayList"),
+        ("invoke-hashmap", "demo.B1V9::invokeHashMap"),
+        ("invoke-object", "demo.B1V9::invokeObject"),
+        ("exact-cloneable", "demo.B1V9::invokeExactCloneable"),
+        ("exact-serializable", "demo.B1V9::invokeExactSerializable"),
+        ("exact-iterable", "demo.B1V9::invokeExactIterable"),
+        ("exact-arraylist", "demo.B1V9::invokeExactArrayList"),
+        (
+            "watched-vh-cloneable",
+            "demo.B1V9::watchedPassVarHandleCloneable",
+        ),
+        ("watched-array-get", "demo.B1V9::watchedPassArrayGet"),
+    ] {
+        let j = rt.jar(
+            &format!("b1v9-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b1v9_{}", tag.replace('-', "_")),"version":"1",
+                   "mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.B1V9::quiet", entry, "demo.B1V9::quiet"]}}),
+            mod_classes,
+            vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &extra, &jvm_opts);
+        assert_eq!(r["failed"], json!([]), "B1-v9 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "B1-v9 {tag} carrying parent class must mark not exact at 1: {r}"
+        );
+        assert!(
+            !r["exact_returns"]["ended_by"].is_null(),
+            "B1-v9 {tag} ended_by must be set: {r}"
+        );
+    }
+
+    let j_clean = rt.jar(
+        "b1v9-clean.jar",
+        json!({"schemaVersion":1,"id":"b1v9_clean","version":"1",
+               "mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B1V9::quiet","demo.B1V9::cleanTwins","demo.B1V9::quiet"]}}),
+        mod_classes,
+        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+    );
+    let r_clean = rt.launch_with(
+        &cwd,
+        &[&j_clean],
+        "preLaunch,main,server",
+        &extra,
+        &jvm_opts,
+    );
+    assert_eq!(
+        r_clean["failed"],
+        json!([]),
+        "B1-v9 clean twins must not fail: {r_clean}"
+    );
+    assert_eq!(
+        r_clean["exact_returns"]["count"], 3,
+        "B1-v9 clean twins carrying only JDK/mod classes must stay exact: {r_clean}"
+    );
+    assert!(
+        r_clean["exact_returns"]["ended_by"].is_null(),
+        "B1-v9 clean twins ended_by must be null: {r_clean}"
+    );
+}
+
+/// B2 (review-bootstrap-jvm-8): unrecognised boot/platform values of every kind in review B2
+/// (`Type`, `AnnotatedType`, `Annotation`, `MethodHandleInfo`, `CallSite`, non-`Collection`
+/// `Iterable`, and an unrecognised boot class reaching the default branch) MUST fail closed
+/// unconditionally on every path — including `List#get` / `Arrays#copyOf` (which previously used
+/// `checkParentObject`/`PASS_VALUE` with `inspectContainers = false`). Hidden/lambda, proxy, and
+/// mod `Iterable`s at `Boundary.Site` MUST also fail closed with zero mod calls and exact identity.
+#[test]
+fn b2_v9_unrecognised_boot_values_and_iterable_fail_closed() {
+    let work = work("bootstrap-v9-b2-fail-closed");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+
+    let boot_dir = work.0.join("boot");
+    fs::create_dir_all(&boot_dir).unwrap();
+    let boot_src = write(
+        &work.0.join("boot-src/bootprobe/BootB2V9.java"),
+        r#"package bootprobe;
+import java.lang.annotation.Annotation;
+import java.lang.invoke.*;
+import java.lang.reflect.*;
+import java.util.Collections;
+import java.util.Iterator;
+public final class BootB2V9 {
+    public static final class BootType implements Type {
+        public int calls;
+        @Override public String getTypeName() { calls++; return "BootType"; }
+    }
+    public static final class BootAnnotatedType implements AnnotatedType {
+        public int calls;
+        @Override public Type getType() { calls++; return String.class; }
+        @Override public <T extends Annotation> T getAnnotation(Class<T> c) { calls++; return null; }
+        @Override public Annotation[] getAnnotations() { calls++; return new Annotation[0]; }
+        @Override public Annotation[] getDeclaredAnnotations() { calls++; return new Annotation[0]; }
+    }
+    public static final class BootAnnotation implements Annotation {
+        public int calls;
+        @Override public Class<? extends Annotation> annotationType() { calls++; return Override.class; }
+    }
+    public static final class BootMHI implements MethodHandleInfo {
+        public int calls;
+        @Override public int getReferenceKind() { calls++; return REF_invokeStatic; }
+        @Override public Class<?> getDeclaringClass() { calls++; return String.class; }
+        @Override public String getName() { calls++; return "valueOf"; }
+        @Override public MethodType getMethodType() { calls++; return MethodType.methodType(String.class); }
+        @Override public <T extends Member> T reflectAs(Class<T> e, MethodHandles.Lookup l) { calls++; return null; }
+        @Override public int getModifiers() { calls++; return Modifier.PUBLIC; }
+    }
+    public static final class BootIterable implements Iterable<Object> {
+        public int calls;
+        @Override public Iterator<Object> iterator() { calls++; return Collections.emptyIterator(); }
+    }
+    public static final class BootOther {
+        public int calls;
+        public String peek() { calls++; return "x"; }
+    }
+    public static CallSite makePlatformCallSite() {
+        try {
+            ClassLoader plat = ClassLoader.getPlatformClassLoader();
+            Class<?> opClass = Class.forName("jdk.dynalink.Operation", true, plat);
+            Class<?> stdOpClass = Class.forName("jdk.dynalink.StandardOperation", true, plat);
+            Object getOp = Enum.valueOf((Class) stdOpClass, "GET");
+            Class<?> descClass = Class.forName("jdk.dynalink.CallSiteDescriptor", true, plat);
+            Object desc = descClass.getConstructor(MethodHandles.Lookup.class, opClass, MethodType.class)
+                    .newInstance(MethodHandles.publicLookup(), getOp, MethodType.methodType(Object.class, Object.class));
+            Class<?> csClass = Class.forName("jdk.dynalink.support.ChainedCallSite", true, plat);
+            return (CallSite) csClass.getConstructor(descClass).newInstance(desc);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+}"#,
+    );
+    javac(&[], &[boot_src], &boot_dir);
+
+    rt.compile_with(
+        &[(
+            "demo/B2V9.java",
+            r#"package demo;
+import bootprobe.BootB2V9;
+import java.lang.annotation.Annotation;
+import java.lang.invoke.CallSite;
+import java.lang.invoke.MethodHandleInfo;
+import java.lang.reflect.*;
+import java.util.*;
+public class B2V9 {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+
+    public static final class ModPlain { public final int v = 1; }
+    public static final class ModIterable implements Iterable<Object> {
+        public int calls;
+        @Override public Iterator<Object> iterator() { calls++; return Collections.emptyIterator(); }
+    }
+
+    public static Object held;
+    public static Object echo() { return held; }
+    private static Object reflectReturn(Object v) throws Exception {
+        held = v;
+        return B2V9.class.getDeclaredMethod("echo").invoke(null);
+    }
+
+    // --- Unrecognised boot/platform values through List#get (former checkParentObject) ---
+    public static void bootTypeViaListGet() {
+        var v = new BootB2V9.BootType();
+        Object got = List.of(v).get(0);
+        if (got != v || v.calls != 0) throw new AssertionError("BootType disturbed");
+    }
+    public static void bootAnnotatedTypeViaListGet() {
+        var v = new BootB2V9.BootAnnotatedType();
+        Object got = List.of(v).get(0);
+        if (got != v || v.calls != 0) throw new AssertionError("BootAnnotatedType disturbed");
+    }
+    public static void bootAnnotationViaListGet() {
+        var v = new BootB2V9.BootAnnotation();
+        Object got = List.of(v).get(0);
+        if (got != v || v.calls != 0) throw new AssertionError("BootAnnotation disturbed");
+    }
+    public static void bootMhiViaListGet() {
+        var v = new BootB2V9.BootMHI();
+        Object got = List.of(v).get(0);
+        if (got != v || v.calls != 0) throw new AssertionError("BootMHI disturbed");
+    }
+    public static void bootCallSiteViaListGet() {
+        CallSite cs = BootB2V9.makePlatformCallSite();
+        Object got = List.of(cs).get(0);
+        if (got != cs) throw new AssertionError("CallSite identity changed");
+    }
+    public static void bootIterableViaListGet() {
+        var v = new BootB2V9.BootIterable();
+        Object got = List.of(v).get(0);
+        if (got != v || v.calls != 0) throw new AssertionError("BootIterable disturbed");
+    }
+    public static void bootOtherDefaultViaListGet() {
+        var v = new BootB2V9.BootOther();
+        Object got = List.of(v).get(0);
+        if (got != v || v.calls != 0) throw new AssertionError("BootOther disturbed");
+    }
+
+    // --- Unrecognised boot/platform values through Arrays#copyOf (former PASS_VALUE) ---
+    public static void bootTypeViaArraysCopy() {
+        var v = new BootB2V9.BootType();
+        Type[] copy = Arrays.copyOf(new Type[]{ v }, 1);
+        if (copy[0] != v || v.calls != 0) throw new AssertionError("BootType[] disturbed");
+    }
+    public static void bootCallSiteViaArraysCopy() {
+        CallSite cs = BootB2V9.makePlatformCallSite();
+        CallSite[] copy = Arrays.copyOf(new CallSite[]{ cs }, 1);
+        if (copy[0] != cs) throw new AssertionError("CallSite[] identity changed");
+    }
+
+    // --- Hidden/lambda, Proxy, and Mod Iterable at Boundary.Site (Method.invoke) ---
+    public static void hiddenLambdaIterableBoundary() throws Exception {
+        Iterable<String> lam = () -> List.of("a").iterator();
+        Object out = reflectReturn(lam);
+        if (out != lam) throw new AssertionError("lambda Iterable identity changed");
+    }
+    public static void proxyIterableBoundary() throws Exception {
+        int[] calls = {0};
+        Object proxy = Proxy.newProxyInstance(
+                B2V9.class.getClassLoader(),
+                new Class<?>[]{ Iterable.class },
+                (p, m, a) -> { calls[0]++; return null; });
+        Object out = reflectReturn(proxy);
+        if (out != proxy || calls[0] != 0) throw new AssertionError("proxy Iterable calls=" + calls[0]);
+    }
+    public static void modIterableBoundary() throws Exception {
+        ModIterable it = new ModIterable();
+        Object out = reflectReturn(it);
+        if (out != it || it.calls != 0) throw new AssertionError("mod Iterable calls=" + it.calls);
+    }
+
+    // --- Clean twin: mod's own non-Iterable object and leaf-inert JDK values stay exact ---
+    public static void cleanModAndLeafInert() throws Exception {
+        ModPlain mp = new ModPlain();
+        if (List.of(mp).get(0) != mp) throw new AssertionError("ModPlain List.get");
+        if (reflectReturn(mp) != mp) throw new AssertionError("ModPlain reflectReturn");
+        Object[] leaf = new Object[]{
+                "s", Integer.valueOf(1), Long.valueOf(2L), Boolean.TRUE,
+                Double.valueOf(1.5), Float.valueOf(2.5f), Byte.valueOf((byte) 1),
+                Short.valueOf((short) 2), Character.valueOf('a'),
+                new StringBuilder("sb"), new StringBuffer("sbuf"),
+                new int[]{ 1, 2 }, new String[]{ "a" }
+        };
+        for (Object x : leaf) {
+            if (List.of(x).get(0) != x) throw new AssertionError("leaf List.get: " + x);
+            if (reflectReturn(x) != x) throw new AssertionError("leaf reflectReturn: " + x);
+        }
+        sum += 1;
+    }
+}"#,
+        )],
+        std::slice::from_ref(&boot_dir),
+    );
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let jvm_opts = format!("-Xbootclasspath/a:{}", boot_dir.display());
+    let mod_classes = &["demo/B2V9", "demo/B2V9$ModPlain", "demo/B2V9$ModIterable"];
+
+    for (tag, entry) in [
+        ("boot-type-list-get", "demo.B2V9::bootTypeViaListGet"),
+        (
+            "boot-ann-type-list-get",
+            "demo.B2V9::bootAnnotatedTypeViaListGet",
+        ),
+        ("boot-ann-list-get", "demo.B2V9::bootAnnotationViaListGet"),
+        ("boot-mhi-list-get", "demo.B2V9::bootMhiViaListGet"),
+        (
+            "boot-callsite-list-get",
+            "demo.B2V9::bootCallSiteViaListGet",
+        ),
+        (
+            "boot-iterable-list-get",
+            "demo.B2V9::bootIterableViaListGet",
+        ),
+        (
+            "boot-other-default-list-get",
+            "demo.B2V9::bootOtherDefaultViaListGet",
+        ),
+        ("boot-type-arrays-copy", "demo.B2V9::bootTypeViaArraysCopy"),
+        (
+            "boot-callsite-arrays-copy",
+            "demo.B2V9::bootCallSiteViaArraysCopy",
+        ),
+        (
+            "hidden-lambda-iterable",
+            "demo.B2V9::hiddenLambdaIterableBoundary",
+        ),
+        ("proxy-iterable", "demo.B2V9::proxyIterableBoundary"),
+        ("mod-iterable", "demo.B2V9::modIterableBoundary"),
+    ] {
+        let j = rt.jar(
+            &format!("b2v9-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b2v9_{}", tag.replace('-', "_")),"version":"1",
+                   "entrypoints":{"preLaunch":["demo.B2V9::quiet", entry, "demo.B2V9::quiet"]}}),
+            mod_classes,
+            Vec::new(),
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &[], &jvm_opts);
+        assert_eq!(r["failed"], json!([]), "B2-v9 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "B2-v9 {tag} must fail closed at 1: {r}"
+        );
+        assert!(
+            !r["exact_returns"]["ended_by"].is_null(),
+            "B2-v9 {tag} ended_by must be set: {r}"
+        );
+    }
+
+    let j_clean = rt.jar(
+        "b2v9-clean.jar",
+        json!({"schemaVersion":1,"id":"b2v9_clean","version":"1",
+               "entrypoints":{"preLaunch":["demo.B2V9::quiet","demo.B2V9::cleanModAndLeafInert","demo.B2V9::quiet"]}}),
+        mod_classes,
+        Vec::new(),
+    );
+    let r_clean = rt.launch_with(&cwd, &[&j_clean], "preLaunch,main,server", &[], &jvm_opts);
+    assert_eq!(
+        r_clean["failed"],
+        json!([]),
+        "B2-v9 clean must not fail: {r_clean}"
+    );
+    assert_eq!(
+        r_clean["exact_returns"]["count"], 3,
+        "B2-v9 mod object and leaf-inert values must stay exact: {r_clean}"
+    );
+    assert!(
+        r_clean["exact_returns"]["ended_by"].is_null(),
+        "B2-v9 clean ended_by must be null: {r_clean}"
+    );
 }

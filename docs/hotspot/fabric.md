@@ -668,17 +668,24 @@ verified against pinned jar SHA-256s and allowed package prefixes, snapshotted f
 `finish_open_watch` (so post-`open` `<clinit>` marks the run), and blocked on any mod or
 Mixin-plugin access via `FabricClassLoader.lookUp`, `RealLoads.checkParentResult` at the single
 `Boundary.Site.publicCallSite()` exit point (all `GUARD`/`MODEL`/`SELECT`/`COUNT` calls),
-`Rewrite`'s post-call `RealLoads.checkParent*` hooks on `Action.PASS` JDK/library calls returning
-class-carrying descriptors, and `FileStreams.jdkClass` for `Object#getClass()` / `Object::getClass`.
+`Rewrite`'s post-call `RealLoads.checkParentWatched` / `checkParentUnwatched` hooks on `Action.PASS`
+calls (decided by the single leaf-inert rule `RealLoads.canCarryClassReturnDescriptor`, which skips
+only `void`, primitives, primitive arrays, `String`, `String[]`, boxed primitives, `Void`,
+`StringBuilder`, and `StringBuffer`; every watched owner — including polymorphic
+`MethodHandle#invoke`/`invokeExact`, `VarHandle`, reflection, and trusted non-JDK libraries — gets
+the full container-inspecting `PASS_WATCHED` check regardless of declared return type), and
+`FileStreams.jdkClass` for `Object#getClass()` / `Object::getClass`.
 Every `RealLoads` post-return check is strictly unobservable, non-throwing, and identity-preserving:
-it never consumes, wraps, or calls `Stream.peek` on single-use/lazy values (`Stream`, `Iterator`,
-`Spliterator`, `Enumeration`), dispatches solely by exact runtime class and boot/platform defining
-loader (reading allowlisted JDK lists by index, inspecting proxy interfaces via
-`Class#getInterfaces()`, skipping lazy `TypeVariable`/`WildcardType` bounds, and never calling into
+it never consumes, wraps, or calls `Stream.peek` on single-use/lazy values (`BaseStream`,
+`Iterator`, `Spliterator`, `Enumeration`), dispatches solely by exact runtime class and
+boot/platform defining loader (reading allowlisted JDK lists by index, inspecting proxy interfaces
+via `Class#getInterfaces()`, checking `MethodHandles.Lookup` via `lookupClass()` /
+`previousLookupClass()`, skipping lazy `TypeVariable`/`WildcardType` bounds, and never calling into
 mod-defined objects, proxies, hidden/lambda classes, or wrapper collections), refuses
-`VarHandle$VarHandleDesc` in `Policy`, and verifies declaring classes on `VarHandle` and
-`MethodHandle` via `describeConstable()` (failing closed with `Sign::ExactOutside` when absent or
-uninspectable at watched boundaries). VM no-call resolution routes (`ldc` class/array/`MethodType`,
+`VarHandle$VarHandleDesc` in `Policy`, verifies declaring classes on `VarHandle` and `MethodHandle`
+via `describeConstable()`, and fails closed unconditionally (`Sign::ExactOutside`) on any
+unrecognised boot/platform class, non-`Collection` `Iterable`, or uninspectable watched
+value. VM no-call resolution routes (`ldc` class/array/`MethodType`,
 `invokedynamic` static args, verifier descriptors, `catch` types, `instanceof`/`checkcast`, lazy
 generics, lazy annotations) resolve through `FabricClassLoader.lookUp` or return through the
 guarded/passed reflection hooks. A process-wide latch carries any `Outside` load into subsequent
