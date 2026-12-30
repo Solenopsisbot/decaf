@@ -2956,7 +2956,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 public class Session {
-    public static void mark() { System.gc(); }
+    public static void mark() throws IOException { Files.createTempFile(Path.of("config"), "epoch", ".tmp"); }
     public static void use() throws IOException {
         Path file = Path.of("config", "active.toml");
         if (!Files.exists(file)) throw new AssertionError("not found");
@@ -3041,10 +3041,40 @@ public class Session {
             .contains("newInputStream"),
         "{rep}"
     );
+    // Under the inverted taint rule, `demo.Session::sibling`'s counted `Files.newInputStream`
+    // opens a stream (not on PROVEN_NON_MUTATING) and taints `active.toml` after `later` ran.
     let after = &rep["fabric_boot"]["after_entrypoints"]["session_files"][0];
-    assert_eq!(after["bytes"], 6);
+    assert!(
+        after["bytes"].is_null() && after["sha256"].is_null(),
+        "{rep}"
+    );
+    let clean_jar = rt.jar(
+        "session-clean.jar",
+        json!({"schemaVersion":1,"id":"session","version":"1","entrypoints":{"main":[
+            "demo.Session::mark","demo.Session::use","demo.Session::later"
+        ]}}),
+        &["demo/Session"],
+        vec![],
+    );
+    let clean = rt
+        .run_output(
+            &cwd,
+            &[&clean_jar],
+            "main",
+            &parent,
+            "-Ddecaf.rewrite.cache=off",
+            &[
+                "--fabric-session-config",
+                "active.toml=first",
+                "--fabric-config",
+                "sibling.toml=private",
+            ],
+        )
+        .0;
+    let clean_after = &clean["fabric_boot"]["after_entrypoints"]["session_files"][0];
+    assert_eq!(clean_after["bytes"], 6);
     assert_eq!(
-        after["sha256"],
+        clean_after["sha256"],
         "16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4"
     );
     assert!(!cwd.join("config").exists());
@@ -3139,7 +3169,7 @@ public class Readers {
         real(Files.exists(HELD), true);
     }
     public static void epoch() throws Exception {
-        System.gc();
+        Files.createTempFile(Path.of("config"), "epoch", ".tmp");
         first = open(HELD);
         check("one".equals(first.readLine()), "a declared file is read under the epoch");
         check(Files.exists(HELD), "known copy still exists");
@@ -3260,7 +3290,7 @@ fn nested_session_config_answers_only_the_declared_files() {
 import java.nio.file.*;
 public class Nested {
     static Path file(String name) { return Path.of("config", "serilum", name); }
-    public static void mark() { System.gc(); }
+    public static void mark() throws Exception { Files.createTempFile(Path.of("config"), "epoch", ".tmp"); }
     public static void use() throws Exception {
         if (!"{}".equals(Files.readString(file("mod.json")))) throw new AssertionError("initial");
         Files.createDirectories(Path.of("config", "serilum"));
@@ -3357,7 +3387,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.Arrays;
 public class Settings {
-    public static void mark() { System.gc(); }
+    public static void mark() throws IOException { Files.createTempFile(Path.of("config"), "epoch", ".tmp"); }
     public static void use() throws IOException {
         Path file = Paths.get("config/Veinminer", new String[0]).resolve("settings.json");
         if (!Files.exists(file, Arrays.copyOf(new LinkOption[0], 0))) {
@@ -3437,7 +3467,7 @@ public class Writes {
     static Path file(String name) { return Path.of("config", name + ".toml"); }
     static String read(String name) throws Exception { return Files.readString(file(name)).trim(); }
     public static void setup() throws Exception {
-        System.gc();
+        Files.createTempFile(Path.of("config"), "epoch", ".tmp");
         Files.createDirectories(Path.of("config"));
         try { Files.move(file("sibling"), file("other"), StandardCopyOption.REPLACE_EXISTING); }
         catch (Throwable ignored) {}
@@ -3539,7 +3569,7 @@ public class Backup {
         if (!"before".equals(Files.readString(file(name)).trim())) throw new AssertionError(name);
     }
     public static void copy() throws Exception {
-        System.gc();
+        Files.createTempFile(Path.of("config"), "epoch", ".tmp");
         Files.copy(file("source.toml"), file("source-1.toml.bak"));
         check("source.toml");
     }
@@ -7373,6 +7403,230 @@ public class NightConfigWriter {
     assert!(
         failures.is_empty(),
         "session-taint failures ({}): {failures:#?}",
+        failures.len()
+    );
+    assert!(!cwd.join("config").exists());
+}
+
+/// Regression tests for review-salvage-790s-3 B1, B2, and B3 plus the inverted fail-closed
+/// session-taint rule: `FileChannel#transferTo`, `SeekableByteChannel#position(long)`,
+/// `FileChannel#position(long)`, `java.util.logging.LogManager#readConfiguration`/`updateConfiguration`,
+/// refused native-code/foreign-memory entrypoints (`System`/`Runtime#load`/`loadLibrary`,
+/// `java.lang.foreign.Linker#nativeLinker`), `System.gc()`, and arbitrary counted library calls
+/// must all taint declared session config files so a subsequent read cannot answer stale bytes.
+#[test]
+fn review_salvage_3_b1_b2_b3_and_inverted_rule_taint_session_config() {
+    let work = work("session-b1-b2-b3");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let extra: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("commons-lang3-"))
+        })
+        .collect();
+    if extra.is_empty() {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing commons-lang3 jar in {:?}",
+            rt.libs
+        );
+        return;
+    }
+
+    rt.compile_with(
+        &[(
+            "demo/ReviewB1B2B3.java",
+            r#"package demo;
+import java.io.ByteArrayInputStream;
+import java.lang.foreign.Linker;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.logging.LogManager;
+import java.util.logging.Logger;
+import org.apache.commons.lang3.SystemUtils;
+public class ReviewB1B2B3 {
+    static final Path FOO = Path.of("/horizon/game/config/foo.json");
+    static final Path SRC = Path.of("/horizon/game/config/src.json");
+
+    // B1a: FileChannel#transferTo into an open exact FileChannel
+    public static void fileChannelTransferTo() throws Exception {
+        try (FileChannel src = FileChannel.open(SRC, StandardOpenOption.READ);
+             FileChannel dst = FileChannel.open(FOO,
+                 StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            src.transferTo(0, 5, dst);
+        }
+    }
+
+    // B1b: SeekableByteChannel#position(long) between two exact writes
+    public static void seekableByteChannelPosition() throws Exception {
+        try (FileChannel ch = FileChannel.open(FOO,
+                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ch.write(ByteBuffer.wrap("aaaa".getBytes(StandardCharsets.UTF_8)));
+            ((SeekableByteChannel) ch).position(0L);
+            ch.write(ByteBuffer.wrap("bb".getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
+    // B1c: FileChannel#position(long) directly (catching the return-type refusal)
+    public static void fileChannelPositionDirect() throws Exception {
+        try (FileChannel ch = FileChannel.open(FOO,
+                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ch.write(ByteBuffer.wrap("aaaa".getBytes(StandardCharsets.UTF_8)));
+            try { ch.position(0L); } catch (Throwable ignored) {}
+            ch.write(ByteBuffer.wrap("bb".getBytes(StandardCharsets.UTF_8)));
+        }
+    }
+
+    // B2a: java.util.logging.LogManager#readConfiguration installing a FileHandler
+    public static void logManagerReadConfiguration() throws Exception {
+        String cfg = "handlers=java.util.logging.FileHandler\n"
+                + "java.util.logging.FileHandler.pattern=/horizon/game/config/foo.json\n"
+                + "java.util.logging.FileHandler.append=false\n"
+                + "java.util.logging.FileHandler.formatter=java.util.logging.SimpleFormatter\n";
+        LogManager.getLogManager().readConfiguration(
+                new ByteArrayInputStream(cfg.getBytes(StandardCharsets.UTF_8)));
+        Logger.getLogger("").info("hello");
+    }
+
+    // B2b: java.util.logging.LogManager#updateConfiguration
+    public static void logManagerUpdateConfiguration() throws Exception {
+        LogManager.getLogManager().updateConfiguration(k -> (o, n) -> n);
+    }
+
+    // B3a-e: refused native-code and foreign-memory entrypoints
+    public static void systemLoad() {
+        System.load("/horizon/game/mods/native.so");
+    }
+    public static void systemLoadLibrary() {
+        System.loadLibrary("foo");
+    }
+    public static void runtimeLoad() {
+        Runtime.getRuntime().load("/horizon/game/mods/native.so");
+    }
+    public static void runtimeLoadLibrary() {
+        Runtime.getRuntime().loadLibrary("foo");
+    }
+    public static void foreignLinker() {
+        Linker.nativeLinker();
+    }
+
+    // Inverted rule: System.gc() and arbitrary unproved counted parent-library calls taint
+    public static void systemGc() {
+        System.gc();
+    }
+    public static void unprovedLibraryCall() {
+        try { SystemUtils.getHostName(); } catch (Throwable ignored) {}
+    }
+
+    public static void readAbs() throws Exception {
+        String text = Files.readString(FOO);
+        throw new AssertionError("OBSERVED " + text);
+    }
+}"#,
+        )],
+        &extra,
+    );
+
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(extra.iter().map(PathBuf::as_path));
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let opts = "-Ddecaf.rewrite.cache=off";
+
+    let cases = [
+        (
+            "B1a:fileChannelTransferTo",
+            "demo.ReviewB1B2B3::fileChannelTransferTo",
+        ),
+        (
+            "B1b:seekableByteChannelPosition",
+            "demo.ReviewB1B2B3::seekableByteChannelPosition",
+        ),
+        (
+            "B1c:fileChannelPositionDirect",
+            "demo.ReviewB1B2B3::fileChannelPositionDirect",
+        ),
+        (
+            "B2a:logManagerReadConfiguration",
+            "demo.ReviewB1B2B3::logManagerReadConfiguration",
+        ),
+        (
+            "B2b:logManagerUpdateConfiguration",
+            "demo.ReviewB1B2B3::logManagerUpdateConfiguration",
+        ),
+        ("B3a:systemLoad", "demo.ReviewB1B2B3::systemLoad"),
+        (
+            "B3b:systemLoadLibrary",
+            "demo.ReviewB1B2B3::systemLoadLibrary",
+        ),
+        ("B3c:runtimeLoad", "demo.ReviewB1B2B3::runtimeLoad"),
+        (
+            "B3d:runtimeLoadLibrary",
+            "demo.ReviewB1B2B3::runtimeLoadLibrary",
+        ),
+        ("B3e:foreignLinker", "demo.ReviewB1B2B3::foreignLinker"),
+        ("INV:systemGc", "demo.ReviewB1B2B3::systemGc"),
+        (
+            "INV:unprovedLibraryCall",
+            "demo.ReviewB1B2B3::unprovedLibraryCall",
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, entry) in cases {
+        let jar = rt.jar(
+            &format!("review-b123-{}.jar", label.replace(':', "-")),
+            json!({"schemaVersion":1,"id":"reviewb123","version":"1",
+            "entrypoints":{"main":[entry, "demo.ReviewB1B2B3::readAbs"]}}),
+            &["demo/ReviewB1B2B3"],
+            vec![],
+        );
+        let (rep, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &[
+                "--fabric-session-config",
+                "foo.json=old",
+                "--fabric-session-config",
+                "src.json=hello",
+            ],
+        );
+        let obs = observed(&rep);
+        let calls = rep["unknown_host_calls"].to_string();
+        let foo_entry = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/horizon/game/config/foo.json")
+            .unwrap();
+        if rep["entrypoint_results"][1]["returned"] != false
+            || !obs.is_empty()
+            || !calls.contains("java/nio/file/Files#readString")
+            || !foo_entry["sha256"].is_null()
+            || !foo_entry["bytes"].is_null()
+        {
+            failures.push(format!(
+                "{label}: returned={}, observed={obs:?}, snapshot={foo_entry}",
+                rep["entrypoint_results"][1]["returned"]
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "B1/B2/B3/inverted-rule session-taint failures ({}): {failures:#?}",
         failures.len()
     );
     assert!(!cwd.join("config").exists());

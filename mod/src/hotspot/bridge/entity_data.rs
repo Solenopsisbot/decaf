@@ -807,10 +807,9 @@ impl State {
                 {
                     self.note_host_build_refusal(r, receiver, &proven, "result_counted");
                     self.backend.host_calls += 1;
-                    self.backend
-                        .session()
-                        .enter()
-                        .note_counted_call(r, crate::runtime::OperandTier::Other);
+                    let mut ctx = self.backend.session().enter();
+                    ctx.counted_file_paths(r, &[]);
+                    ctx.note_counted_call(r, crate::runtime::OperandTier::Other);
                     return Err(Fail::Counted);
                 }
                 self.backend.host_calls += 1;
@@ -862,10 +861,9 @@ impl State {
                     self.note_host_build_refusal(r, receiver, &proven, "host_refused");
                 }
                 self.backend.host_calls += 1;
-                self.backend
-                    .session()
-                    .enter()
-                    .note_counted_call(r, crate::runtime::OperandTier::Other);
+                let mut ctx = self.backend.session().enter();
+                ctx.counted_file_paths(r, &[]);
+                ctx.note_counted_call(r, crate::runtime::OperandTier::Other);
                 Err(Fail::Counted)
             }
             Some(Err(err)) => {
@@ -1311,10 +1309,9 @@ impl State {
                             || placeholder_call(&val).is_some()
                         {
                             self.backend.host_calls += 1;
-                            self.backend
-                                .session()
-                                .enter()
-                                .note_counted_call(r, crate::runtime::OperandTier::Other);
+                            let mut ctx = self.backend.session().enter();
+                            ctx.counted_file_paths(r, &[]);
+                            ctx.note_counted_call(r, crate::runtime::OperandTier::Other);
                             return Err(Fail::Counted);
                         }
                         self.backend.host_calls += 1;
@@ -1322,10 +1319,9 @@ impl State {
                     }
                     Some(Err(NativeError::UnknownHostCall(_))) => {
                         self.backend.host_calls += 1;
-                        self.backend
-                            .session()
-                            .enter()
-                            .note_counted_call(r, crate::runtime::OperandTier::Other);
+                        let mut ctx = self.backend.session().enter();
+                        ctx.counted_file_paths(r, &[]);
+                        ctx.note_counted_call(r, crate::runtime::OperandTier::Other);
                         Err(Fail::Counted)
                     }
                     Some(Err(err)) => {

@@ -1311,153 +1311,488 @@ pub mod ladder {
     }
 }
 
-/// Whether a counted (or refused) call to `r` may write, create, delete, move, truncate,
-/// rename, or alter metadata of a file in the real JVM, so declared session config files
-/// and session folders that it could have touched must be marked unknown.
-///
-/// Covers whole file-writing owner families (package prefixes / class hierarchies) rather
-/// than individual method names so newly modelled or counted mutators in those families
-/// cannot silently leave declared session files untainted.
-pub fn is_session_mutation_call(r: &MethodRef) -> bool {
-    if Runtime::<StdHost>::io_changes_files(r) {
-        return true;
-    }
-    let owner = r.owner.as_str();
-    let name = r.name.as_str();
-    // Reflection, MethodHandles, and external processes can invoke any file writer.
-    if matches!(
-        (owner, name),
-        ("java/lang/reflect/Method", "invoke")
-            | ("java/lang/reflect/Constructor", "newInstance")
-            | ("java/lang/Class", "newInstance")
-            | (
-                "java/lang/invoke/MethodHandle",
-                "invoke" | "invokeExact" | "invokeWithArguments"
-            )
-            | ("java/lang/ProcessBuilder", "start" | "startPipeline")
-            | ("java/lang/Runtime", "exec")
-    ) {
-        return true;
-    }
-    // JDK NIO file systems, providers, zipfs, attribute views, and channels.
-    if owner == "java/nio/file/spi/FileSystemProvider"
-        || owner == "java/nio/file/FileSystems"
-        || (owner == "java/nio/file/FileSystem" && name == "close")
-        || owner.starts_with("jdk/nio/zipfs/")
-        || owner.starts_with("sun/nio/fs/")
-        || (owner.starts_with("java/nio/file/attribute/") && owner.ends_with("AttributeView"))
-    {
-        return true;
-    }
-    if owner.starts_with("java/nio/channels/") {
-        return matches!(
-            (owner, name),
-            (
-                "java/nio/channels/FileChannel" | "java/nio/channels/AsynchronousFileChannel",
-                "open"
-            ) | (
-                "java/nio/channels/Channels",
-                "newOutputStream" | "newWriter"
-            )
-        ) || matches!(
-            name,
-            "write" | "truncate" | "transferFrom" | "map" | "force"
-        );
-    }
-    // JDK java.io output streams, writers, RandomAccessFile, transferTo, Formatter,
-    // Properties.store/save, Zip/JarOutputStream, logging FileHandler, Preferences, ImageIO, XML.
-    if matches!(
-        owner,
-        "java/io/FileOutputStream"
-            | "java/io/FileWriter"
-            | "java/io/OutputStream"
-            | "java/io/FilterOutputStream"
-            | "java/io/BufferedOutputStream"
-            | "java/io/DataOutputStream"
-            | "java/io/DataOutput"
-            | "java/io/ObjectOutputStream"
-            | "java/io/ObjectOutput"
-            | "java/io/Writer"
-            | "java/io/OutputStreamWriter"
-            | "java/io/BufferedWriter"
-            | "java/io/FilterWriter"
-            | "java/io/PrintWriter"
-            | "java/io/PrintStream"
-            | "java/io/RandomAccessFile"
-    ) {
-        if name == "<init>" {
-            return (matches!(owner, "java/io/FileOutputStream" | "java/io/FileWriter")
-                && r.descriptor.starts_with("(Ljava/io/FileDescriptor;"))
-                || owner == "java/io/ObjectOutputStream";
+/// How a [`ProvenNonMutating`] entry matches a [`MethodRef`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonMutatingMatch {
+    /// Exact `(owner, name, descriptor)`.
+    Exact {
+        owner: &'static str,
+        name: &'static str,
+        descriptor: &'static str,
+    },
+    /// Any method on a `final` math class whose parameters are primitives only.
+    PrimitiveOnlyClass { owner: &'static str },
+    /// Any non-property method on a `final` boxed-primitive class whose parameters are
+    /// exclusively primitives, `Ljava/lang/String;`, or the box's own `final` type
+    /// (excluding `CharSequence`, `Object`, and `MethodHandles$Lookup`).
+    BoxedValueClass { owner: &'static str },
+    /// Pure `java/lang/String` value methods (non-`<init>`, non-`getBytes`, non-`intern`)
+    /// whose parameters are exclusively primitives, `[C`, or `Ljava/lang/String;`.
+    PureStringMethods,
+    /// Side-effect-free structural queries on a `final` or package-private immutable JDK
+    /// collection class (`size()I`, `isEmpty()Z`, and when `indexed_get` is true,
+    /// `get(I)Ljava/lang/Object;`). Excludes `contains`, `indexOf`, and `get(Object)`
+    /// which invoke virtual `equals`/`hashCode` on elements or arguments.
+    ImmutableCollectionQuery {
+        owner: &'static str,
+        indexed_get: bool,
+    },
+}
+
+/// One entry of [`PROVEN_NON_MUTATING`]: a JDK 25 method (or tight `final`-class pure
+/// value family) proven unable to change any file's bytes, existence, name, length, or
+/// position-dependent later writes, and unable to run mod or library code that does.
+#[derive(Clone, Copy, Debug)]
+pub struct ProvenNonMutating {
+    pub matcher: NonMutatingMatch,
+    /// Representative `(owner, name, descriptor)` exercised by unit tests to verify every
+    /// entry of the positive list does not taint declared session files.
+    #[allow(dead_code)]
+    pub sample: (&'static str, &'static str, &'static str),
+    /// One-line proof why the real JDK 25 method cannot mutate files or run code that does.
+    #[allow(dead_code)]
+    pub reason: &'static str,
+}
+
+/// Positive allow-list of calls proven non-mutating for declared session config files and
+/// session folders. Every counted or refused call NOT matching an entry here taints
+/// declared session files and folders (`is_session_mutation_call` returns `true`).
+pub const PROVEN_NON_MUTATING: &[ProvenNonMutating] = &[
+    // 1-2. Pure math (final JDK classes, primitive-only parameters).
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::PrimitiveOnlyClass {
+            owner: "java/lang/Math",
+        },
+        sample: ("java/lang/Math", "clamp", "(FFF)F"),
+        reason: "final JDK class; every method takes only primitives and performs pure arithmetic or private PRNG updates without touching files or running callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::PrimitiveOnlyClass {
+            owner: "java/lang/StrictMath",
+        },
+        sample: ("java/lang/StrictMath", "sqrt", "(D)D"),
+        reason: "final JDK class; every method takes only primitives and performs pure IEEE-754 arithmetic without touching files or running callbacks.",
+    },
+    // 3-10. Boxed primitive value classes (final JDK classes, primitive / String / self params only).
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Boolean",
+        },
+        sample: ("java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z"),
+        reason: "final JDK value class; with primitive/String/Boolean parameters (excluding getBoolean), performs pure boolean parsing/formatting/comparison with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Byte",
+        },
+        sample: ("java/lang/Byte", "parseByte", "(Ljava/lang/String;)B"),
+        reason: "final JDK value class; with primitive/String/Byte parameters, performs pure byte parsing/formatting/comparison with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Short",
+        },
+        sample: ("java/lang/Short", "parseShort", "(Ljava/lang/String;)S"),
+        reason: "final JDK value class; with primitive/String/Short parameters, performs pure short parsing/formatting/comparison with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Character",
+        },
+        sample: ("java/lang/Character", "isDigit", "(C)Z"),
+        reason: "final JDK value class; with primitive/String/Character parameters (CharSequence excluded), reads only JDK-internal Unicode tables with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Integer",
+        },
+        sample: ("java/lang/Integer", "parseInt", "(Ljava/lang/String;)I"),
+        reason: "final JDK value class; with primitive/String/Integer parameters (getInteger/CharSequence/Lookup excluded), performs pure integer arithmetic/parsing/formatting with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Long",
+        },
+        sample: ("java/lang/Long", "parseLong", "(Ljava/lang/String;)J"),
+        reason: "final JDK value class; with primitive/String/Long parameters (getLong/CharSequence/Lookup excluded), performs pure long arithmetic/parsing/formatting with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Float",
+        },
+        sample: ("java/lang/Float", "parseFloat", "(Ljava/lang/String;)F"),
+        reason: "final JDK value class; with primitive/String/Float parameters (Lookup excluded), performs pure float arithmetic/parsing/formatting with no file access or callbacks.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::BoxedValueClass {
+            owner: "java/lang/Double",
+        },
+        sample: ("java/lang/Double", "parseDouble", "(Ljava/lang/String;)D"),
+        reason: "final JDK value class; with primitive/String/Double parameters (Lookup excluded), performs pure double arithmetic/parsing/formatting with no file access or callbacks.",
+    },
+    // 11. Pure String methods (final JDK class, primitive / [C / String params only; excludes <init>/getBytes/intern).
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::PureStringMethods,
+        sample: ("java/lang/String", "substring", "(II)Ljava/lang/String;"),
+        reason: "final JDK class; non-constructor, non-charset methods taking only primitives, char[], or String operate solely on immutable in-memory string data with no file access or callbacks.",
+    },
+    // 12-23. Immutable JDK collection structural queries (size, isEmpty, and indexed get on lists).
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/ImmutableCollections$List12",
+            indexed_get: true,
+        },
+        sample: (
+            "java/util/ImmutableCollections$List12",
+            "get",
+            "(I)Ljava/lang/Object;",
+        ),
+        reason: "final JDK immutable list; size(), isEmpty(), and get(int) read final fields without calling user equals/hashCode or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/ImmutableCollections$ListN",
+            indexed_get: true,
+        },
+        sample: ("java/util/ImmutableCollections$ListN", "size", "()I"),
+        reason: "final JDK immutable list; size(), isEmpty(), and get(int) read the immutable backing array without calling user code or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/ImmutableCollections$Set12",
+            indexed_get: false,
+        },
+        sample: ("java/util/ImmutableCollections$Set12", "size", "()I"),
+        reason: "final JDK immutable set; size() and isEmpty() read final fields without calling user equals/hashCode or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/ImmutableCollections$SetN",
+            indexed_get: false,
+        },
+        sample: ("java/util/ImmutableCollections$SetN", "isEmpty", "()Z"),
+        reason: "final JDK immutable set; size() and isEmpty() read the immutable size field without calling user equals/hashCode or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/ImmutableCollections$Map1",
+            indexed_get: false,
+        },
+        sample: ("java/util/ImmutableCollections$Map1", "size", "()I"),
+        reason: "final JDK immutable map; size() and isEmpty() return constants without calling user equals/hashCode or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/ImmutableCollections$MapN",
+            indexed_get: false,
+        },
+        sample: ("java/util/ImmutableCollections$MapN", "isEmpty", "()Z"),
+        reason: "final JDK immutable map; size() and isEmpty() read the immutable size field without calling user equals/hashCode or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/Collections$EmptyList",
+            indexed_get: true,
+        },
+        sample: ("java/util/Collections$EmptyList", "size", "()I"),
+        reason: "package-private JDK empty list; size(), isEmpty(), and get(int) return constants or throw IndexOutOfBoundsException without touching files or user code.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/Collections$EmptySet",
+            indexed_get: false,
+        },
+        sample: ("java/util/Collections$EmptySet", "isEmpty", "()Z"),
+        reason: "package-private JDK empty set; size() and isEmpty() return constants without touching files or user code.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/Collections$EmptyMap",
+            indexed_get: false,
+        },
+        sample: ("java/util/Collections$EmptyMap", "size", "()I"),
+        reason: "package-private JDK empty map; size() and isEmpty() return constants without touching files or user code.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/Collections$SingletonList",
+            indexed_get: true,
+        },
+        sample: (
+            "java/util/Collections$SingletonList",
+            "get",
+            "(I)Ljava/lang/Object;",
+        ),
+        reason: "package-private JDK singleton list; size(), isEmpty(), and get(int) read the single final field without calling user code or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/Collections$SingletonSet",
+            indexed_get: false,
+        },
+        sample: ("java/util/Collections$SingletonSet", "size", "()I"),
+        reason: "package-private JDK singleton set; size() and isEmpty() return constants without calling user code or touching files.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::ImmutableCollectionQuery {
+            owner: "java/util/Collections$SingletonMap",
+            indexed_get: false,
+        },
+        sample: ("java/util/Collections$SingletonMap", "isEmpty", "()Z"),
+        reason: "package-private JDK singleton map; size() and isEmpty() return constants without calling user code or touching files.",
+    },
+    // 24-33. Read-only java/nio/file/Files queries (exact descriptors; final class; no callbacks,
+    // no streams, no Charset arg; non-default Path refused by Models before counting).
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "readString",
+            descriptor: "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+        ),
+        reason: "final JDK class; fixed-UTF-8 whole-file read on a default/zip Path (non-default Path refused before counting) cannot alter any file or channel position.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "readAllBytes",
+            descriptor: "(Ljava/nio/file/Path;)[B",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "readAllBytes",
+            "(Ljava/nio/file/Path;)[B",
+        ),
+        reason: "final JDK class; read-only whole-file byte read on a default/zip Path (non-default Path refused before counting) cannot alter any file or channel position.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "readAllLines",
+            descriptor: "(Ljava/nio/file/Path;)Ljava/util/List;",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "readAllLines",
+            "(Ljava/nio/file/Path;)Ljava/util/List;",
+        ),
+        reason: "final JDK class; fixed-UTF-8 whole-file line read on a default/zip Path (non-default Path refused before counting) cannot alter any file or channel position.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "exists",
+            descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "exists",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        reason: "final JDK class and final LinkOption enum; read-only stat/lstat on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "notExists",
+            descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "notExists",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        reason: "final JDK class and final LinkOption enum; read-only stat/lstat on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "isDirectory",
+            descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "isDirectory",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        reason: "final JDK class and final LinkOption enum; read-only directory stat on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "isRegularFile",
+            descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "isRegularFile",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+        ),
+        reason: "final JDK class and final LinkOption enum; read-only regular-file stat on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "isSymbolicLink",
+            descriptor: "(Ljava/nio/file/Path;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "isSymbolicLink",
+            "(Ljava/nio/file/Path;)Z",
+        ),
+        reason: "final JDK class; read-only lstat check on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "isReadable",
+            descriptor: "(Ljava/nio/file/Path;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "isReadable",
+            "(Ljava/nio/file/Path;)Z",
+        ),
+        reason: "final JDK class; read-only access check on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+    ProvenNonMutating {
+        matcher: NonMutatingMatch::Exact {
+            owner: "java/nio/file/Files",
+            name: "isExecutable",
+            descriptor: "(Ljava/nio/file/Path;)Z",
+        },
+        sample: (
+            "java/nio/file/Files",
+            "isExecutable",
+            "(Ljava/nio/file/Path;)Z",
+        ),
+        reason: "final JDK class; read-only access check on a default/zip Path (non-default Path refused before counting) cannot alter any file.",
+    },
+];
+
+fn descriptor_params(descriptor: &str) -> Option<&str> {
+    let rest = descriptor.strip_prefix('(')?;
+    let (params, ret) = rest.split_once(')')?;
+    (!ret.is_empty()).then_some(params)
+}
+
+fn next_jvm_param(params: &str) -> Option<(&str, &str)> {
+    let bytes = params.as_bytes();
+    let first = *bytes.first()?;
+    match first {
+        b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => Some((&params[..1], &params[1..])),
+        b'L' => {
+            let semi = params.find(';')?;
+            (semi > 1).then_some((&params[..=semi], &params[semi + 1..]))
         }
-        return name.starts_with("write")
-            || matches!(
+        b'[' => {
+            let (elem, rest) = next_jvm_param(&params[1..])?;
+            let len = 1 + elem.len();
+            Some((&params[..len], rest))
+        }
+        _ => None,
+    }
+}
+
+fn all_params_match(descriptor: &str, mut allowed: impl FnMut(&str) -> bool) -> bool {
+    let Some(mut rest) = descriptor_params(descriptor) else {
+        return false;
+    };
+    while !rest.is_empty() {
+        let Some((param, next)) = next_jvm_param(rest) else {
+            return false;
+        };
+        if !allowed(param) {
+            return false;
+        }
+        rest = next;
+    }
+    true
+}
+
+fn is_primitive_param(param: &str) -> bool {
+    matches!(param, "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D")
+}
+
+impl ProvenNonMutating {
+    pub fn matches(&self, r: &MethodRef) -> bool {
+        match self.matcher {
+            NonMutatingMatch::Exact {
+                owner,
                 name,
-                "append" | "print" | "println" | "printf" | "format" | "flush" | "setLength"
-            );
+                descriptor,
+            } => r.owner == owner && r.name == name && r.descriptor == descriptor,
+            NonMutatingMatch::PrimitiveOnlyClass { owner } => {
+                r.owner == owner && all_params_match(&r.descriptor, is_primitive_param)
+            }
+            NonMutatingMatch::BoxedValueClass { owner } => {
+                if r.owner != owner
+                    || matches!(r.name.as_str(), "getBoolean" | "getInteger" | "getLong")
+                {
+                    return false;
+                }
+                all_params_match(&r.descriptor, |p| {
+                    is_primitive_param(p)
+                        || p == "Ljava/lang/String;"
+                        || p.strip_prefix('L')
+                            .and_then(|s| s.strip_suffix(';'))
+                            .is_some_and(|cls| cls == owner)
+                })
+            }
+            NonMutatingMatch::PureStringMethods => {
+                r.owner == "java/lang/String"
+                    && !matches!(r.name.as_str(), "<init>" | "getBytes" | "intern")
+                    && all_params_match(&r.descriptor, |p| {
+                        is_primitive_param(p) || p == "[C" || p == "Ljava/lang/String;"
+                    })
+            }
+            NonMutatingMatch::ImmutableCollectionQuery { owner, indexed_get } => {
+                r.owner == owner
+                    && matches!(
+                        (r.name.as_str(), r.descriptor.as_str()),
+                        ("size", "()I") | ("isEmpty", "()Z")
+                    )
+                    || (indexed_get
+                        && r.owner == owner
+                        && r.name == "get"
+                        && r.descriptor == "(I)Ljava/lang/Object;")
+            }
+        }
     }
-    if matches!(
-        (owner, name),
-        (
-            "java/io/InputStream"
-                | "java/io/FileInputStream"
-                | "java/io/Reader"
-                | "java/io/FileReader",
-            "transferTo"
-        ) | ("java/util/Formatter", "format")
-            | ("java/util/Properties", "store" | "save" | "storeToXML")
-            | (
-                "java/util/zip/ZipOutputStream" | "java/util/jar/JarOutputStream",
-                _
-            )
-            | ("java/util/logging/FileHandler", _)
-            | (
-                "java/util/prefs/Preferences",
-                "exportNode" | "exportSubtree" | "flush" | "sync"
-            )
-            | ("javax/imageio/ImageIO", "write")
-            | (
-                "javax/imageio/stream/FileImageOutputStream"
-                    | "javax/imageio/stream/FileCacheImageOutputStream",
-                _
-            )
-            | ("javax/xml/transform/Transformer", "transform")
-    ) {
-        return true;
-    }
-    if owner == "java/util/Formatter"
-        && name == "<init>"
-        && r.descriptor.starts_with("(Ljava/io/OutputStream;")
-    {
-        return true;
-    }
-    // Third-party file-writing library families (whole I/O packages rather than single classes).
-    if owner.starts_with("com/google/common/io/")
-        || owner.starts_with("org/apache/commons/io/")
-        || owner.starts_with("com/electronwill/nightconfig/")
-        || owner.starts_with("com/fasterxml/")
-        || owner.starts_with("it/unimi/dsi/fastutil/io/")
-        || owner.starts_with("org/apache/logging/log4j/core/")
-    {
-        return true;
-    }
-    // Gson writers (when counted by unverified-hidden or inline-task guards) and Mixin dumpers.
-    matches!(
-        (owner, name),
-        ("com/google/gson/Gson", "toJson")
-            | ("com/google/gson/stream/JsonWriter", _)
-            | ("com/google/gson/TypeAdapter", "write")
-            | ("org/spongepowered/asm/mixin/MixinEnvironment", "setOption")
-    ) || (owner == "org/spongepowered/asm/util/Bytecode" && name.starts_with("dump"))
+}
+
+/// Whether `r` is on [`PROVEN_NON_MUTATING`], the short positive list of calls proven
+/// unable to change any file (directly or through code they run).
+pub fn is_proven_non_mutating_call(r: &MethodRef) -> bool {
+    PROVEN_NON_MUTATING.iter().any(|entry| entry.matches(r))
+}
+
+/// Whether a counted or refused call to `r` must taint declared session config files and
+/// session folders.
+///
+/// Inverted (fail-closed) rule: every counted or refused call taints unless `r` is on
+/// [`PROVEN_NON_MUTATING`]. One function decides across the interpreter, HotSpot counts,
+/// stream verdicts, and refusals.
+pub fn is_session_mutation_call(r: &MethodRef) -> bool {
+    !is_proven_non_mutating_call(r)
 }
 
 impl<H: Host> Runtime<'_, H> {
-    // Session files deliberately survive a global epoch, never a failed or
-    // ambiguous direct write. A directory creation cannot replace an existing
-    // file below that directory. Creating the exact declared name still matters.
+    // Session files survive a global comparison failure only across operations that cannot
+    // have mutated them. Every counted or refused call taints declared session files and
+    // folders unless it is on `PROVEN_NON_MUTATING` (and not a jar-shadowed JDK class).
     pub(crate) fn io_session_mutation(&self, r: &MethodRef) -> bool {
-        (self.host.session_config_paths().is_some() || self.host.session_folder_paths().is_some())
-            && is_session_mutation_call(r)
+        if self.host.session_config_paths().is_none() && self.host.session_folder_paths().is_none()
+        {
+            return false;
+        }
+        let jdk_owner = !self.has_class(&r.owner) && !self.linked.contains_key(&r.owner);
+        !jdk_owner || is_session_mutation_call(r)
     }
 
     pub(crate) fn io_taint_counted_paths(&mut self, r: &MethodRef, paths: &[String]) {
@@ -1959,11 +2294,14 @@ impl<H: Host> Runtime<'_, H> {
             }
         }
         if self.io_session_mutation(r) {
-            let paths: Vec<_> = self
-                .io_call_path_entries(r, receiver, args)
-                .into_iter()
-                .map(|p| p.canonical)
-                .collect();
+            let paths: Vec<_> = if Runtime::<StdHost>::io_changes_files(r) {
+                self.io_call_path_entries(r, receiver, args)
+                    .into_iter()
+                    .map(|p| p.canonical)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.io_taint_counted_paths(r, &paths);
         }
         // A jar or linked class under a JDK name is not the JDK's class.
@@ -2464,9 +2802,10 @@ mod tests {
             ("java/lang/Class", "newInstance", "()Ljava/lang/Object;"),
             ("java/lang/invoke/MethodHandle", "invokeExact", "()V"),
         ];
+        // Under the inverted (fail-closed) rule, only entries proven unable to change any
+        // file or run mod/library code stay clean. Of the 15 prior candidates, only the two
+        // final-class read-only `Files` queries remain non-mutating; the other 13 now taint.
         let non_mutating = [
-            ("java/lang/System", "gc", "()V"),
-            ("demo/Plugin", "skipped", "()V"),
             (
                 "java/nio/file/Files",
                 "readString",
@@ -2477,6 +2816,10 @@ mod tests {
                 "exists",
                 "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
             ),
+        ];
+        let formerly_non_mutating_now_tainting = [
+            ("java/lang/System", "gc", "()V"),
+            ("demo/Plugin", "skipped", "()V"),
             ("java/io/File", "exists", "()Z"),
             ("java/io/FileInputStream", "<init>", "(Ljava/io/File;)V"),
             ("java/io/FileReader", "<init>", "(Ljava/io/File;)V"),
@@ -2506,9 +2849,9 @@ mod tests {
             ),
         ];
 
-        // Interpreter path: every mutating route is flagged by io_session_mutation, non-mutators
-        // stay clean, and a counted Guava CharSink.write taints declared session config files and
-        // declared session folders.
+        // Interpreter path: every mutating route is flagged by io_session_mutation, proven
+        // non-mutators stay clean, formerly unproved entries now taint, and a counted Guava
+        // CharSink.write taints declared session config files and declared session folders.
         let mut host = StdHost::new();
         host.seed_fabric_files(
             &BTreeMap::from([("foo.json".into(), "old".into())]),
@@ -2520,7 +2863,10 @@ mod tests {
         NativeJar::default()
             .with_persistent_runtime(&mut host, &[], |rt| {
                 let mut missing = Vec::new();
-                for (owner, name, desc) in mutating {
+                for (owner, name, desc) in mutating
+                    .into_iter()
+                    .chain(formerly_non_mutating_now_tainting)
+                {
                     if !rt.io_session_mutation(&member(owner, name, desc)) {
                         missing.push(format!("{owner}#{name}{desc}"));
                     }
@@ -2553,6 +2899,245 @@ mod tests {
                 );
                 assert!(rt.io_file_unknown("/horizon/game/config/foo.json"));
                 assert!(rt.io_file_unknown("/horizon/game/packs"));
+                Ok(Value::Void)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn b1_b2_b3_review_routes_taint_session_files() {
+        let review_routes = [
+            // B1: FileChannel#transferTo and channel position(long)
+            (
+                "java/nio/channels/FileChannel",
+                "transferTo",
+                "(JJLjava/nio/channels/WritableByteChannel;)J",
+            ),
+            (
+                "java/nio/channels/FileChannel",
+                "position",
+                "(J)Ljava/nio/channels/FileChannel;",
+            ),
+            (
+                "java/nio/channels/SeekableByteChannel",
+                "position",
+                "(J)Ljava/nio/channels/SeekableByteChannel;",
+            ),
+            // B2: java.util.logging.LogManager reconfiguration
+            (
+                "java/util/logging/LogManager",
+                "readConfiguration",
+                "(Ljava/io/InputStream;)V",
+            ),
+            ("java/util/logging/LogManager", "readConfiguration", "()V"),
+            (
+                "java/util/logging/LogManager",
+                "updateConfiguration",
+                "(Ljava/util/function/Function;)V",
+            ),
+            (
+                "java/util/logging/LogManager",
+                "updateConfiguration",
+                "(Ljava/io/InputStream;Ljava/util/function/BiFunction;)V",
+            ),
+            // B3: Refused native-code and foreign-memory entrypoints
+            ("java/lang/System", "load", "(Ljava/lang/String;)V"),
+            ("java/lang/System", "loadLibrary", "(Ljava/lang/String;)V"),
+            ("java/lang/Runtime", "load", "(Ljava/lang/String;)V"),
+            ("java/lang/Runtime", "loadLibrary", "(Ljava/lang/String;)V"),
+            (
+                "com/sun/jna/Native",
+                "load",
+                "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;",
+            ),
+            (
+                "org/lwjgl/system/MemoryUtil",
+                "memAlloc",
+                "(I)Ljava/nio/ByteBuffer;",
+            ),
+            ("oshi/SystemInfo", "<init>", "()V"),
+            (
+                "java/lang/foreign/Linker",
+                "nativeLinker",
+                "()Ljava/lang/foreign/Linker;",
+            ),
+        ];
+
+        for (owner, name, desc) in review_routes {
+            let call = member(owner, name, desc);
+            assert!(
+                is_session_mutation_call(&call),
+                "review route must taint: {owner}#{name}{desc}"
+            );
+            let mut host = StdHost::new();
+            host.seed_fabric_files(
+                &BTreeMap::from([("foo.json".into(), "old".into())]),
+                &BTreeSet::from(["foo.json".into()]),
+            )
+            .unwrap();
+            host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+                .unwrap();
+            NativeJar::default()
+                .with_persistent_runtime(&mut host, &[], |rt| {
+                    rt.io_counted_call(&call, None, &[]);
+                    assert!(
+                        rt.io_file_unknown("/horizon/game/config/foo.json"),
+                        "config file untainted after {owner}#{name}{desc}"
+                    );
+                    assert!(
+                        rt.io_file_unknown("/horizon/game/packs"),
+                        "session folder untainted after {owner}#{name}{desc}"
+                    );
+                    Ok(Value::Void)
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn arbitrary_unknown_library_calls_taint_session_files() {
+        let unknown_calls = [
+            // Made-up library and mod classes
+            ("com/example/imaginary/ConfigHelper", "flush", "()V"),
+            (
+                "org/acme/storage/BlobStore",
+                "sync",
+                "(Ljava/lang/String;)Z",
+            ),
+            ("net/moddev/secret/Helper", "touch", "()V"),
+            // Unsafe overloads on otherwise pure value / collection / Files classes
+            (
+                "java/lang/String",
+                "valueOf",
+                "(Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            ("java/lang/String", "getBytes", "(Ljava/lang/String;)[B"),
+            (
+                "java/lang/String",
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            ),
+            (
+                "java/lang/String",
+                "join",
+                "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
+            ),
+            (
+                "java/lang/Integer",
+                "parseInt",
+                "(Ljava/lang/CharSequence;III)I",
+            ),
+            (
+                "java/lang/Integer",
+                "getInteger",
+                "(Ljava/lang/String;)Ljava/lang/Integer;",
+            ),
+            (
+                "java/lang/Character",
+                "codePointAt",
+                "(Ljava/lang/CharSequence;I)I",
+            ),
+            (
+                "java/util/ImmutableCollections$List12",
+                "contains",
+                "(Ljava/lang/Object;)Z",
+            ),
+            (
+                "java/util/ImmutableCollections$MapN",
+                "get",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            (
+                "java/nio/file/Files",
+                "readString",
+                "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;",
+            ),
+            (
+                "java/nio/file/Files",
+                "newInputStream",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+            ),
+            (
+                "java/nio/file/Files",
+                "find",
+                "(Ljava/nio/file/Path;ILjava/util/function/BiPredicate;[Ljava/nio/file/FileVisitOption;)Ljava/util/stream/Stream;",
+            ),
+        ];
+
+        for (owner, name, desc) in unknown_calls {
+            let call = member(owner, name, desc);
+            assert!(
+                is_session_mutation_call(&call),
+                "unknown/unproven call must taint: {owner}#{name}{desc}"
+            );
+            let mut host = StdHost::new();
+            host.seed_fabric_files(
+                &BTreeMap::from([("foo.json".into(), "old".into())]),
+                &BTreeSet::from(["foo.json".into()]),
+            )
+            .unwrap();
+            host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+                .unwrap();
+            NativeJar::default()
+                .with_persistent_runtime(&mut host, &[], |rt| {
+                    rt.io_counted_call(&call, None, &[]);
+                    assert!(
+                        rt.io_file_unknown("/horizon/game/config/foo.json"),
+                        "config file untainted after {owner}#{name}{desc}"
+                    );
+                    assert!(
+                        rt.io_file_unknown("/horizon/game/packs"),
+                        "session folder untainted after {owner}#{name}{desc}"
+                    );
+                    Ok(Value::Void)
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn every_proven_non_mutating_entry_does_not_taint_session_files() {
+        assert!(!PROVEN_NON_MUTATING.is_empty());
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([("foo.json".into(), "old".into())]),
+            &BTreeSet::from(["foo.json".into()]),
+        )
+        .unwrap();
+        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        NativeJar::default()
+            .with_persistent_runtime(&mut host, &[], |rt| {
+                for entry in PROVEN_NON_MUTATING {
+                    assert!(
+                        !entry.reason.is_empty(),
+                        "missing reason for {:?}",
+                        entry.sample
+                    );
+                    let (owner, name, desc) = entry.sample;
+                    let call = member(owner, name, desc);
+                    assert!(
+                        entry.matches(&call),
+                        "entry sample does not match its own matcher: {owner}#{name}{desc}"
+                    );
+                    assert!(
+                        !is_session_mutation_call(&call),
+                        "proven non-mutating entry tainted: {owner}#{name}{desc}"
+                    );
+                    assert!(
+                        !rt.io_session_mutation(&call),
+                        "runtime flagged proven non-mutating entry: {owner}#{name}{desc}"
+                    );
+                    rt.io_counted_call(&call, None, &[]);
+                    assert!(
+                        !rt.io_file_unknown("/horizon/game/config/foo.json"),
+                        "config file tainted by proven non-mutating entry {owner}#{name}{desc}"
+                    );
+                    assert!(
+                        !rt.io_file_unknown("/horizon/game/packs"),
+                        "session folder tainted by proven non-mutating entry {owner}#{name}{desc}"
+                    );
+                }
                 Ok(Value::Void)
             })
             .unwrap();

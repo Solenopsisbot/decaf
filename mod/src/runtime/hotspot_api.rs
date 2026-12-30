@@ -2503,6 +2503,7 @@ impl HostContext<'_, '_> {
         // Review round 7 (F5): a counted call sets the io epoch unless it is file-inert, as
         // every other counted call does (`note_counted_call`). The operands are HotSpot's, so
         // the tier is `Other`.
+        self.counted_file_paths(r, &[]);
         self.note_counted_call(r, crate::runtime::OperandTier::Other);
         Ok(())
     }
@@ -2685,6 +2686,7 @@ impl HostContext<'_, '_> {
         if host.counted_unknown_calls() != total + 1
             || host.counted_unknown_method_calls(member) != own + 1
         {
+            self.counted_file_paths(member, &[]);
             self.note_counted_call(member, crate::runtime::OperandTier::Other);
         }
         Ok(())
@@ -3512,15 +3514,21 @@ mod tests {
             .enter()
             .note_counted_call(&skipped, OperandTier::Other);
         assert_eq!(list(&mut session, F), Some(Value::Ref(None)));
+        {
+            let ctx = session.enter();
+            assert!(ctx.file_epoch().0, "the epoch itself stays");
+            assert!(ctx.runtime.io_file_unknown("/horizon/game"));
+            assert!(!ctx.runtime.io_file_unknown("/horizon/game/packs/a/b"));
+        }
+        // Each `list` call invokes `File#listFiles(FileFilter)` with a mod callback, which is
+        // not proven non-mutating and therefore taints the session folder under the inverted rule.
         for other in ["packs2", "Packs", "other", "config/packs"] {
             let other = format!("/horizon/game/{other}");
             assert_eq!(list(&mut session, &other), None, "{other}");
         }
         {
             let ctx = session.enter();
-            assert!(ctx.file_epoch().0, "the epoch itself stays");
-            assert!(ctx.runtime.io_file_unknown("/horizon/game"));
-            assert!(!ctx.runtime.io_file_unknown("/horizon/game/packs/a/b"));
+            assert!(ctx.runtime.io_file_unknown("/horizon/game/packs/a/b"));
         }
         // The same launch without the declaration.
         let mut strict = open(StdHost::new());

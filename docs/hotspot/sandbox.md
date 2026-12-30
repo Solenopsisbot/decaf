@@ -466,8 +466,10 @@ marked unknown in the default model, so calls on them are counted. See
    - The text starts with exactly `/horizon/game/./config/` and is at most 4095 bytes as written.
      What follows must pass this rule, so a second `.`, any `..` and an empty segment are counted.
    - The path is a session file, or a session folder or something below one
-     ([fabric.md](fabric.md)). Neither it nor anything above it may be unknown. As for any session
-     path, an epoch set by a counted call does not make it unknown.
+     ([fabric.md](fabric.md)). Neither it nor anything above it may be unknown. A global
+     epoch from a skipped callback or a confined counted change to an unrelated path does
+     not make it unknown, whereas any other counted or refused call taints declared session
+     paths unless proven non-mutating ([fabric.md](fabric.md#experimental-session-files)).
    - The call is `Files.exists`, `Files.createDirectories` with no attributes, or
      `Files.newOutputStream` with no options or a create-or-truncate set.
 

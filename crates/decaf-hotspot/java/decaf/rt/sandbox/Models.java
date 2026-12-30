@@ -370,14 +370,19 @@ final class Models {
             // the stream is consumed); the model keeps no lazy stream, so it is counted, as the
             // interpreter counts it, with the stream's placeholder.
             if (name.equals("list")) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+            Path path = (Path) args[0];
+            // Refuse any non-default Path before option checks so a custom Path/FileSystemProvider
+            // cannot bypass pathText() into a counted read-only Files member without tainting.
+            if (path != null && path.getClass() != DEFAULT_PATH) {
+                throw Bridge.refuse("non-default filesystem Path");
+            }
             // Review round 6 (R5-H1): an option not on the member's list (`DELETE_ON_CLOSE`, a mod's
             // option) is counted, and sets the epoch.
             if (!Boundary.optionsAllowed(owner, name, desc, args)) return counted(owner, name, desc, Boundary.OTHER);
-            Path path = (Path) args[0];
             // Round 4 (review round 3, M1): a null path is counted, never this code's own NPE
             // (`new File(null)` for `newBufferedWriter`) in place of the JDK's.
             if (path == null) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
-            if (path.getClass() == DEFAULT_PATH && !path.isAbsolute() && !SystemProperties.isGameCwd()) {
+            if (!path.isAbsolute() && !SystemProperties.isGameCwd()) {
                 return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
             }
             String text = pathText(path);

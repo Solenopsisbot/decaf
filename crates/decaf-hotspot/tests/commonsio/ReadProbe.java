@@ -24,9 +24,9 @@ public class ReadProbe {
         if (!ok) throw new AssertionError(what);
     }
 
-    /** An earlier counted call with unknown file effects. */
-    public static void mark() {
-        System.gc();
+    /** An earlier counted call setting the global epoch while sparing existing declared files. */
+    public static void mark() throws Exception {
+        Files.createTempFile(java.nio.file.Path.of("config"), "epoch", ".tmp");
     }
 
     /** Declared bytes: a byte order mark, CR LF, non-ASCII text, and an empty file. */

@@ -891,6 +891,7 @@ extern "system" fn count_builder_write<'l>(
         desc,
         FileEffect::Classify(OperandTier::Other),
         |state, env, field| {
+            state.model_context().counted_file_paths(field, &[]);
             state.forget_written_builder_field(
                 env,
                 &builder,
@@ -1061,8 +1062,9 @@ extern "system" fn count_audited<'l>(
             let answer = s.host().unknown_operand_call(&call);
             if verdict.is_err() {
                 // Exactly `count`'s path: no Java operands (an entrypoint takes none).
-                s.model_context()
-                    .note_counted_call(&call, OperandTier::Other);
+                let mut ctx = s.model_context();
+                ctx.counted_file_paths(&call, &[]);
+                ctx.note_counted_call(&call, OperandTier::Other);
             }
             (answer, verdict)
         }) else {
@@ -1179,9 +1181,11 @@ extern "system" fn model<'l>(
                     } else {
                         OperandTier::JdkData
                     };
-                    if let Some((paths, true)) = &access {
-                        s.model_context().counted_file_paths(&call, paths);
-                    }
+                    let paths = match &access {
+                        Some((paths, true)) => paths.as_slice(),
+                        _ => &[],
+                    };
+                    s.model_context().counted_file_paths(&call, paths);
                     if let Some((paths, false)) = &access {
                         horizon_native_java::epoch_ladder::note_file_read(
                             &call,
@@ -1512,9 +1516,7 @@ extern "system" fn io<'l>(
                             // Review round 5: a stream this session cannot see is no JDK
                             // data, so the counted call sets the epoch.
                             let mut ctx = s.model_context();
-                            if ctx.session_mutation(&call) {
-                                ctx.counted_file_paths(&call, &[]);
-                            }
+                            ctx.counted_file_paths(&call, &[]);
                             ctx.note_counted_call(&call, OperandTier::Other);
                             return s.host().unknown_operand_call(&call).map(|_| {
                                 let answer = if ret == "V" {
@@ -1920,8 +1922,9 @@ fn stream_call(
             horizon_native_java::epoch_ladder::note_file_read(call, name.as_deref());
         }
         ctx.count_stream_call(call, writes.as_deref())?;
-        if writes.is_none() && ctx.session_mutation(call) {
-            ctx.counted_file_paths(call, &[]);
+        match writes.as_deref() {
+            Some(path) => ctx.counted_file_paths(call, &[path.to_owned()]),
+            None => ctx.counted_file_paths(call, &[]),
         }
         // Review round 5: a counted stream call sets the epoch unless it is file-inert (a
         // read on a stream the model built), by the interpreter's classification of the

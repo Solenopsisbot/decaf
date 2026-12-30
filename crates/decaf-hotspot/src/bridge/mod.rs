@@ -1465,10 +1465,9 @@ pub fn record_attributed_count(
             };
             let _ = state.backend.host().unknown_operand_call(&call);
             if !file_inert {
-                state
-                    .backend
-                    .model_context()
-                    .note_counted_call(&call, horizon_native_java::OperandTier::Other);
+                let mut ctx = state.backend.model_context();
+                ctx.counted_file_paths(&call, &[]);
+                ctx.note_counted_call(&call, horizon_native_java::OperandTier::Other);
             }
             let mut l = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
             *l.off_thread_counts
@@ -1905,7 +1904,16 @@ struct Refusal {
 }
 
 fn parse_refused_member(text: &str) -> Option<MethodRef> {
-    let (owner, rest) = text.split_once('#')?;
+    // `Placeholders.forCall` formats unrepresentable counted return values as
+    // `<call>: unknown value from counted host call <call> was used`. Unwrap that
+    // form only when both sides name the exact same member so proven non-mutating
+    // reads (`Files.readString`) stay non-mutating while every other refusal taints.
+    let member = text
+        .strip_suffix(" was used")
+        .and_then(|body| body.split_once(": unknown value from counted host call "))
+        .and_then(|(lhs, rhs)| (lhs == rhs).then_some(lhs))
+        .unwrap_or(text);
+    let (owner, rest) = member.split_once('#')?;
     let paren = rest.find('(')?;
     let name = &rest[..paren];
     let descriptor = &rest[paren..];
@@ -1932,12 +1940,11 @@ impl Refusal {
             && session.host().is_some()
         {
             session.host_mut().note_unwoven_interface(&self.text);
-            if !self.counted
-                && let Some(call) = parse_refused_member(&self.text)
-            {
+            if !self.counted {
                 let mut ctx = session.enter();
-                if ctx.session_mutation(&call) {
-                    ctx.counted_file_paths(&call, &[]);
+                match parse_refused_member(&self.text) {
+                    Some(call) => ctx.counted_file_paths(&call, &[]),
+                    None => ctx.taint_session_file_paths(&[]),
                 }
             }
         }
@@ -9471,9 +9478,9 @@ impl Backend {
                 if let Some(answer) = self.host().capture_food_call(r, recv, args) {
                     self.host_calls += 1;
                     if self.host().unknown_host_call_count() != before {
-                        self.session()
-                            .enter()
-                            .note_counted_call(r, horizon_native_java::OperandTier::Other);
+                        let mut ctx = self.session().enter();
+                        ctx.counted_file_paths(r, &[]);
+                        ctx.note_counted_call(r, horizon_native_java::OperandTier::Other);
                     }
                     return answer.map_err(native_fail);
                 }
@@ -9750,9 +9757,9 @@ impl Backend {
                 omissions_before,
             )
         {
-            self.session()
-                .enter()
-                .note_counted_call(r, horizon_native_java::OperandTier::Other);
+            let mut ctx = self.session().enter();
+            ctx.counted_file_paths(r, &[]);
+            ctx.note_counted_call(r, horizon_native_java::OperandTier::Other);
         }
         // #705, step for step as the interpreter's `finish_host_call`. A value that is
         // already a placeholder keeps its own call. It crosses to Java as a placeholder
