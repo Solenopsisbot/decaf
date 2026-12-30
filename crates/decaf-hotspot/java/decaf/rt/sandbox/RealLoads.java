@@ -13,6 +13,7 @@ import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Proxy;
@@ -75,6 +76,9 @@ public final class RealLoads {
             "5da883dc4bfb16e4ceca3f16d8c4ad937bdfb1ce337ed5ba15472d4d81dd6242";
     private static final String PINNED_LOG4J_API_SHA =
             "820de7bbaf430eaf2e3e5ccb92f23e2085797c5ac4d4f7fc6c8b660fbefa1dbc";
+    /** Pinned {@code fabric-loader-0.20.1.jar} SHA-256 (`src/loader/real.rs`, `data/fabric-api-preinit-26.3.txt`). */
+    private static final String PINNED_FABRIC_LOADER_SHA =
+            "d0c5a082e07410aaff9de7ab196aa6b4236002870f9ba3ad5c1260fcce5110ad";
 
     /** Pinned jars allowed only for Decaf/Mixin internal loads during `open` while no plugin runs (B3). */
     private static final Set<String> PINNED_OPEN_INTERNAL_SHAS = Set.of(
@@ -87,6 +91,7 @@ public final class RealLoads {
             "cfc1bddbd39e684b698ae968291d8a3b3a55ee0ec2ef3d3ea5c2336a9e151598"); // log4j-slf4j2-impl-2.26.0.jar
 
     private static final ConcurrentHashMap<String, String> JAR_SHA_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Optional<Path>> CANONICAL_PATH_CACHE = new ConcurrentHashMap<>();
     private static final URL RUNTIME_LOCATION = codeSourceLocation(decaf.rt.Driver.class);
 
     private static URL codeSourceLocation(Class<?> cls) {
@@ -95,6 +100,85 @@ public final class RealLoads {
         if (pd == null) return null;
         CodeSource cs = pd.getCodeSource();
         return cs == null ? null : cs.getLocation();
+    }
+
+    private static Optional<Path> canonicalLocation(URL loc) {
+        if (loc == null || !"file".equalsIgnoreCase(loc.getProtocol())) return Optional.empty();
+        String key = loc.toExternalForm();
+        return CANONICAL_PATH_CACHE.computeIfAbsent(key, ignored -> {
+            try {
+                return Optional.of(Path.of(URI.create(key)).toRealPath());
+            } catch (IOException | IllegalArgumentException e) {
+                return Optional.empty();
+            }
+        });
+    }
+
+    private static boolean sameLocation(URL a, URL b) {
+        if (a == null || b == null) return false;
+        Optional<Path> pa = canonicalLocation(a);
+        Optional<Path> pb = canonicalLocation(b);
+        return pa.isPresent() && pb.isPresent() && pa.get().equals(pb.get());
+    }
+
+    /**
+     * F2: a {@code net/fabricmc/api/*} or {@code net/fabricmc/loader/api/*} class is trusted only
+     * when its code source is pinned {@code fabric-loader-0.20.1.jar} (by SHA-256), Decaf's own
+     * registered shim source ({@code META-INF/decaf/shims/<digest>}), or Decaf's runtime source
+     * ({@code RUNTIME_LOCATION}). An arbitrary {@code --cp} jar defining those names is rejected.
+     */
+    private static boolean isVerifiedFabricOrShimSource(Class<?> cls, decaf.rt.ModClassLoader mods) {
+        URL loc = codeSourceLocation(cls);
+        if (loc == null) return false;
+        if (PINNED_FABRIC_LOADER_SHA.equals(jarSha256(cls))) return true;
+        if (sameLocation(loc, RUNTIME_LOCATION)) return true;
+        return mods != null && sameLocation(loc, mods.shimSourceLocation());
+    }
+
+    private static boolean isStrictMarkerInterface(Class<?> cls, String expectedMethod) {
+        if (!cls.isInterface()
+                || cls.getDeclaredFields().length != 0
+                || cls.getInterfaces().length != 0) {
+            return false;
+        }
+        Method[] methods = cls.getDeclaredMethods();
+        if (methods.length != 1) return false;
+        Method m = methods[0];
+        int mods = m.getModifiers();
+        return m.getName().equals(expectedMethod)
+                && Modifier.isAbstract(mods)
+                && !Modifier.isStatic(mods)
+                && !m.isDefault()
+                && m.getParameterCount() == 0
+                && m.getReturnType() == void.class;
+    }
+
+    private static boolean isStrictEnvType(Class<?> cls) {
+        if (!cls.isEnum() || !Modifier.isFinal(cls.getModifiers())) return false;
+        Object[] cs = cls.getEnumConstants();
+        if (cs == null || cs.length != 2) return false;
+        if (!"CLIENT".equals(((Enum<?>) cs[0]).name()) || !"SERVER".equals(((Enum<?>) cs[1]).name())) {
+            return false;
+        }
+        for (var f : cls.getDeclaredFields()) {
+            if (!f.isSynthetic() && !f.isEnumConstant()) return false;
+        }
+        Class<?> arrayType = cls.arrayType();
+        for (var m : cls.getDeclaredMethods()) {
+            if (m.isSynthetic()) continue;
+            int mods = m.getModifiers();
+            if (!Modifier.isPublic(mods) || !Modifier.isStatic(mods)) return false;
+            String name = m.getName();
+            if (name.equals("values") && m.getParameterCount() == 0 && m.getReturnType() == arrayType) {
+                continue;
+            }
+            if (name.equals("valueOf") && m.getParameterCount() == 1
+                    && m.getParameterTypes()[0] == String.class && m.getReturnType() == cls) {
+                continue;
+            }
+            return false;
+        }
+        return true;
     }
 
     private static String jarSha256(Class<?> cls) {
@@ -151,8 +235,7 @@ public final class RealLoads {
         if (internal.startsWith("decaf/rt/")
                 || internal.equals("net/fabricmc/loader/impl/launch/knot/MixinServiceKnot")
                 || internal.startsWith("net/fabricmc/loader/impl/launch/knot/MixinServiceKnot$")) {
-            URL loc = codeSourceLocation(cls);
-            return loc != null && RUNTIME_LOCATION != null && loc.equals(RUNTIME_LOCATION);
+            return sameLocation(codeSourceLocation(cls), RUNTIME_LOCATION);
         }
         if (internal.startsWith("org/objectweb/asm/")) {
             return PINNED_ASM_SHAS.contains(jarSha256(cls));
@@ -168,25 +251,22 @@ public final class RealLoads {
                 || internal.equals("org/apache/logging/log4j/util/Strings")) {
             return PINNED_LOG4J_API_SHA.equals(jarSha256(cls));
         }
-        if (internal.equals("net/fabricmc/api/ModInitializer")
-                || internal.equals("net/fabricmc/api/ClientModInitializer")
-                || internal.equals("net/fabricmc/api/DedicatedServerModInitializer")
-                || internal.equals("net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint")) {
-            return cls.isInterface()
-                    && cls.getDeclaredFields().length == 0
-                    && cls.getInterfaces().length == 0;
+        String markerMethod = switch (internal) {
+            case "net/fabricmc/api/ModInitializer" -> "onInitialize";
+            case "net/fabricmc/api/ClientModInitializer" -> "onInitializeClient";
+            case "net/fabricmc/api/DedicatedServerModInitializer" -> "onInitializeServer";
+            case "net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint" -> "onPreLaunch";
+            default -> null;
+        };
+        if (markerMethod != null) {
+            return isVerifiedFabricOrShimSource(cls, mods)
+                    && isStrictMarkerInterface(cls, markerMethod);
         }
         if (internal.equals("net/fabricmc/api/EnvType")) {
-            if (!cls.isEnum()) return false;
-            Object[] cs = cls.getEnumConstants();
-            if (cs == null || cs.length != 2) return false;
-            for (var f : cls.getDeclaredFields()) {
-                if (!f.isSynthetic() && !f.isEnumConstant()) return false;
-            }
-            return true;
+            return isVerifiedFabricOrShimSource(cls, mods) && isStrictEnvType(cls);
         }
         if (internal.startsWith("net/fabricmc/api/") || internal.startsWith("net/fabricmc/loader/api/")) {
-            return mods != null && mods.isShim(internal);
+            return mods != null && mods.isShim(internal) && isVerifiedFabricOrShimSource(cls, mods);
         }
         return false;
     }
@@ -205,7 +285,14 @@ public final class RealLoads {
                 || internal.startsWith("com/google/common/util/concurrent/")) {
             return false;
         }
-        return PINNED_OPEN_INTERNAL_SHAS.contains(jarSha256(cls));
+        boolean allowedPackage = internal.startsWith("com/google/gson/")
+                || internal.startsWith("com/google/common/")
+                || internal.startsWith("com/google/thirdparty/")
+                || internal.startsWith("com/google/errorprone/")
+                || internal.startsWith("org/slf4j/")
+                || internal.startsWith("org/apache/logging/slf4j/")
+                || internal.startsWith("org/apache/logging/log4j/");
+        return allowedPackage && PINNED_OPEN_INTERNAL_SHAS.contains(jarSha256(cls));
     }
 
     /**

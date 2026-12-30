@@ -409,6 +409,11 @@ public class ModClassLoader extends URLClassLoader {
         return fullFields != null && fullFields.hasSurface(digest);
     }
 
+    /** Code-source URL of the registered shim jar/directory for full-surface mode, or null. */
+    public final URL shimSourceLocation() {
+        return fullFields == null ? null : fullFields.shimSourceLocation();
+    }
+
     /** Binary names this loader was asked for and no path supplies, in lookup order. */
     private final List<String> missing = new ArrayList<>();
 

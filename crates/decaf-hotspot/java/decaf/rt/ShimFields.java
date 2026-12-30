@@ -30,13 +30,19 @@ final class ShimFields {
         private final String path;
         private final String digest;
         private final WeakReference<ClassLoader> parentRef;
+        private final java.net.URL sourceLocation;
         private volatile Map<String, Boolean> classes;
         private volatile Set<String> overridden;
 
-        Index(String path, String digest, ClassLoader parent) {
+        Index(String path, String digest, ClassLoader parent, java.net.URL sourceLocation) {
             this.path = path;
             this.digest = digest;
             this.parentRef = new WeakReference<>(parent);
+            this.sourceLocation = sourceLocation;
+        }
+
+        java.net.URL sourceLocation() {
+            return sourceLocation;
         }
 
         boolean hasClasses() { return classes != null; }
@@ -129,6 +135,10 @@ final class ShimFields {
         return digest.equals(index.digest);
     }
 
+    java.net.URL shimSourceLocation() {
+        return index.sourceLocation();
+    }
+
     boolean isShim(String owner) {
         if (owner == null || loader instanceof ModClassLoader mods
                 && (mods.absentOnSide(owner) || mods.localImplementation(owner))) {
@@ -162,12 +172,33 @@ final class ShimFields {
         var index = byDigest.get(digest);
         if (index != null) return index;
         String path = "META-INF/decaf/shims/" + digest;
-        if (parent.getResource(path) == null) {
+        java.net.URL marker = parent.getResource(path);
+        if (marker == null) {
             throw new IOException("shim jar and facts table do not match: " + digest);
         }
-        index = new Index(path, digest, parent);
+        index = new Index(path, digest, parent, resolveSourceLocation(marker, path));
         byDigest.put(digest, index);
         return index;
+    }
+
+    private static java.net.URL resolveSourceLocation(java.net.URL marker, String path) {
+        try {
+            if ("jar".equalsIgnoreCase(marker.getProtocol())
+                    && marker.openConnection() instanceof java.net.JarURLConnection jar
+                    && "file".equalsIgnoreCase(jar.getJarFileURL().getProtocol())
+                    && path.equals(jar.getEntryName())) {
+                return jar.getJarFileURL();
+            }
+            if ("file".equalsIgnoreCase(marker.getProtocol())) {
+                String ext = marker.toExternalForm();
+                if (ext.endsWith("/" + path)) {
+                    return java.net.URI.create(ext.substring(0, ext.length() - path.length())).toURL();
+                }
+            }
+        } catch (IOException | IllegalArgumentException ignored) {
+            return null;
+        }
+        return null;
     }
 
     /** 64 lowercase hex characters. A hand-written test: the regex engine costs a cold JVM more. */

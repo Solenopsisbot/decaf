@@ -25643,3 +25643,278 @@ public class GenLdcMt {
         );
     }
 }
+
+/// F2 (review-bootstrap-jvm-6): `RealLoads.isVerifiedInertClass` must require a verified code
+/// source (pinned `fabric-loader-0.20.1.jar` by SHA-256, Decaf's registered shim source, or
+/// `RUNTIME_LOCATION`) plus strict shape checks for `ModInitializer`, `EnvType`, and
+/// `net/fabricmc/loader/api/*` shims — rejecting spoofed `--cp` jars with extra methods, static
+/// initializers, or spoofed shim classes ahead on the class path.
+#[test]
+fn f2_v7_spoofed_fabric_api_and_shims_end_exact_returns() {
+    let work = work("bootstrap-v7-f2-spoof");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+
+    // Compile three spoofed Fabric API / shim classes into separate jars.
+    let compile_spoof_jar = |label: &str, rel_src: &str, code: &str| -> PathBuf {
+        let src_root = work.0.join(format!("spoof-{label}-src"));
+        let out_dir = work.0.join(format!("spoof-{label}-cls"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let src = write(&src_root.join(rel_src), code);
+        javac(&[], &[src], &out_dir);
+        let mut files = Vec::new();
+        collect_class_files(&out_dir, &out_dir, &mut files);
+        let jar_path = work.0.join(format!("spoof-{label}.jar"));
+        let entries: Vec<(&str, Vec<u8>)> = files
+            .iter()
+            .map(|(rel, bytes)| (rel.to_str().unwrap(), bytes.clone()))
+            .collect();
+        fs::write(&jar_path, jar(json!({}), entries)).unwrap();
+        jar_path
+    };
+
+    // 1. Spoofed ModInitializer: 0 fields, 0 superinterfaces, plus static int evil().
+    let spoof_mod_init = compile_spoof_jar(
+        "modinit",
+        "net/fabricmc/api/ModInitializer.java",
+        "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); static int evil() { return 42; } }",
+    );
+    // 2. Spoofed EnvType: enum with CLIENT/SERVER, 0 extra fields, plus static initializer & evil method.
+    let spoof_env_type = compile_spoof_jar(
+        "envtype",
+        "net/fabricmc/api/EnvType.java",
+        "package net.fabricmc.api; public enum EnvType { CLIENT, SERVER; static { System.identityHashCode(EnvType.class); } public static int evil() { return 42; } }",
+    );
+    // 3. Spoofed net/fabricmc/loader/api/SemanticVersion placed ahead of a registered shim jar on --cp.
+    let spoof_semver = compile_spoof_jar(
+        "semver",
+        "net/fabricmc/loader/api/SemanticVersion.java",
+        "package net.fabricmc.loader.api; public interface SemanticVersion { static int evil() { return 99; } }",
+    );
+
+    // Genuine registered shim jar (full-surface mode: `# decaf-shims 1 <digest>`) with valid shapes.
+    let real_shim_dir = work.0.join("real-shim-cls");
+    fs::create_dir_all(&real_shim_dir).unwrap();
+    let real_mod_init_src = write(
+        &work
+            .0
+            .join("real-shim-src/net/fabricmc/api/ModInitializer.java"),
+        "package net.fabricmc.api; public interface ModInitializer { void onInitialize(); }",
+    );
+    let real_prelaunch_src = write(
+        &work
+            .0
+            .join("real-shim-src/net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    let real_env_src = write(
+        &work.0.join("real-shim-src/net/fabricmc/api/EnvType.java"),
+        "package net.fabricmc.api; public enum EnvType { CLIENT, SERVER }",
+    );
+    let real_semver_src = write(
+        &work
+            .0
+            .join("real-shim-src/net/fabricmc/loader/api/SemanticVersion.java"),
+        "package net.fabricmc.loader.api; public interface SemanticVersion {}",
+    );
+    javac(
+        &[],
+        &[
+            real_prelaunch_src,
+            real_mod_init_src,
+            real_env_src,
+            real_semver_src,
+        ],
+        &real_shim_dir,
+    );
+    let shim_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let marker_entry = format!("META-INF/decaf/shims/{shim_digest}");
+    let marker_body = b"I net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint\nI net/fabricmc/api/ModInitializer\nC net/fabricmc/api/EnvType\nI net/fabricmc/loader/api/SemanticVersion\n".to_vec();
+    let mut shim_files = Vec::new();
+    collect_class_files(&real_shim_dir, &real_shim_dir, &mut shim_files);
+    let mut shim_entries: Vec<(&str, Vec<u8>)> = shim_files
+        .iter()
+        .map(|(rel, bytes)| (rel.to_str().unwrap(), bytes.clone()))
+        .collect();
+    shim_entries.push((&marker_entry, marker_body));
+    let real_shim_jar = work.0.join("real-shims.jar");
+    fs::write(&real_shim_jar, jar(json!({}), shim_entries)).unwrap();
+
+    // Compile mod fixture against the spoof jars (so static evil() compiles cleanly).
+    rt.compile_with(
+        &[(
+            "demo/F2V7.java",
+            r#"package demo;
+public class F2V7 {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static void useModInit() { sum += net.fabricmc.api.ModInitializer.evil(); }
+    public static void useEnvType() { sum += net.fabricmc.api.EnvType.SERVER.ordinal(); }
+    public static void useSemver() { sum += net.fabricmc.loader.api.SemanticVersion.class.getName().length(); }
+    public static void useRealModInit() { sum += net.fabricmc.api.ModInitializer.class.getName().length(); }
+}"#,
+        )],
+        &[
+            spoof_mod_init.clone(),
+            spoof_env_type.clone(),
+            spoof_semver.clone(),
+        ],
+    );
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Subcase 1: spoofed ModInitializer with static evil() on --cp -> MUST end exact_returns at 1.
+    let jar1 = rt.jar(
+        "f2v7-modinit.jar",
+        json!({"schemaVersion":1,"id":"f2v7a","version":"1",
+               "entrypoints":{"preLaunch":["demo.F2V7::quiet","demo.F2V7::useModInit","demo.F2V7::quiet"]}}),
+        &["demo/F2V7"],
+        Vec::new(),
+    );
+    let r1 = rt.launch_with(
+        &cwd,
+        &[&jar1],
+        "preLaunch,main,server",
+        &[spoof_mod_init],
+        "",
+    );
+    assert_eq!(
+        r1["failed"],
+        json!([]),
+        "F2 spoofed ModInitializer must not fail: {r1}"
+    );
+    assert_eq!(
+        r1["exact_returns"]["count"], 1,
+        "F2 spoofed ModInitializer with static method must end exact_returns at 1: {r1}"
+    );
+
+    // Subcase 2: spoofed EnvType with static initializer on --cp -> MUST end exact_returns at 1.
+    let jar2 = rt.jar(
+        "f2v7-envtype.jar",
+        json!({"schemaVersion":1,"id":"f2v7b","version":"1",
+               "entrypoints":{"preLaunch":["demo.F2V7::quiet","demo.F2V7::useEnvType","demo.F2V7::quiet"]}}),
+        &["demo/F2V7"],
+        Vec::new(),
+    );
+    let r2 = rt.launch_with(
+        &cwd,
+        &[&jar2],
+        "preLaunch,main,server",
+        &[spoof_env_type],
+        "",
+    );
+    assert_eq!(
+        r2["failed"],
+        json!([]),
+        "F2 spoofed EnvType must not fail: {r2}"
+    );
+    assert_eq!(
+        r2["exact_returns"]["count"], 1,
+        "F2 spoofed EnvType with static initializer must end exact_returns at 1: {r2}"
+    );
+
+    // Subcase 3: spoofed net/fabricmc/loader/api/SemanticVersion placed AHEAD of registered shim jar.
+    let work_full = self::work("bootstrap-v7-f2-full");
+    let mut rt_full = Runtime::new(&work_full).unwrap();
+    let full_facts = work_full.0.join("full-facts.txt");
+    fs::write(
+        &full_facts,
+        format!(
+            "# decaf-shims 1 {shim_digest}\n\
+             C 0x0601 net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint java/lang/Object\n\
+             C 0x0601 net/fabricmc/api/ModInitializer java/lang/Object\n\
+             C 0x4031 net/fabricmc/api/EnvType java/lang/Enum\n\
+             C 0x0601 net/fabricmc/loader/api/SemanticVersion java/lang/Object\n"
+        ),
+    )
+    .unwrap();
+    rt_full.facts = full_facts;
+    let jar3 = rt.jar(
+        "f2v7-semver.jar",
+        json!({"schemaVersion":1,"id":"f2v7c","version":"1",
+               "entrypoints":{"preLaunch":["demo.F2V7::quiet","demo.F2V7::useSemver","demo.F2V7::quiet"]}}),
+        &["demo/F2V7"],
+        Vec::new(),
+    );
+    let mut cp_spoof_ahead = vec![
+        rt_full.classes.as_path(),
+        spoof_semver.as_path(),
+        real_shim_jar.as_path(),
+    ];
+    cp_spoof_ahead.extend(rt_full.libs.iter().map(PathBuf::as_path));
+    let r3 = rt_full.run(&cwd, &[&jar3], "preLaunch,main,server", &cp_spoof_ahead, "");
+    assert_eq!(
+        r3["failed"],
+        json!([]),
+        "F2 spoofed SemanticVersion must not fail: {r3}"
+    );
+    assert_eq!(
+        r3["exact_returns"]["count"], 1,
+        "F2 spoofed SemanticVersion ahead of registered shim jar must end exact_returns at 1: {r3}"
+    );
+
+    // Subcase 4 (Negative twin #1): genuine registered shim jar with ModInitializer, EnvType, SemanticVersion stays exact.
+    let jar4 = rt.jar(
+        "f2v7-realshim.jar",
+        json!({"schemaVersion":1,"id":"f2v7d","version":"1",
+               "entrypoints":{"preLaunch":["demo.F2V7::useRealModInit","demo.F2V7::useEnvType","demo.F2V7::useSemver"]}}),
+        &["demo/F2V7"],
+        Vec::new(),
+    );
+    let mut cp_real_shim = vec![rt_full.classes.as_path(), real_shim_jar.as_path()];
+    cp_real_shim.extend(rt_full.libs.iter().map(PathBuf::as_path));
+    let r4 = rt_full.run(&cwd, &[&jar4], "preLaunch,main,server", &cp_real_shim, "");
+    assert_eq!(
+        r4["failed"],
+        json!([]),
+        "F2 genuine shim jar must not fail: {r4}"
+    );
+    assert_eq!(
+        r4["exact_returns"]["count"], 3,
+        "F2 genuine registered shim jar must stay exact: {r4}"
+    );
+    assert!(
+        r4["exact_returns"]["ended_by"].is_null(),
+        "F2 genuine registered shim jar ended_by must be null: {r4}"
+    );
+
+    // Subcase 5 (Negative twin #2): pinned fabric-loader-0.20.1.jar (if fetched in scratch/loader) stays exact.
+    let pinned_loader = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("scratch/loader/fabric-loader-0.20.1.jar");
+    if pinned_loader.is_file() {
+        let jar5 = rt.jar(
+            "f2v7-loader.jar",
+            json!({"schemaVersion":1,"id":"f2v7e","version":"1",
+                   "entrypoints":{"preLaunch":["demo.F2V7::useRealModInit","demo.F2V7::useEnvType","demo.F2V7::quiet"]}}),
+            &["demo/F2V7"],
+            Vec::new(),
+        );
+        let r5 = rt.launch_with(
+            &cwd,
+            &[&jar5],
+            "preLaunch,main,server",
+            &[pinned_loader],
+            "",
+        );
+        assert_eq!(
+            r5["failed"],
+            json!([]),
+            "F2 pinned fabric-loader must not fail: {r5}"
+        );
+        assert_eq!(
+            r5["exact_returns"]["count"], 3,
+            "F2 pinned fabric-loader-0.20.1.jar must stay exact: {r5}"
+        );
+        assert!(
+            r5["exact_returns"]["ended_by"].is_null(),
+            "F2 pinned fabric-loader ended_by must be null: {r5}"
+        );
+    }
+}
