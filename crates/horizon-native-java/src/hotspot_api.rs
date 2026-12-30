@@ -1595,7 +1595,9 @@ impl HostContext<'_, '_> {
             return None;
         }
         let path = host_path::sandbox_canonical(raw);
-        (!path.starts_with(crate::library_dispatch::MOD_ROOT_PREFIX)).then_some(path)
+        (file_attributes::within_modelled_roots(&path)
+            && !path.starts_with(crate::library_dispatch::MOD_ROOT_PREFIX))
+        .then_some(path)
     }
 
     /// Whether the game file `raw` (a path's text as Java holds it) is known to be missing with
@@ -3296,6 +3298,35 @@ mod tests {
         ctx.mark_path_unknown("/");
         assert!(!ctx.file_known_absent("config/gone"));
         assert_eq!(ctx.file_epoch(), (true, None));
+    }
+
+    #[test]
+    fn attribute_path_rejects_paths_outside_modelled_roots() {
+        let mut session = HostSession::new(
+            NativeJar::default(),
+            StdHost::new(),
+            Arc::new(Routes::default()),
+        );
+        let ctx = session.enter();
+        assert_eq!(
+            ctx.attribute_path("config/missing.ini").as_deref(),
+            Some("/horizon/game/config/missing.ini")
+        );
+        assert_eq!(
+            ctx.attribute_path("/horizon/game/config/missing.ini")
+                .as_deref(),
+            Some("/horizon/game/config/missing.ini")
+        );
+        for outside in [
+            "/tmp/x",
+            "/etc/hosts",
+            "/horizon/other",
+            "/",
+            "mods/a.jar",
+            "/horizon/game/mods/a.jar",
+        ] {
+            assert_eq!(ctx.attribute_path(outside), None, "{outside}");
+        }
     }
 
     #[test]
