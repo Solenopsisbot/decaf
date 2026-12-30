@@ -43,6 +43,7 @@ mod handles;
 mod holder_references;
 mod item_values;
 mod lanes;
+mod live_translations;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -72,6 +73,9 @@ mod vec3_values;
 mod voxel_shapes;
 mod worker_files;
 pub use attachment_targets::player_cloned;
+#[cfg(test)]
+pub(crate) use live_translations::running_mod_call;
+pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
@@ -13674,12 +13678,14 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                env.call_method(
-                    &action,
-                    "accept",
-                    "(Ljava/lang/Object;)V",
-                    &[JValue::Object(&value)],
-                )?;
+                mod_call(|| {
+                    env.call_method(
+                        &action,
+                        "accept",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(&value)],
+                    )
+                })?;
                 env.delete_local_ref(action)?;
                 Ok(Some(value))
             } else {
@@ -13691,9 +13697,9 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                let made = env
-                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
-                    .l()?;
+                let made =
+                    mod_call(|| env.call_method(&factory, "get", "()Ljava/lang/Object;", &[]))?
+                        .l()?;
                 env.delete_local_ref(factory)?;
                 Ok(Some(made))
             }

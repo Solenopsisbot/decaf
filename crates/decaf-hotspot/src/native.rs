@@ -33,7 +33,7 @@ pub fn boundary<'local, T: Copy>(
         return fallback;
     };
     let ladder = horizon_native_java::epoch_ladder::enter();
-    let value = match catch(|| body(env)) {
+    let value = match catch(|| crate::bridge::native_body(|| body(env))) {
         Some(value) => value,
         None => {
             throw_panic(env);
