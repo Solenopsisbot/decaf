@@ -841,7 +841,8 @@ anything below it, is counted. A name is the first segment under `/horizon/game`
 | `server.properties`, `eula.txt`, `world`, `usercache.json`, `ops.json`, `whitelist.json`, `banned-ips.json`, `banned-players.json` | after the last `server` entrypoint | after the entrypoints, server |
 
 A mod that wrote `server.properties` chose `level-name` and more, so then the whole game folder
-is marked after the entrypoints. The list is of names the launch is known to make. It is not a
+is marked after the entrypoints. Where a counted call has already made the root unknown, nothing
+is added: the declared session files keep their answers. The list is of names the launch is known to make. It is not a
 proof that nothing else makes a file: a name it lacks is still answered absent.
 
 `config`, `mods` and the game folder itself are known directories whose listing is unknown, as

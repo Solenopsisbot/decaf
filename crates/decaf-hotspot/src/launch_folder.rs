@@ -93,11 +93,16 @@ pub(crate) fn made_after_entrypoints(client: bool, properties_written: bool) -> 
     }
 }
 
-/// [`made_after_entrypoints`], applied to the open session.
+/// [`made_after_entrypoints`], applied to the open session. Where the root is unknown there is
+/// nothing to add, and a mark on the game folder would also take the declared session files'
+/// exemption from the root's mark.
 pub(crate) fn mark_after_entrypoints(
     context: &mut horizon_native_java::hotspot_api::HostContext<'_, '_>,
     client: bool,
 ) {
+    if context.file_held_or_unknown("/") {
+        return;
+    }
     let written = context.file_held_or_unknown(&format!("{GAME}/server.properties"));
     let paths = made_after_entrypoints(client, written);
     context.mark_made_by_game(paths.iter().map(String::as_str));
@@ -125,5 +130,25 @@ mod tests {
         }
         assert!(made_after_entrypoints(true, false).is_empty());
         assert_eq!(made_after_entrypoints(false, true), ["/horizon/game"]);
+    }
+
+    #[test]
+    fn a_written_server_properties_leaves_the_game_folder_unknown() {
+        use horizon_native_java::hotspot_api::HostSession;
+        for (mark, anything) in [
+            (None, false),
+            (Some("/horizon/game/server.properties"), true),
+        ] {
+            let mut session =
+                HostSession::new(Default::default(), Default::default(), Default::default());
+            let mut context = session.enter();
+            if let Some(path) = mark {
+                context.mark_path_unknown(path);
+            }
+            mark_after_entrypoints(&mut context, false);
+            let unknown = |name: &str| context.file_held_or_unknown(&format!("{GAME}/{name}"));
+            assert!(unknown("world/level.dat"), "{mark:?}");
+            assert_eq!(unknown("a-mods-folder/x"), anything, "{mark:?}");
+        }
     }
 }
