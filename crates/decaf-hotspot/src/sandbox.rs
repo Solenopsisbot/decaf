@@ -5440,6 +5440,23 @@ mod tests {
                 assert!(actual.unwrap().unwrap().parse::<i64>().is_ok());
                 continue;
             }
+            if method == "resource" {
+                // The probe's second lookup, `/java/lang/Object.class`, answers null on both
+                // runtimes; a real launch answers the JDK's bytes. HotSpot counts that one
+                // lookup (docs/hotspot/sandbox.md, "Game libraries").
+                assert_eq!(actual, Ok(Some("seeded".into())));
+                assert!(interpreter_counts.is_empty(), "{interpreter_counts:?}");
+                assert_eq!(
+                    hotspot_counts,
+                    [(
+                        "java/lang/Class#getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;"
+                            .to_owned(),
+                        1
+                    )]
+                );
+                assert!(refusals.is_empty(), "{refusals:?}");
+                continue;
+            }
             if method == "localLookup" {
                 // The interpreter counts it. HotSpot answers a class of the mod's own loader.
                 assert_eq!(interpreter_counts, [(LOOKUP_CLASS.to_owned(), 1)]);
