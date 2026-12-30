@@ -336,6 +336,8 @@ final class Trials {
                 states.put(b, type("net.minecraft.world.level.block.Block").getMethod("defaultBlockState").invoke(block));
             }
             homes();
+            // The real start loads the data packs before its stop, and that initializes this class.
+            type("net.minecraft.world.item.crafting.RecipeManager");
             // The host lends this JVM a block of entity ids that it will not use itself.
             ((java.util.concurrent.atomic.AtomicInteger) field(null, type("net.minecraft.server.level.ServerLevel"), "ENTITY_COUNTER"))
                 .set(1 << 30);
