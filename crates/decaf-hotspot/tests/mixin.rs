@@ -26048,3 +26048,326 @@ public class B1V8 {
         );
     }
 }
+
+/// B2 (review-bootstrap-jvm-7): `RealLoads.inspectValue` must never invoke interface getters on
+/// mod-implemented `Type`/`Annotation`/`AnnotatedType`/`MethodHandleInfo`/`Proxy`/collection
+/// objects, and must never eagerly call lazy `TypeVariable#getBounds()` or
+/// `WildcardType#getUpperBounds()`. Also verifies a general table of value kinds (stream,
+/// iterator, mod collection, proxy, mod `Type`, mod `Annotation`, mod `AnnotatedType`, mod
+/// `MethodHandleInfo`, lazily failing `TypeVariable`, and arrays of each) for exact identity,
+/// zero calls into mod code, zero thrown exceptions, and fail-closed marking at `Boundary.Site`.
+#[test]
+fn b2_v8_mod_types_lazy_bounds_and_value_table_are_unobservable() {
+    let work = work("bootstrap-v8-b2-unobservable");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile(&[
+        ("demo/AbsentBound.java", "package demo; public class AbsentBound {}"),
+        (
+            "demo/LazyHolder.java",
+            r#"package demo;
+import java.util.List;
+public class LazyHolder<T extends AbsentBound> {
+    public List<? extends AbsentBound> wildcardField;
+}"#,
+        ),
+        (
+            "demo/B2V8.java",
+            r#"package demo;
+import java.lang.annotation.Annotation;
+import java.lang.invoke.MethodHandleInfo;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.stream.Stream;
+public class B2V8 {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+
+    public static final class ModPT implements ParameterizedType {
+        public int calls;
+        @Override public Type[] getActualTypeArguments() { calls++; return new Type[0]; }
+        @Override public Type getRawType() { calls++; return String.class; }
+        @Override public Type getOwnerType() { calls++; return null; }
+    }
+
+    public static final class ModAnn implements Annotation {
+        public int calls;
+        @Override public Class<? extends Annotation> annotationType() { calls++; return Override.class; }
+    }
+
+    public static final class ModAT implements AnnotatedType {
+        public int calls;
+        @Override public Type getType() { calls++; return String.class; }
+        @Override public <T extends Annotation> T getAnnotation(Class<T> c) { calls++; return null; }
+        @Override public Annotation[] getAnnotations() { calls++; return new Annotation[0]; }
+        @Override public Annotation[] getDeclaredAnnotations() { calls++; return new Annotation[0]; }
+    }
+
+    public static final class ModMHI implements MethodHandleInfo {
+        public int calls;
+        @Override public int getReferenceKind() { calls++; return REF_invokeStatic; }
+        @Override public Class<?> getDeclaringClass() { calls++; return String.class; }
+        @Override public String getName() { calls++; return "valueOf"; }
+        @Override public MethodType getMethodType() { calls++; return MethodType.methodType(String.class); }
+        @Override public <T extends Member> T reflectAs(Class<T> expected, java.lang.invoke.MethodHandles.Lookup l) {
+            calls++; return null;
+        }
+        @Override public int getModifiers() { calls++; return Modifier.PUBLIC; }
+    }
+
+    public static final class ModCol extends AbstractCollection<Object> {
+        public int calls;
+        @Override public Iterator<Object> iterator() { calls++; return Collections.emptyIterator(); }
+        @Override public int size() { calls++; return 0; }
+        @Override public Object[] toArray() { calls++; return new Object[0]; }
+        @Override public boolean equals(Object o) { calls++; return super.equals(o); }
+        @Override public int hashCode() { calls++; return super.hashCode(); }
+    }
+
+    public static final class ModIter implements Iterator<Object> {
+        public int calls;
+        @Override public boolean hasNext() { calls++; return true; }
+        @Override public Object next() { calls++; return "x"; }
+    }
+
+    public static void modParameterizedTypePass() {
+        ModPT t = new ModPT();
+        Type[] copy = Arrays.copyOf(new Type[]{t}, 1);
+        if (copy[0] != t) throw new AssertionError("copy[0] != t");
+        if (t.calls != 0) throw new AssertionError("ModPT had extra calls: " + t.calls);
+        List<Type> l = List.of(t);
+        if (l.get(0) != t) throw new AssertionError("List.get(0) != t");
+        if (t.calls != 0) throw new AssertionError("ModPT had extra calls after List.get: " + t.calls);
+        sum += 1;
+    }
+
+    public static void lazyTypeVariableClean() {
+        TypeVariable<?>[] tvs = LazyHolder.class.getTypeParameters();
+        if (tvs.length != 1 || !"T".equals(tvs[0].getName())) {
+            throw new AssertionError("unexpected type parameter: " + Arrays.toString(tvs));
+        }
+        sum += 1;
+    }
+
+    public static void lazyTypeVariableThrowsOnModAsk() {
+        TypeVariable<?>[] tvs = LazyHolder.class.getTypeParameters();
+        if (!"T".equals(tvs[0].getName())) throw new AssertionError("wrong name");
+        boolean threw = false;
+        try {
+            tvs[0].getBounds();
+        } catch (TypeNotPresentException expected) {
+            threw = true;
+        }
+        if (!threw) throw new AssertionError("expected TypeNotPresentException when mod calls getBounds()");
+        sum += 1;
+    }
+
+    public static void lazyWildcardThrowsOnModAsk() throws Exception {
+        Type t = LazyHolder.class.getDeclaredField("wildcardField").getGenericType();
+        WildcardType wt = (WildcardType) ((ParameterizedType) t).getActualTypeArguments()[0];
+        boolean threw = false;
+        try {
+            wt.getUpperBounds();
+        } catch (TypeNotPresentException expected) {
+            threw = true;
+        }
+        if (!threw) throw new AssertionError("expected TypeNotPresentException when mod calls getUpperBounds()");
+        sum += 1;
+    }
+
+    public static Object held;
+    public static Object echo() { return held; }
+
+    private static Object reflectReturn(Object v) throws Exception {
+        held = v;
+        Method m = B2V8.class.getDeclaredMethod("echo");
+        return m.invoke(null);
+    }
+
+    private static void checkPassZeroCalls(Object v, java.util.function.IntSupplier counter, String label) {
+        int before = counter.getAsInt();
+        Object fromList = List.of(v).get(0);
+        if (fromList != v) throw new AssertionError(label + " List.get changed identity");
+        Object[] copy = Arrays.copyOf(new Object[]{v}, 1);
+        if (copy[0] != v) throw new AssertionError(label + " Arrays.copyOf changed identity");
+        if (counter.getAsInt() != before) {
+            throw new AssertionError(label + " PASS called mod code: " + (counter.getAsInt() - before));
+        }
+    }
+
+    public static void generalTablePass() throws Exception {
+        Stream<String> s = Stream.of("a");
+        ModIter it = new ModIter();
+        ModCol col = new ModCol();
+        int[] runnableProxyCalls = {0};
+        Object runnableProxy = Proxy.newProxyInstance(
+                B2V8.class.getClassLoader(),
+                new Class<?>[]{Runnable.class},
+                (p, m, a) -> { runnableProxyCalls[0]++; return null; });
+        ModPT pt = new ModPT();
+        ModAnn ann = new ModAnn();
+        ModAT at = new ModAT();
+        ModMHI mhi = new ModMHI();
+        TypeVariable<?> tv = LazyHolder.class.getTypeParameters()[0];
+
+        checkPassZeroCalls(s, () -> 0, "stream");
+        checkPassZeroCalls(it, () -> it.calls, "iterator");
+        checkPassZeroCalls(col, () -> col.calls, "mod-collection");
+        checkPassZeroCalls(runnableProxy, () -> runnableProxyCalls[0], "runnable-proxy");
+        checkPassZeroCalls(pt, () -> pt.calls, "mod-type");
+        checkPassZeroCalls(ann, () -> ann.calls, "mod-annotation");
+        checkPassZeroCalls(at, () -> at.calls, "mod-annotated-type");
+        checkPassZeroCalls(mhi, () -> mhi.calls, "mod-mhi");
+        checkPassZeroCalls(tv, () -> 0, "lazy-tv");
+
+        // Arrays of each kind.
+        checkPassZeroCalls(new Stream<?>[]{s}, () -> 0, "stream[]");
+        checkPassZeroCalls(new Iterator<?>[]{it}, () -> it.calls, "iterator[]");
+        checkPassZeroCalls(new Collection<?>[]{col}, () -> col.calls, "mod-collection[]");
+        checkPassZeroCalls(new Object[]{runnableProxy}, () -> runnableProxyCalls[0], "runnable-proxy[]");
+        checkPassZeroCalls(new Type[]{pt}, () -> pt.calls, "mod-type[]");
+        checkPassZeroCalls(new Annotation[]{ann}, () -> ann.calls, "mod-annotation[]");
+        checkPassZeroCalls(new AnnotatedType[]{at}, () -> at.calls, "mod-annotated-type[]");
+        checkPassZeroCalls(new MethodHandleInfo[]{mhi}, () -> mhi.calls, "mod-mhi[]");
+        checkPassZeroCalls(new TypeVariable<?>[]{tv}, () -> 0, "lazy-tv[]");
+
+        // Stream still unconsumed after passing through List.get and Arrays.copyOf.
+        if (!List.of("a").equals(s.toList())) throw new AssertionError("stream broken");
+        sum += 1;
+    }
+
+    public static void generalTableClassCarryingProxyPass() {
+        int[] proxyCalls = {0};
+        Object proxy = Proxy.newProxyInstance(
+                B2V8.class.getClassLoader(),
+                new Class<?>[]{ParameterizedType.class, Annotation.class, List.class},
+                (p, m, a) -> { proxyCalls[0]++; return null; });
+        checkPassZeroCalls(proxy, () -> proxyCalls[0], "class-carrying-proxy");
+        checkPassZeroCalls(new Object[]{proxy}, () -> proxyCalls[0], "class-carrying-proxy[]");
+        sum += 1;
+    }
+
+    public static void reflectStream() throws Exception {
+        Stream<String> s = Stream.of("a");
+        if (reflectReturn(s) != s) throw new AssertionError("stream identity");
+        if (!List.of("a").equals(s.toList())) throw new AssertionError("stream consumed");
+    }
+    public static void reflectIter() throws Exception {
+        ModIter it = new ModIter();
+        if (reflectReturn(it) != it || it.calls != 0) throw new AssertionError("iter calls=" + it.calls);
+    }
+    public static void reflectModCol() throws Exception {
+        ModCol col = new ModCol();
+        if (reflectReturn(col) != col || col.calls != 0) throw new AssertionError("col calls=" + col.calls);
+    }
+    public static void reflectProxy() throws Exception {
+        int[] calls = {0};
+        Object proxy = Proxy.newProxyInstance(
+                B2V8.class.getClassLoader(),
+                new Class<?>[]{ParameterizedType.class, Annotation.class},
+                (p, m, a) -> { calls[0]++; return null; });
+        if (reflectReturn(proxy) != proxy || calls[0] != 0) throw new AssertionError("proxy calls=" + calls[0]);
+    }
+    public static void reflectModType() throws Exception {
+        ModPT pt = new ModPT();
+        if (reflectReturn(pt) != pt || pt.calls != 0) throw new AssertionError("pt calls=" + pt.calls);
+    }
+    public static void reflectModAnn() throws Exception {
+        ModAnn ann = new ModAnn();
+        if (reflectReturn(ann) != ann || ann.calls != 0) throw new AssertionError("ann calls=" + ann.calls);
+    }
+    public static void reflectUnmodifiableList() throws Exception {
+        ModCol col = new ModCol();
+        Collection<Object> wrapped = Collections.unmodifiableCollection(col);
+        if (reflectReturn(wrapped) != wrapped || col.calls != 0) throw new AssertionError("wrapped calls=" + col.calls);
+    }
+    public static void reflectArrayOfModType() throws Exception {
+        ModPT pt = new ModPT();
+        Type[] arr = new Type[]{pt};
+        if (reflectReturn(arr) != arr || pt.calls != 0) throw new AssertionError("arr pt calls=" + pt.calls);
+    }
+    public static void reflectLazyTv() throws Exception {
+        TypeVariable<?> tv = LazyHolder.class.getTypeParameters()[0];
+        if (reflectReturn(tv) != tv) throw new AssertionError("tv identity");
+    }
+}"#,
+        ),
+    ]);
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Note: demo/AbsentBound is intentionally omitted from every jar so it is absent at runtime.
+    let mod_classes = &[
+        "demo/LazyHolder",
+        "demo/B2V8",
+        "demo/B2V8$ModPT",
+        "demo/B2V8$ModAnn",
+        "demo/B2V8$ModAT",
+        "demo/B2V8$ModMHI",
+        "demo/B2V8$ModCol",
+        "demo/B2V8$ModIter",
+    ];
+
+    for (tag, entry) in [
+        ("mod-pt-pass", "demo.B2V8::modParameterizedTypePass"),
+        ("lazy-tv-clean", "demo.B2V8::lazyTypeVariableClean"),
+        ("lazy-tv-ask", "demo.B2V8::lazyTypeVariableThrowsOnModAsk"),
+        ("lazy-wt-ask", "demo.B2V8::lazyWildcardThrowsOnModAsk"),
+        ("general-table-pass", "demo.B2V8::generalTablePass"),
+        ("reflect-lazy-tv", "demo.B2V8::reflectLazyTv"),
+    ] {
+        let j = rt.jar(
+            &format!("b2v8-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b2v8_{}", tag.replace('-', "_")),"version":"1",
+                   "entrypoints":{"preLaunch":["demo.B2V8::quiet", entry, "demo.B2V8::quiet"]}}),
+            mod_classes,
+            Vec::new(),
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &[], "");
+        assert_eq!(r["failed"], json!([]), "B2 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 3,
+            "B2 {tag} must stay exact: {r}"
+        );
+        assert!(
+            r["exact_returns"]["ended_by"].is_null(),
+            "B2 {tag} ended_by must be null: {r}"
+        );
+    }
+
+    // Rule 1 & 2: Boundary.Site / watched-owner returns of stream, iterator, mod collection,
+    // class-carrying proxy, mod Type, mod Annotation, wrapped JDK collection, and array of mod
+    // Type keep identity, make zero calls into mod code, throw nothing, and fail closed
+    // (exact_returns marked at 1).
+    for (tag, entry) in [
+        (
+            "proxy-class-carrying-pass",
+            "demo.B2V8::generalTableClassCarryingProxyPass",
+        ),
+        ("reflect-stream", "demo.B2V8::reflectStream"),
+        ("reflect-iter", "demo.B2V8::reflectIter"),
+        ("reflect-mod-col", "demo.B2V8::reflectModCol"),
+        ("reflect-proxy", "demo.B2V8::reflectProxy"),
+        ("reflect-mod-type", "demo.B2V8::reflectModType"),
+        ("reflect-mod-ann", "demo.B2V8::reflectModAnn"),
+        ("reflect-unmod-col", "demo.B2V8::reflectUnmodifiableList"),
+        ("reflect-arr-mod-type", "demo.B2V8::reflectArrayOfModType"),
+    ] {
+        let j = rt.jar(
+            &format!("b2v8-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b2v8_{}", tag.replace('-', "_")),"version":"1",
+                   "entrypoints":{"preLaunch":["demo.B2V8::quiet", entry, "demo.B2V8::quiet"]}}),
+            mod_classes,
+            Vec::new(),
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &[], "");
+        assert_eq!(r["failed"], json!([]), "B2 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "B2 {tag} must fail closed at 1 with zero mod calls: {r}"
+        );
+    }
+}

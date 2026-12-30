@@ -3,10 +3,13 @@ package decaf.rt.sandbox;
 import java.io.IOException;
 import java.lang.annotation.Annotation;
 import java.lang.invoke.CallSite;
+import java.lang.invoke.ConstantCallSite;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandleInfo;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.MutableCallSite;
 import java.lang.invoke.VarHandle;
+import java.lang.invoke.VolatileCallSite;
 import java.lang.reflect.AnnotatedType;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
@@ -33,6 +36,7 @@ import java.util.Enumeration;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -334,6 +338,63 @@ public final class RealLoads {
     private static final int MAX_INSPECT_DEPTH = 4;
     private static final int MAX_INSPECT_ELEMENTS = 4096;
 
+    /** Exact boot-loaded JDK {@code AnnotatedType} classes whose {@code getType()} reads a final field. */
+    private static final Set<String> JDK_ANNOTATED_TYPE_CLASSES = Set.of(
+            "sun.reflect.annotation.AnnotatedTypeFactory$AnnotatedTypeBaseImpl",
+            "sun.reflect.annotation.AnnotatedTypeFactory$AnnotatedArrayTypeImpl",
+            "sun.reflect.annotation.AnnotatedTypeFactory$AnnotatedParameterizedTypeImpl",
+            "sun.reflect.annotation.AnnotatedTypeFactory$AnnotatedTypeVariableImpl",
+            "sun.reflect.annotation.AnnotatedTypeFactory$AnnotatedWildcardTypeImpl");
+
+    /**
+     * Exact boot-loaded JDK random-access {@code List} classes whose {@code size()} and indexed
+     * {@code get(int)} read internal fields/arrays directly without wrapping a mod collection,
+     * allocating an iterator, or calling foreign {@code equals}/{@code hashCode}.
+     */
+    private static final Set<String> JDK_INDEXABLE_LISTS = Set.of(
+            "java.util.ImmutableCollections$List12",
+            "java.util.ImmutableCollections$ListN",
+            "java.util.Collections$EmptyList",
+            "java.util.Collections$SingletonList",
+            "java.util.Arrays$ArrayList",
+            "java.util.ArrayList",
+            "java.util.concurrent.CopyOnWriteArrayList");
+
+    /** Exact boot-loaded immutable JDK {@code Set} classes whose {@code toArray()} copies internal storage directly. */
+    private static final Set<String> JDK_IMMUTABLE_SETS = Set.of(
+            "java.util.ImmutableCollections$Set12",
+            "java.util.ImmutableCollections$SetN",
+            "java.util.Collections$SingletonSet");
+
+    /** Exact boot-loaded immutable JDK {@code Map} classes whose {@code entrySet()} walks internal storage directly. */
+    private static final Set<String> JDK_IMMUTABLE_MAPS = Set.of(
+            "java.util.ImmutableCollections$Map1",
+            "java.util.ImmutableCollections$MapN");
+
+    /** Exact boot-loaded JDK {@code Map.Entry} classes whose {@code getKey()}/{@code getValue()} read final/plain fields. */
+    private static final Set<String> JDK_PURE_MAP_ENTRIES = Set.of(
+            "java.util.KeyValueHolder",
+            "java.util.AbstractMap$SimpleEntry",
+            "java.util.AbstractMap$SimpleImmutableEntry",
+            "java.util.HashMap$Node",
+            "java.util.LinkedHashMap$Entry",
+            "java.util.concurrent.ConcurrentHashMap$MapEntry");
+
+    private static boolean isClassCarryingInterface(Object value) {
+        return value instanceof Type
+                || value instanceof AnnotatedType
+                || value instanceof Annotation
+                || value instanceof MethodHandleInfo
+                || value instanceof CallSite
+                || value instanceof Collection<?>
+                || value instanceof Map<?, ?>
+                || value instanceof Map.Entry<?, ?>
+                || value instanceof Stream<?>
+                || value instanceof Iterator<?>
+                || value instanceof Spliterator<?>
+                || value instanceof Enumeration<?>;
+    }
+
     /**
      * F1: whether a {@code Boundary.Site} static return type can carry or embed a {@code Class} or
      * non-inert parent object. Every non-primitive, non-leaf-value return type is checked at the
@@ -536,15 +597,22 @@ public final class RealLoads {
     private static void inspectValue(decaf.rt.ModClassLoader mods,
             Object value, boolean inspectContainers, IdentityHashMap<Object, Boolean> seen, int depth) {
         if (value == null || decaf.rt.Placeholders.isPlaceholder(value)) return;
+        Class<?> rt = value.getClass();
+        if (rt == String.class || rt == Integer.class || rt == Long.class
+                || rt == Boolean.class || rt == Double.class || rt == Float.class
+                || rt == Byte.class || rt == Short.class || rt == Character.class) {
+            return;
+        }
         if (depth > MAX_INSPECT_DEPTH) {
-            sign(EXACT_OUTSIDE, "deeply nested result " + value.getClass().getName());
+            sign(EXACT_OUTSIDE, "deeply nested result " + rt.getName());
             return;
         }
-        if (value instanceof Class<?> cls) {
-            checkParentClass(mods, cls);
+        if (rt == Class.class) {
+            checkParentClass(mods, (Class<?>) value);
             return;
         }
-        if (value instanceof Class<?>[] classes) {
+        if (rt == Class[].class) {
+            Class<?>[] classes = (Class<?>[]) value;
             if (classes.length > MAX_INSPECT_ELEMENTS) {
                 sign(EXACT_OUTSIDE, "large Class[] result length " + classes.length);
                 return;
@@ -552,117 +620,9 @@ public final class RealLoads {
             for (Class<?> cls : classes) checkParentClass(mods, cls);
             return;
         }
-        if (value instanceof MethodType mt) {
-            checkMethodType(mods, mt);
-            return;
-        }
-        if (value instanceof MethodHandle mh) {
-            checkMethodType(mods, mh.type());
-            return;
-        }
-        if (value instanceof VarHandle vh) {
-            checkParentClass(mods, vh.varType());
-            for (Class<?> c : vh.coordinateTypes()) checkParentClass(mods, c);
-            return;
-        }
-        if (value instanceof MethodHandleInfo info) {
-            checkParentClass(mods, info.getDeclaringClass());
-            checkMethodType(mods, info.getMethodType());
-            return;
-        }
-        if (value instanceof CallSite cs) {
-            checkMethodType(mods, cs.type());
-            return;
-        }
-        if (value instanceof Enum<?> e) {
-            checkParentClass(mods, e.getDeclaringClass());
-            checkParentClass(mods, e.getClass());
-            return;
-        }
-        if (value instanceof Method m) {
-            checkExecutable(mods, m);
-            checkParentClass(mods, m.getReturnType());
-            return;
-        }
-        if (value instanceof Constructor<?> c) {
-            checkExecutable(mods, c);
-            return;
-        }
-        if (value instanceof Field f) {
-            checkParentClass(mods, f.getDeclaringClass());
-            checkParentClass(mods, f.getType());
-            return;
-        }
-        if (value instanceof Parameter p) {
-            checkParentClass(mods, p.getType());
-            checkParentClass(mods, p.getDeclaringExecutable().getDeclaringClass());
-            return;
-        }
-        if (value instanceof RecordComponent rc) {
-            checkParentClass(mods, rc.getDeclaringRecord());
-            checkParentClass(mods, rc.getType());
-            return;
-        }
-        if (value instanceof Annotation ann) {
-            checkParentClass(mods, ann.annotationType());
-            return;
-        }
-        if (value instanceof AnnotatedType at) {
-            if (seen == null) seen = new IdentityHashMap<>();
-            if (seen.put(at, Boolean.TRUE) == null) {
-                inspectValue(mods, at.getType(), inspectContainers, seen, depth + 1);
-            }
-            return;
-        }
-        if (value instanceof Type) {
-            if (seen == null) seen = new IdentityHashMap<>();
-            if (seen.put(value, Boolean.TRUE) != null) return;
-            if (value instanceof ParameterizedType pt) {
-                inspectValue(mods, pt.getRawType(), inspectContainers, seen, depth + 1);
-                inspectValue(mods, pt.getOwnerType(), inspectContainers, seen, depth + 1);
-                for (Type arg : pt.getActualTypeArguments()) {
-                    inspectValue(mods, arg, inspectContainers, seen, depth + 1);
-                }
-            } else if (value instanceof GenericArrayType gat) {
-                inspectValue(mods, gat.getGenericComponentType(), inspectContainers, seen, depth + 1);
-            } else if (value instanceof WildcardType wt) {
-                for (Type b : wt.getUpperBounds()) {
-                    inspectValue(mods, b, inspectContainers, seen, depth + 1);
-                }
-                for (Type b : wt.getLowerBounds()) {
-                    inspectValue(mods, b, inspectContainers, seen, depth + 1);
-                }
-            } else if (value instanceof TypeVariable<?> tv) {
-                var decl = tv.getGenericDeclaration();
-                if (decl instanceof Class<?> c) checkParentClass(mods, c);
-                else if (decl instanceof Executable ex) checkExecutable(mods, ex);
-                for (Type b : tv.getBounds()) {
-                    inspectValue(mods, b, inspectContainers, seen, depth + 1);
-                }
-            } else {
-                checkParentClass(mods, value.getClass());
-            }
-            return;
-        }
-        if (value instanceof Optional<?> opt) {
-            if (opt.isPresent()) {
-                inspectValue(mods, opt.get(), inspectContainers, seen, depth + 1);
-            }
-            return;
-        }
-        if (value instanceof Stream<?> || value instanceof Iterator<?>
-                || value instanceof Spliterator<?> || value instanceof Enumeration<?>) {
-            if (inspectContainers) {
-                inspectStream(mods, value);
-            } else {
-                checkParentClass(mods, value.getClass());
-            }
-            return;
-        }
-        Class<?> rt = value.getClass();
-        checkParentClass(mods, rt);
         if (rt.isArray()) {
-            if (value instanceof Object[] arr && !(arr instanceof String[]) && !(arr instanceof StackTraceElement[])) {
+            checkParentClass(mods, rt);
+            if (value instanceof Object[] arr && rt != String[].class && rt != StackTraceElement[].class) {
                 if (arr.length > MAX_INSPECT_ELEMENTS) {
                     sign(EXACT_OUTSIDE, "large array result " + rt.getName() + " length " + arr.length);
                     return;
@@ -675,60 +635,242 @@ public final class RealLoads {
             }
             return;
         }
+        // B2: check Proxy BEFORE any interface check. Never invoke any method on a Proxy or its
+        // InvocationHandler; inspect implemented interfaces via java.lang.Class#getInterfaces()
+        // only (which also covers JDK AnnotationInvocationHandler proxies with zero proxy calls).
+        if (Proxy.isProxyClass(rt)) {
+            checkParentClass(mods, rt);
+            for (Class<?> iface : rt.getInterfaces()) checkParentClass(mods, iface);
+            boolean jdkAnnHandler = false;
+            try {
+                Object handler = Proxy.getInvocationHandler(value);
+                if (handler != null) {
+                    Class<?> hc = handler.getClass();
+                    jdkAnnHandler = hc.getClassLoader() == null
+                            && hc.getName().equals("sun.reflect.annotation.AnnotationInvocationHandler");
+                }
+            } catch (RuntimeException ignored) {
+                // Fall through to fail-closed check below.
+            }
+            if (!jdkAnnHandler && inspectContainers && isClassCarryingInterface(value)) {
+                sign(EXACT_OUTSIDE, "proxy implementing class-carrying interface " + rt.getName());
+            }
+            return;
+        }
+        // B2: never call methods on lambdas or hidden classes.
+        if (rt.isHidden()) {
+            checkParentClass(mods, rt);
+            if (inspectContainers && isClassCarryingInterface(value)) {
+                sign(EXACT_OUTSIDE, "hidden/lambda class-carrying result " + rt.getName());
+            }
+            return;
+        }
+        // B2: decide strictly by exact runtime class and defining loader, never by interface.
+        // Never invoke methods on mod-defined or parent-library objects.
+        ClassLoader cl = rt.getClassLoader();
+        if (cl != null && cl != ClassLoader.getPlatformClassLoader()) {
+            checkParentClass(mods, rt);
+            // Enum constant subclasses: read declaring enum class via Class#getSuperclass() only.
+            Class<?> zuper = rt.getSuperclass();
+            if (zuper != null && zuper != Enum.class && zuper.isEnum()) {
+                checkParentClass(mods, zuper);
+            }
+            if (inspectContainers && isClassCarryingInterface(value)) {
+                sign(EXACT_OUTSIDE, "non-JDK class-carrying result " + rt.getName());
+            }
+            return;
+        }
+        // From here on, rt is a non-array, non-Proxy, non-hidden boot/platform JDK class.
+        // Wrap all JDK reflective accessors so no inserted helper can ever throw into mod code.
+        try {
+            inspectBootValue(mods, rt, cl, value, inspectContainers, seen, depth);
+        } catch (RuntimeException | LinkageError e) {
+            sign(EXACT_OUTSIDE, "uninspectable JDK result " + rt.getName() + ": " + e.getClass().getName());
+        }
+    }
+
+    private static void inspectBootValue(decaf.rt.ModClassLoader mods, Class<?> rt, ClassLoader cl,
+            Object value, boolean inspectContainers, IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (rt == MethodType.class) {
+            checkMethodType(mods, (MethodType) value);
+            return;
+        }
+        if (cl == null && value instanceof MethodHandle mh) {
+            checkMethodType(mods, mh.type());
+            return;
+        }
+        if (cl == null && value instanceof VarHandle vh) {
+            checkParentClass(mods, vh.varType());
+            List<Class<?>> coords = vh.coordinateTypes();
+            for (int i = 0, n = coords.size(); i < n; i++) checkParentClass(mods, coords.get(i));
+            return;
+        }
+        if (cl == null && rt.getName().equals("java.lang.invoke.InfoFromMemberName")) {
+            MethodHandleInfo info = (MethodHandleInfo) value;
+            checkParentClass(mods, info.getDeclaringClass());
+            checkMethodType(mods, info.getMethodType());
+            return;
+        }
+        if (rt == ConstantCallSite.class || rt == MutableCallSite.class || rt == VolatileCallSite.class) {
+            checkMethodType(mods, ((CallSite) value).type());
+            return;
+        }
+        if (rt == Method.class) {
+            Method m = (Method) value;
+            checkExecutable(mods, m);
+            checkParentClass(mods, m.getReturnType());
+            return;
+        }
+        if (rt == Constructor.class) {
+            checkExecutable(mods, (Constructor<?>) value);
+            return;
+        }
+        if (rt == Field.class) {
+            Field f = (Field) value;
+            checkParentClass(mods, f.getDeclaringClass());
+            checkParentClass(mods, f.getType());
+            return;
+        }
+        if (rt == Parameter.class) {
+            Parameter p = (Parameter) value;
+            checkParentClass(mods, p.getType());
+            Executable ex = p.getDeclaringExecutable();
+            if (ex != null) {
+                checkExecutable(mods, ex);
+                if (ex instanceof Method m) checkParentClass(mods, m.getReturnType());
+            }
+            return;
+        }
+        if (rt == RecordComponent.class) {
+            RecordComponent rc = (RecordComponent) value;
+            checkParentClass(mods, rc.getDeclaringRecord());
+            checkParentClass(mods, rc.getType());
+            return;
+        }
+        if (cl == null && JDK_ANNOTATED_TYPE_CLASSES.contains(rt.getName())) {
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(value, Boolean.TRUE) == null) {
+                inspectValue(mods, ((AnnotatedType) value).getType(), inspectContainers, seen, depth + 1);
+            }
+            return;
+        }
+        if (cl == null && rt.getName().equals("sun.reflect.generics.reflectiveObjects.ParameterizedTypeImpl")) {
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(value, Boolean.TRUE) != null) return;
+            ParameterizedType pt = (ParameterizedType) value;
+            inspectValue(mods, pt.getRawType(), inspectContainers, seen, depth + 1);
+            inspectValue(mods, pt.getOwnerType(), inspectContainers, seen, depth + 1);
+            for (Type arg : pt.getActualTypeArguments()) {
+                inspectValue(mods, arg, inspectContainers, seen, depth + 1);
+            }
+            return;
+        }
+        if (cl == null && rt.getName().equals("sun.reflect.generics.reflectiveObjects.GenericArrayTypeImpl")) {
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(value, Boolean.TRUE) != null) return;
+            inspectValue(mods, ((GenericArrayType) value).getGenericComponentType(),
+                    inspectContainers, seen, depth + 1);
+            return;
+        }
+        if (cl == null && rt.getName().equals("sun.reflect.generics.reflectiveObjects.TypeVariableImpl")) {
+            // B2: never call TypeVariable#getBounds() eagerly — bounds are parsed lazily and may
+            // throw TypeNotPresentException for absent optional dependencies; the mod's own call
+            // to getBounds() is already checked by Rewrite PASS_VALUE / Boundary.Site.
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(value, Boolean.TRUE) != null) return;
+            var decl = ((TypeVariable<?>) value).getGenericDeclaration();
+            if (decl instanceof Class<?> c) checkParentClass(mods, c);
+            else if (decl instanceof Method m) {
+                checkExecutable(mods, m);
+                checkParentClass(mods, m.getReturnType());
+            } else if (decl instanceof Constructor<?> c) {
+                checkExecutable(mods, c);
+            }
+            return;
+        }
+        if (cl == null && rt.getName().equals("sun.reflect.generics.reflectiveObjects.WildcardTypeImpl")) {
+            // B2: getUpperBounds()/getLowerBounds() are lazy on WildcardTypeImpl and may throw
+            // TypeNotPresentException; do not trigger lazy parsing the mod did not ask for.
+            return;
+        }
+        if (rt == Optional.class) {
+            Optional<?> opt = (Optional<?>) value;
+            if (opt.isPresent()) {
+                inspectValue(mods, opt.get(), inspectContainers, seen, depth + 1);
+            }
+            return;
+        }
+        if (value instanceof Stream<?> || value instanceof Iterator<?>
+                || value instanceof Spliterator<?> || value instanceof Enumeration<?>) {
+            if (inspectContainers) inspectStream(mods, value);
+            return;
+        }
+        if (value instanceof Type || value instanceof AnnotatedType || value instanceof Annotation
+                || value instanceof MethodHandleInfo || value instanceof CallSite) {
+            if (inspectContainers) {
+                sign(EXACT_OUTSIDE, "uninspectable JDK reflective result " + rt.getName());
+            }
+            return;
+        }
         if (!inspectContainers) return;
-        if (value instanceof Collection<?> col) {
-            ClassLoader cl = rt.getClassLoader();
-            if (mods != null && cl == mods) return;
-            if (cl == null && Boundary.PURE_JDK_CONTAINERS.contains(rt.getName())) {
-                if (col.size() > MAX_INSPECT_ELEMENTS) {
-                    sign(EXACT_OUTSIDE, "large collection result " + rt.getName() + " size " + col.size());
-                    return;
-                }
-                if (seen == null) seen = new IdentityHashMap<>();
-                if (seen.put(col, Boolean.TRUE) != null) return;
-                for (Object elem : col) {
-                    inspectValue(mods, elem, true, seen, depth + 1);
-                }
-            } else {
-                sign(EXACT_OUTSIDE, "uninspectable collection result " + rt.getName());
+        String name = rt.getName();
+        if (cl == null && JDK_INDEXABLE_LISTS.contains(name)) {
+            List<?> list = (List<?>) value;
+            int size = list.size();
+            if (size > MAX_INSPECT_ELEMENTS) {
+                sign(EXACT_OUTSIDE, "large list result " + name + " size " + size);
+                return;
+            }
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(list, Boolean.TRUE) != null) return;
+            for (int i = 0; i < size; i++) {
+                inspectValue(mods, list.get(i), true, seen, depth + 1);
             }
             return;
         }
-        if (value instanceof Map<?, ?> map) {
-            ClassLoader cl = rt.getClassLoader();
-            if (mods != null && cl == mods) return;
-            if (cl == null && Boundary.PURE_JDK_CONTAINERS.contains(rt.getName())) {
-                if (map.size() > MAX_INSPECT_ELEMENTS) {
-                    sign(EXACT_OUTSIDE, "large map result " + rt.getName() + " size " + map.size());
-                    return;
-                }
-                if (seen == null) seen = new IdentityHashMap<>();
-                if (seen.put(map, Boolean.TRUE) != null) return;
-                for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    inspectValue(mods, entry.getKey(), true, seen, depth + 1);
-                    inspectValue(mods, entry.getValue(), true, seen, depth + 1);
-                }
-            } else {
-                sign(EXACT_OUTSIDE, "uninspectable map result " + rt.getName());
+        if (cl == null && (name.equals("java.util.Collections$EmptySet")
+                || name.equals("java.util.Collections$EmptyMap"))) {
+            return;
+        }
+        if (cl == null && JDK_IMMUTABLE_SETS.contains(name)) {
+            Set<?> set = (Set<?>) value;
+            int size = set.size();
+            if (size > MAX_INSPECT_ELEMENTS) {
+                sign(EXACT_OUTSIDE, "large set result " + name + " size " + size);
+                return;
+            }
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(set, Boolean.TRUE) != null) return;
+            for (Object elem : set.toArray()) {
+                inspectValue(mods, elem, true, seen, depth + 1);
             }
             return;
         }
-        if (value instanceof Map.Entry<?, ?> entry) {
-            ClassLoader cl = rt.getClassLoader();
-            if (mods != null && cl == mods) return;
-            if (cl == null && (Boundary.PURE_JDK_CONTAINERS.contains(rt.getName())
-                    || rt.getName().startsWith("java.util.HashMap$")
-                    || rt.getName().startsWith("java.util.LinkedHashMap$")
-                    || rt.getName().startsWith("java.util.TreeMap$")
-                    || rt.getName().startsWith("java.util.concurrent.ConcurrentHashMap$"))) {
-                if (seen == null) seen = new IdentityHashMap<>();
-                if (seen.put(entry, Boolean.TRUE) != null) return;
+        if (cl == null && JDK_IMMUTABLE_MAPS.contains(name)) {
+            Map<?, ?> map = (Map<?, ?>) value;
+            int size = map.size();
+            if (size > MAX_INSPECT_ELEMENTS) {
+                sign(EXACT_OUTSIDE, "large map result " + name + " size " + size);
+                return;
+            }
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(map, Boolean.TRUE) != null) return;
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
                 inspectValue(mods, entry.getKey(), true, seen, depth + 1);
                 inspectValue(mods, entry.getValue(), true, seen, depth + 1);
-            } else {
-                sign(EXACT_OUTSIDE, "uninspectable map entry result " + rt.getName());
             }
             return;
+        }
+        if (cl == null && JDK_PURE_MAP_ENTRIES.contains(name)) {
+            Map.Entry<?, ?> entry = (Map.Entry<?, ?>) value;
+            if (seen == null) seen = new IdentityHashMap<>();
+            if (seen.put(entry, Boolean.TRUE) != null) return;
+            inspectValue(mods, entry.getKey(), true, seen, depth + 1);
+            inspectValue(mods, entry.getValue(), true, seen, depth + 1);
+            return;
+        }
+        if (value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof Map.Entry<?, ?>) {
+            sign(EXACT_OUTSIDE, "uninspectable container result " + name);
         }
     }
 
