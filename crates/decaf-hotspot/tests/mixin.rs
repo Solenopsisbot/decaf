@@ -23077,6 +23077,11 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
         ("exact", None, false),
         ("distance", Some(distance.to_string()), true),
         (
+            "handle",
+            Some("java/lang/invoke/MethodHandle#invokeExact".into()),
+            true,
+        ),
+        (
             "updater",
             Some("java/util/concurrent/atomic/AtomicReferenceFieldUpdater#newUpdater".into()),
             true,
@@ -23280,7 +23285,7 @@ public class Main {
         catch (NullPointerException e) { is(null, e.getMessage()); }
     }
 
-    public static void exact() throws Exception {
+    public static void exact() throws Throwable {
         is("knot", String.valueOf(LOADER.getName()));
         is(true, String.format("%s", LOADER).startsWith("net.fabricmc"));
         is(true, new StringBuilder().append(LOADER).length() > 0);
@@ -23332,6 +23337,9 @@ public class Main {
         is(LOADER.getClass(), Object.class.getMethod("getClass").invoke(LOADER));
         Consumer<Object> into = new ArrayList<>()::add;
         into.accept(LOADER);
+        var named = java.lang.invoke.MethodHandles.publicLookup().findVirtual(ClassLoader.class, "getName",
+            java.lang.invoke.MethodType.methodType(String.class));
+        is("knot", (String) named.invokeExact(LOADER));
         // A mod's own annotation is a proxy the mod loader defines.
         Object own = Main.class.getField("named").getAnnotation(Mine.class);
         is(LOADER.getUnnamedModule().getClassLoader(), own.getClass().getModule().getClassLoader());
@@ -23339,6 +23347,11 @@ public class Main {
 
     public static void callingClass() {
         org.slf4j.helpers.Util.getCallingClass();
+    }
+    public static void handle() throws Throwable {
+        var of = java.lang.invoke.MethodHandles.publicLookup().findStatic(InheritanceUtils.class, "distance",
+            java.lang.invoke.MethodType.methodType(int.class, Class.class, Class.class));
+        int hops = (int) of.invokeExact((Class<?>) LOADER.getClass(), (Class<?>) ClassLoader.class);
     }
     public static void look() {
         try { java.nio.file.Files.newOutputStream(java.nio.file.Path.of("config/after.toml")); }

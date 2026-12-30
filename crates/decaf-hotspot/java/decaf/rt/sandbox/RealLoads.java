@@ -190,7 +190,45 @@ public final class RealLoads {
      * code on {@code receiver}, the value stays with the mod, whose code is looked at itself.
      */
     public static void seenBy(Object value, Object receiver, String call) {
-        if (value != null && isLoader(value, 0) && !runsModCode(receiver, call)) handed(call);
+        if (value != null && isLoader(value, 0) && !runsModCode(receiver, call)
+                && !runsExactMember(receiver, call)) {
+            handed(call);
+        }
+    }
+
+    /** The boundary's handles for exact members: adapted, so they cannot be read back as one. */
+    private static final java.util.Map<java.lang.invoke.MethodHandle, Boolean> EXACT_HANDLES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** The boundary made {@code handle} for {@code owner#name}: the same call through its guard. */
+    static void boundaryHandle(java.lang.invoke.MethodHandle handle, String owner, String name) {
+        if (exactThroughHandle(owner, name)) EXACT_HANDLES.put(handle, Boolean.TRUE);
+    }
+
+    /** Whether a handle of this member hands the loader out no more than the direct call does. */
+    private static boolean exactThroughHandle(String owner, String name) {
+        // The boundary answers a loader's state where it sees the call, which it does not here.
+        return LoaderWatch.exact(owner, name)
+                && !(owner.equals("java/lang/ClassLoader") && Policy.loaderState(owner, name));
+    }
+
+    /**
+     * Whether {@code call} invokes a method handle that runs exactly one member, one that is not
+     * counted when it is called as written. Any other bound or adapted handle cannot be read and is
+     * not one.
+     */
+    private static boolean runsExactMember(Object receiver, String call) {
+        if (!(receiver instanceof java.lang.invoke.MethodHandle handle)
+                || !call.startsWith("java/lang/invoke/MethodHandle#invoke")) {
+            return false;
+        }
+        if (EXACT_HANDLES.containsKey(handle)) return true;
+        try {
+            var member = java.lang.invoke.MethodHandles.publicLookup().revealDirect(handle);
+            return exactThroughHandle(member.getDeclaringClass().getName().replace('.', '/'), member.getName());
+        } catch (IllegalArgumentException | SecurityException unread) {
+            return false;
+        }
     }
 
     /** {@link #seenBy} for code that reads the fields of what it is given. */

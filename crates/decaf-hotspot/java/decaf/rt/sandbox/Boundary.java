@@ -2938,7 +2938,9 @@ public final class Boundary {
                 invocation = MethodHandles.filterReturnValue(invocation, local.findStatic(ModThreads.class,
                         "checkString", MethodType.methodType(String.class, String.class)));
             }
-            return invocation.withVarargs(handle.isVarargsCollector());
+            MethodHandle guarded = invocation.withVarargs(handle.isVarargsCollector());
+            RealLoads.boundaryHandle(guarded, internal(target), member);
+            return guarded;
         }
 
         private static Object checkedMessage(Object receiver) {
