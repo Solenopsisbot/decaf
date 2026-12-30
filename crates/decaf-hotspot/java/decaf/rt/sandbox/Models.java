@@ -664,6 +664,16 @@ final class Models {
     }
 
     private static Object resource(ClassLoader loader, String owner, String name, String desc, Object[] args) {
+        Object answer = answered(loader, owner, name, desc, args);
+        if (answer == null || answer instanceof java.util.Enumeration<?> none && !none.hasMoreElements()) {
+            String path = (String) args[args.length - 1];
+            if (path != null && args[0] instanceof Class<?> type) path = absolute(type, path);
+            RealLoads.unanswered(loader, owner, name, desc, path);
+        }
+        return answer;
+    }
+
+    private static Object answered(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         String path = (String) args[args.length - 1];
         Class<?> type = args.length > 0 && args[0] instanceof Class<?> c ? c : null;
         if (PluginCalls.inWindow() && path != null && !name.equals("resources")) {

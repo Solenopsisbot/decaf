@@ -1177,7 +1177,7 @@ final class FabricClassLoader extends ModClassLoader {
         try {
             type = select(name, resolve);
         } catch (ClassNotFoundException absent) {
-            decaf.rt.sandbox.RealLoads.absent(name.replace('.', '/'), client);
+            decaf.rt.sandbox.RealLoads.absent(this, name.replace('.', '/'));
             throw absent;
         }
         if (type.getClassLoader() != this && isShim(name.replace('.', '/'))) {

@@ -11,7 +11,7 @@
 //! the sandbox as a mod's own is, so it reaches nothing a mod cannot.
 
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -94,8 +94,9 @@ pub struct ServerLibraries {
     pub game_sha256: String,
     /// The list's order, which is Knot's.
     pub libraries: Vec<Library>,
-    /// Classes the declared launch has and this class path does not, as internal names.
-    pub lacking: Vec<String>,
+    /// The verified game jar on this machine. Nothing loads from it: its entry names say what
+    /// the declared launch has.
+    pub game: PathBuf,
 }
 
 /// (CRC-32, size) of each class in a jar or folder, by internal name.
@@ -131,11 +132,7 @@ impl ServerLibraries {
 
         let game_jar = entry_bytes(&mut bundle, &format!("META-INF/versions/{}", game.path))?;
         verify(&game_jar, &game.sha256, &game.path)?;
-        let lacking: BTreeSet<String> = classes(&game_jar, &game.path)?
-            .0
-            .into_keys()
-            .filter(|name| !given.iter().any(|g| g.classes.contains_key(name)))
-            .collect();
+        let game_file = unpack(cache, game, &game_jar)?;
 
         let mut libraries = Vec::with_capacity(listed.len());
         for library in listed {
@@ -189,7 +186,7 @@ impl ServerLibraries {
             server_sha256,
             game_sha256: game.sha256.clone(),
             libraries,
-            lacking: lacking.into_iter().collect(),
+            game: game_file,
         })
     }
 
@@ -199,6 +196,11 @@ impl ServerLibraries {
             .iter()
             .filter(|l| l.placement.on_class_path())
             .map(|l| l.file.as_path())
+    }
+
+    /// The jars whose entries the declared launch has, whether or not Decaf holds them.
+    pub fn declared(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.game.as_path()).chain(self.libraries.iter().map(|l| l.file.as_path()))
     }
 
     /// (jar, path the real launch has it at) for the mod loader, in order.
@@ -220,9 +222,6 @@ impl ServerLibraries {
         for l in &self.libraries {
             hash.update(format!("\n{} {} {}", l.sha256, l.path, l.placement.name()));
         }
-        for name in &self.lacking {
-            hash.update(format!("\n{name}"));
-        }
         format!("{:x}", hash.finalize())
     }
 
@@ -233,7 +232,6 @@ impl ServerLibraries {
             "libraries": self.libraries.iter().map(|l| serde_json::json!({
                 "name": l.name, "sha256": l.sha256, "placement": l.placement.name(),
             })).collect::<Vec<_>>(),
-            "classes_lacking": self.lacking.len(),
         })
     }
 }
@@ -487,8 +485,8 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(&mods[0].0).unwrap(), own);
-        // A game class nothing here has is one the declared launch has and Decaf lacks.
-        assert_eq!(read.lacking, ["net/minecraft/G"]);
+        // Every jar the real launch has names what it has, the one already given too.
+        assert_eq!(read.declared().count(), 6);
 
         // A damaged copy in the cache is written again, not used.
         std::fs::write(&mods[0].0, b"damaged").unwrap();

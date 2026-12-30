@@ -52,7 +52,7 @@ fn jar(metadata: Value, files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
 }
 
 /// A bundled server jar as `--fabric-server-jar` reads it: `library`'s sources as its one library,
-/// and a game jar with a class of each name in `game`.
+/// and a game jar with an empty entry of each name in `game`.
 fn server_bundle(work: &Path, library: &[(&str, &str)], game: &[&str]) -> PathBuf {
     use sha2::{Digest, Sha256};
     let zipped = |files: &[(String, Vec<u8>)]| {
@@ -82,7 +82,7 @@ fn server_bundle(work: &Path, library: &[(&str, &str)], game: &[&str]) -> PathBu
     let game = zipped(
         &game
             .iter()
-            .map(|name| (format!("{name}.class"), Vec::new()))
+            .map(|name| (name.to_string(), Vec::new()))
             .collect::<Vec<_>>(),
     );
     let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
@@ -21649,6 +21649,10 @@ import org.spongepowered.asm.mixin.*;
 public class Exported {}"#,
             ),
             (
+                "net/fabricmc/fabric/api/demo/Extra.java",
+                "package net.fabricmc.fabric.api.demo; public class Extra {}",
+            ),
+            (
                 "demo/Main.java",
                 r#"package demo;
 import java.nio.file.*;
@@ -21689,6 +21693,43 @@ public class Main {
         open("before.toml");
         try { Class.forName("net.minecraft.world.Unsupplied"); throw new AssertionError(); }
         catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    // A Fabric API class no shim stands for is a mod's, and loads from its jar as it does there.
+    public static void api() throws Exception {
+        open("before.toml");
+        if (Class.forName("net.fabricmc.fabric.api.demo.Extra").getClassLoader()
+                != Main.class.getClassLoader()) throw new AssertionError();
+        open("after.toml");
+    }
+    // A mod's class through a loader that does not hold it: which loader Knot has there is
+    // not told here.
+    public static void elsewhere() {
+        open("before.toml");
+        try {
+            Class.forName("demo.Plug", false,
+                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
+            throw new AssertionError();
+        } catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    // A resource of the game, which Decaf does not have, and one nobody has.
+    public static void resource() {
+        open("before.toml");
+        if (Main.class.getClassLoader().getResource("data/minecraft/thing.json") != null)
+            throw new AssertionError();
+        open("after.toml");
+    }
+    public static void stream() {
+        open("before.toml");
+        if (Main.class.getResourceAsStream("/data/minecraft/thing.json") != null)
+            throw new AssertionError();
+        open("after.toml");
+    }
+    public static void noResource() {
+        open("before.toml");
+        if (Main.class.getClassLoader().getResource("data/minecraft/nobody.json") != null)
+            throw new AssertionError();
         open("after.toml");
     }
     // The library, in a launch that names no server jar.
@@ -21741,6 +21782,7 @@ public class Main {
                 "demo/mixin/Boot",
                 "demo/mixin/Pointed",
                 "demo/mixin/Exported",
+                "net/fabricmc/fabric/api/demo/Extra",
             ],
             vec![(
                 "boot.mixins.json",
@@ -21763,7 +21805,10 @@ public class Main {
             "oshi/SystemInfo.java",
             "package oshi; public class SystemInfo {}",
         )],
-        &["net/minecraft/world/Unsupplied"],
+        &[
+            "net/minecraft/world/Unsupplied.class",
+            "data/minecraft/thing.json",
+        ],
     );
     let cache = work.0.join("cache").to_str().unwrap().to_owned();
     let declared = ["--fabric-server-jar", server.to_str().unwrap()];
@@ -21848,6 +21893,23 @@ public class Main {
             Some("a lookup of net/minecraft/world/Unsupplied, which Decaf lacks"),
         ),
         ("unknown", plug, None),
+        ("api", "", None),
+        (
+            "elsewhere",
+            "",
+            Some("a lookup of demo/Plug, which Decaf lacks"),
+        ),
+        (
+            "resource",
+            "",
+            Some("a lookup of the resource data/minecraft/thing.json, which Decaf lacks"),
+        ),
+        (
+            "stream",
+            "",
+            Some("a lookup of the resource data/minecraft/thing.json, which Decaf lacks"),
+        ),
+        ("noResource", "", None),
         ("look", "", Some("Class#getDeclaredField on the mod loader")),
         (
             "reflected",
@@ -21875,6 +21937,18 @@ public class Main {
         let mut expected = vec![false; if method == "late" { 3 } else { 2 }];
         *expected.last_mut().unwrap() = released_by.is_some();
         assert_eq!(counted, expected, "{method}: {report}");
+        // What Decaf lacks of the real launch is counted, not only noted.
+        let counted_as = match method {
+            "lacking" => Some("\"net/minecraft/world/Unsupplied#<load>"),
+            "elsewhere" => Some("\"demo/Plug#<load>"),
+            "resource" => Some("\"java/lang/ClassLoader#getResource("),
+            "stream" => Some("\"java/lang/Class#getResourceAsStream("),
+            _ => None,
+        };
+        if let Some(row) = counted_as {
+            let counts = report["unknown_host_calls"].to_string();
+            assert!(counts.contains(row), "{row}: {report}");
+        }
         // Knot's loader has other members, so the answer is not exact either.
         if matches!(method, "look" | "reflected") {
             let counts = report["unknown_host_calls"].to_string();
@@ -21901,7 +21975,6 @@ public class Main {
         assert!(report.get("fabric_server_libraries").is_none(), "{report}");
     }
     let libraries = &plain["fabric_server_libraries"];
-    assert_eq!(libraries["classes_lacking"], 1, "{plain}");
     assert_eq!(
         libraries["libraries"][0]["placement"], "mod-loader",
         "{plain}"

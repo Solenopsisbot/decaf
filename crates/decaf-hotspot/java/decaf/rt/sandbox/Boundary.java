@@ -1654,7 +1654,18 @@ public final class Boundary {
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
-            if (namesClasses()) noteNames(args);
+            if (!namesClasses()) return answer(args);
+            noteNames(args);
+            try {
+                return answer(args);
+            } catch (ClassNotFoundException | NoClassDefFoundError failed) {
+                // Any loader may have been asked. The declared launch may have the class.
+                RealLoads.failed(lookup.lookupClass(), failed.getMessage());
+                throw failed;
+            }
+        }
+
+        private Object answer(Object[] args) throws Throwable {
             // realpack-r16 (AsyncFiles): a deferred nightconfig write handler runs at the first
             // mod call site where this thread holds nothing it could need; `Object.wait()` on its
             // own guard runs it as the real wait would (released, notified), and its own

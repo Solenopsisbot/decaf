@@ -437,11 +437,12 @@ version is named in Decaf.
   classes on `--cp` refuses the launch.
 - The mod loader's copies are presented at `/horizon/game/libraries/<path>`. That folder and
   `/horizon/game/versions` are unknown in the file model.
-- A lookup of a class the game jar or a library has and nothing here supplies ends the file hold
-  ([mixin.md](mixin.md)). Without the option, a lookup of any missing class does.
+- A lookup that finds nothing, of a class or a resource that the game jar, a library or the Loader
+  has, is counted and ends the file hold ([mixin.md](mixin.md)). Without the option, any lookup
+  that finds nothing ends the hold, unless the JDK or a mod has the name.
 
-The report's `fabric_server_libraries` records the jar digests, each library's place and the number
-of classes lacking. They are part of the rewrite cache key.
+The report's `fabric_server_libraries` records the jar digests and each library's place. They are
+part of the rewrite cache key.
 
 ## Game method file effects
 

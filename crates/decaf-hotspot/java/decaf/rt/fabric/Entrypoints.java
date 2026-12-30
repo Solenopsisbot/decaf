@@ -63,12 +63,12 @@ public final class Entrypoints {
 
     /**
      * {@code --fabric-server-jar}, before each {@code open}: {@code jars} are the declared launch's
-     * libraries for the mod loader and {@code lacking} its classes that nothing here supplies.
-     * Both null without the server jar.
+     * libraries for the mod loader, with their presented paths, and {@code declared} the jars of its
+     * game, libraries and Loader. Both null without the server jar.
      */
-    public static void serverLibraries(String[] jars, String[] lacking) {
+    public static void serverLibraries(String[] jars, String[] declared) {
         libraryJars = jars == null ? new String[0] : jars.clone();
-        decaf.rt.sandbox.RealLoads.declare(lacking);
+        decaf.rt.sandbox.RealLoads.declare(declared);
     }
 
     public static void resetLaunchState() {

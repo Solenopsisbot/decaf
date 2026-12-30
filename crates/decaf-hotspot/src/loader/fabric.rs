@@ -85,9 +85,9 @@ pub struct Plan {
     /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
-    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the classes
-    /// the declared launch has that Decaf lacks. None without `--fabric-server-jar`: then any
-    /// class nothing here supplies may be one.
+    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the jars whose
+    /// entries the declared launch has besides the mods': its game, libraries and Loader. None
+    /// without `--fabric-server-jar`: then any name nothing here supplies may be one.
     server_libraries: Option<(Vec<String>, Vec<String>)>,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
@@ -442,10 +442,10 @@ impl Plan {
             ),
             None => JObject::null(),
         };
-        let (libraries, lacking) = match &self.server_libraries {
-            Some((jars, lacking)) => (
+        let (libraries, launch_jars) = match &self.server_libraries {
+            Some((jars, inputs)) => (
                 JObject::from(crate::jstrings(env, jars)?),
-                JObject::from(crate::jstrings(env, lacking)?),
+                JObject::from(crate::jstrings(env, inputs)?),
             ),
             None => (JObject::null(), JObject::null()),
         };
@@ -453,7 +453,7 @@ impl Plan {
             "decaf/rt/fabric/Entrypoints",
             "serverLibraries",
             "([Ljava/lang/String;[Ljava/lang/String;)V",
-            &[JValue::Object(&libraries), JValue::Object(&lacking)],
+            &[JValue::Object(&libraries), JValue::Object(&launch_jars)],
         )
         .map_err(|_| crate::java_error(env))?;
         let (launch, view) = match &self.install_view {
@@ -1732,7 +1732,17 @@ fn resolve(
                 .into_iter()
                 .flat_map(|(jar, shown)| [jar, shown])
                 .collect(),
-            libraries.lacking.clone(),
+            {
+                // The real launch also has its Loader and ASM.
+                let loader =
+                    super::real::class_path_value().map_err(|e| Refusal::at("resolve", e))?;
+                libraries
+                    .declared()
+                    .map(Path::to_owned)
+                    .chain(std::env::split_paths(&loader))
+                    .map(|jar| jar.to_string_lossy().into_owned())
+                    .collect()
+            },
         )),
         None => None,
     };

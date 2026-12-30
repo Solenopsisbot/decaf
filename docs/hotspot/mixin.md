@@ -1286,10 +1286,14 @@ registers is seen. Decaf has no real game class, so for a game target it does no
 
 Knot hands every class it defines to its transformer, and a mod can replace that one: it reads
 Knot's loader by reflection. Decaf's loader has other members, so `Class.getDeclaredField` and its
-kind are counted on it, and end the wait like a use of the game. So does a lookup of a class that
-the declared launch has and Decaf lacks: the mod goes on another way there. `--fabric-server-jar`
-names that launch's libraries ([fabric.md](fabric.md#the-servers-libraries)). Without it every
-class nothing here supplies may be one of them.
+kind are counted on it, and end the wait like a use of the game.
+
+So does a lookup that finds no class, or no resource, unless the declared launch provably lacks it
+too: the mod goes on another way there. What it has is read from its own inputs (`RealLoads.java`):
+the JDK, the mods' jars, and the game, libraries and Loader that `--fabric-server-jar` and
+`DECAF_FABRIC_RESOLVER_CP` name ([fabric.md](fabric.md#the-servers-libraries)). A name one of them
+has is also counted. Without the option a name the JDK and the mods lack may still be one of the
+others', and ends the wait.
 
 ### The end of the game's bootstrap
 
