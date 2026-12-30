@@ -19,8 +19,8 @@
 //! The three subclasses need one proof more when a Mixin names the class itself: the object is
 //! then answered as an `Item` for every method it inherits, so the Mixin may not override one
 //! ([`StdHost::game_item_overrides_nothing`]).
-use crate::game_mixin_gate::{SelectedMixin, may_run_in, plain_inject, replaces_other_calls};
-use crate::mixin_handlers::{MemberSummary, Point, Role};
+use crate::game_mixin_gate::{SelectedMixin, may_run_in, plain_inject};
+use crate::mixin_handlers::{MemberSummary, Role};
 use crate::{
     GameMixins, ITEM_CLASS, ITEM_PROPERTIES_CLASS, MethodRef, NativeError, StdHost, Value,
     super_only_item_properties,
@@ -33,9 +33,8 @@ struct Row {
     /// one is listed where a Mixin could override it.
     methods: &'static [(&'static str, &'static str)],
     makes: Makes,
-    /// The static fields it reads, and what `<clinit>` calls to make them.
+    /// The static fields it reads.
     statics: &'static [&'static str],
-    makers: &'static [&'static str],
     /// The fields 26.3 declares, or `None` where no table lists them.
     fields: Option<&'static [&'static str]>,
 }
@@ -57,7 +56,6 @@ const fn row(class: &'static str) -> Row {
         methods: &[],
         makes: Makes::Nothing,
         statics: &[],
-        makers: &[],
         fields: None,
     }
 }
@@ -171,10 +169,6 @@ const ROWS: &[Row] = &[
             ),
         ],
         statics: &["ITEM", "DATA_COMPONENT_INITIALIZERS"],
-        makers: &[
-            "registerDefaultedWithIntrusiveHolders",
-            "DataComponentInitializers",
-        ],
         ..row("net/minecraft/core/registries/BuiltInRegistries")
     },
     Row {
@@ -230,6 +224,7 @@ const ROWS: &[Row] = &[
                 "(Lnet/minecraft/resources/ResourceKey;)Ljava/lang/String;",
             ),
         ],
+        statics: &["ITEM_DESCRIPTION_ID", "BLOCK_DESCRIPTION_ID"],
         fields: Some(&[
             "BLOCK_DESCRIPTION_ID",
             "ITEM_DESCRIPTION_ID",
@@ -329,7 +324,6 @@ const ROWS: &[Row] = &[
     },
     Row {
         statics: &["EMPTY"],
-        makers: &["Style"],
         ..row("net/minecraft/network/chat/Style")
     },
     Row {
@@ -392,7 +386,6 @@ const ROWS: &[Row] = &[
     },
     Row {
         statics: &["ITEM_NAME", "ITEM_MODEL", "COMMON_ITEM_COMPONENTS"],
-        makers: &["register"],
         ..row("net/minecraft/core/component/DataComponents")
     },
 ];
@@ -449,13 +442,18 @@ impl Row {
         }
         match &member.role {
             Role::Injector(kind) if may_run_in(member, self.class, "<clinit>", "()V") => {
-                self.makes == Makes::Item
-                    || !plain_inject(member, kind)
-                        && !(replaces_other_calls(member, kind, None)
-                            && member.points.iter().all(|point| {
-                                matches!(point, Point::Invoke(Some(target))
-                                    if !self.makers.iter().any(|maker| target.contains(maker)))
-                            }))
+                // Any injector running in `<clinit>` of a closure class may mutate statics,
+                // freeze registries, or throw unless it is a non-cancellable `@Inject` on a
+                // non-Item class whose closure is proved completely side-effect-free.
+                let side_effect_free = self.makes != Makes::Item
+                    && plain_inject(member, kind)
+                    && member.effects.complete()
+                    && !member.effects.reflective()
+                    && member.effects.writes.is_empty()
+                    && member.effects.calls.is_empty()
+                    && member.effects.instances.is_empty()
+                    && !member.effects.array_stores;
+                !side_effect_free
             }
             Role::Accessor => {
                 member.descriptor.ends_with(")V")
@@ -1177,7 +1175,8 @@ mod tests {
             let mut cases: Vec<(String, bool)> = vec![
                 ("{}".into(), true),
                 (hook("demo$other"), true),
-                (hook("*"), row.methods.is_empty()),
+                // Wildcard `*` can select `<clinit>`, which calls System.nanoTime() and counts.
+                (hook("*"), false),
                 (make.into(), row.makes == Makes::Nothing),
                 (init_static.into(), false),
                 (
@@ -1267,8 +1266,9 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// A handler in the `<clinit>` that makes the registry the item goes to: a plain one runs
-    /// beside it, and one that replaces another call leaves it. Code in the item's own counts.
+    /// A handler in `<clinit>` of a closure class counts unless it is a non-cancellable `@Inject`
+    /// on a non-Item class proved completely side-effect-free. Code in the item's own `<clinit>`
+    /// always counts.
     #[test]
     fn a_handler_in_a_static_initializer_keeps_only_what_it_cannot_replace() {
         let mut wrong = Vec::new();
@@ -1284,14 +1284,25 @@ mod tests {
             around("registerDefaultedWithIntrusiveHolders"),
             around("registerDefaulted"),
         );
-        let plain = "{ @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) \
-                     private static void h(CallbackInfo ci) { demo.Helper.make(); } }";
+        let noop = "{ @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) \
+                    private static void h(CallbackInfo ci) {} }";
+        let side_effect = "{ @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) \
+                           private static void h(CallbackInfo ci) { demo.Helper.make(); } }";
         wrong.extend(misjudged(
             REGISTRIES,
             &[ITEM_CLASS, EGG],
-            &[(plain, true), (&other, true), (&made, false)],
+            &[
+                (noop, true),
+                (side_effect, false),
+                (&other, false),
+                (&made, false),
+            ],
         ));
-        wrong.extend(misjudged(ITEM_CLASS, &[ITEM_CLASS, EGG], &[(plain, false)]));
+        wrong.extend(misjudged(
+            ITEM_CLASS,
+            &[ITEM_CLASS, EGG],
+            &[(noop, false), (side_effect, false)],
+        ));
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -1337,5 +1348,42 @@ mod tests {
             construct(&mut host, b, ITEM_CLASS, ITEM_CLASS, false);
             assert!(!answered(&host, ITEM_CLASS, ITEM_CLASS), "{name}");
         }
+    }
+
+    #[test]
+    fn b1_clinit_inject_and_mutable_property_statics_count_constructor() {
+        const REGISTRIES: &str = "net/minecraft/core/registries/BuiltInRegistries";
+        let props_clinit_inject = "{ @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) \
+             private static void h(CallbackInfo ci) { demo.Helper.make(); } }";
+        let props_mutable_id = "{ @Shadow @Mutable static Object ITEM_DESCRIPTION_ID; }";
+        let registries_clinit_inject = "{ @Inject(method = \"<clinit>\", at = @At(\"RETURN\")) \
+             private static void h(CallbackInfo ci) { demo.Helper.make(); } }";
+        let registries_clinit_redirect = "{ @Redirect(method = \"<clinit>\", at = @At(value = \"INVOKE\", \
+             target = \"Lnet/minecraft/core/registries/BuiltInRegistries;registerDefaulted()Lnet/minecraft/core/DefaultedRegistry;\")) \
+             private static Object h() { return demo.Helper.make(); } }";
+        let unrelated = hook("demo$other");
+
+        let wrong_props = misjudged(
+            ITEM_PROPERTIES_CLASS,
+            &[ITEM_CLASS, BLOCK_ITEM],
+            &[
+                // Negative twin: unrelated method hook stays exact.
+                (&unrelated, true),
+                // Offending cases: <clinit> @Inject and @Mutable ITEM_DESCRIPTION_ID must count.
+                (props_clinit_inject, false),
+                (props_mutable_id, false),
+            ],
+        );
+        let wrong_reg = misjudged(
+            REGISTRIES,
+            &[ITEM_CLASS, EGG],
+            &[
+                (&unrelated, true),
+                (registries_clinit_inject, false),
+                (registries_clinit_redirect, false),
+            ],
+        );
+        assert!(wrong_props.is_empty(), "{wrong_props:#?}");
+        assert!(wrong_reg.is_empty(), "{wrong_reg:#?}");
     }
 }
