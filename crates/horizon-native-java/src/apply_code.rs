@@ -33,8 +33,15 @@
 //! a constant first name, as a debug export's is: then only [`ApplyCode::folders`] may have
 //! changed. Text appended after the constant is taken to stay below it.
 //!
-//! Not followed: a call through reflection or a method handle ([`ApplyCode::reflective`] says
-//! where), and an object made before the walk's code runs whose class only a library knows.
+//! Not followed, and named, so that whoever needs a proof can refuse:
+//!
+//! - a call through reflection or a method handle ([`ApplyCode::reflective`]);
+//! - a callable that may have been made before this code runs ([`ApplyCode::callbacks`]): one of
+//!   the JDK's functional types read from a field or cast to, or a call of a pack interface's only
+//!   abstract method, which any lambda may stand behind. A stored `Runnable` is the usual case.
+//!
+//! Not followed and not named: an object of a pack class that was made earlier and that this code
+//! knows only as another JDK type, such as a mod's own `List`.
 
 use crate::game_mixin_gate::Selection;
 use crate::plugin_edits::{fold_name_tests, plugin_hooks};
@@ -64,6 +71,8 @@ pub struct ApplyCode {
     pub folders: BTreeSet<String>,
     /// Methods on the way that call something by reflection. What they call is not known.
     pub reflective: BTreeSet<String>,
+    /// Methods on the way that take or call a callable that other code may have made.
+    pub callbacks: BTreeSet<String>,
     /// How many methods were read.
     pub methods: usize,
 }
@@ -74,13 +83,14 @@ impl Default for ApplyCode {
             unproven: BTreeSet::from(["the pack was not read".to_owned()]),
             folders: BTreeSet::new(),
             reflective: BTreeSet::new(),
+            callbacks: BTreeSet::new(),
             methods: 0,
         }
     }
 }
 
 pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
-    sink(b"apply-code-v1");
+    sink(b"apply-code-v2");
 }
 
 impl Selection {
@@ -125,6 +135,7 @@ fn judge<'a>(plugins: &PluginConfigs, lookup: &Lookup<'a>, scan: &PackScan) -> A
             unproven: BTreeSet::new(),
             folders: BTreeSet::new(),
             reflective: BTreeSet::new(),
+            callbacks: BTreeSet::new(),
             methods: 0,
         },
     };
@@ -164,6 +175,12 @@ impl<'a> Walk<'_, 'a> {
     fn fail(&mut self, why: String) {
         if self.found.unproven.len() < MAX_KEPT {
             self.found.unproven.insert(why);
+        }
+    }
+
+    fn callback(&mut self, from: &str) {
+        if self.found.callbacks.len() < MAX_KEPT {
+            self.found.callbacks.insert(from.to_owned());
         }
     }
 
@@ -330,6 +347,13 @@ impl<'a> Walk<'_, 'a> {
             Ok((file, method)) => {
                 // Private and final methods have no override.
                 exact |= method.access & 0x0012 != 0;
+                let abstracts = |m: &&Method| m.access & 0x0400 != 0;
+                if file.access_flags().is_none_or(|flags| flags & 0x0200 != 0)
+                    && abstracts(&method)
+                    && file.methods.iter().filter(abstracts).count() == 1
+                {
+                    self.callback(from);
+                }
                 self.add(file, method);
             }
             Err(owner) => {
@@ -389,6 +413,12 @@ impl<'a> Walk<'_, 'a> {
                         return;
                     };
                     paths.other |= field.descriptor == PATH || field.descriptor == FILE;
+                    let class = field.descriptor.strip_prefix('L');
+                    if matches!(op, 0xb2 | 0xb4)
+                        && class.is_some_and(|name| functional(name.trim_end_matches(';')))
+                    {
+                        self.callback(&here);
+                    }
                     if op < 0xb4 {
                         if field.owner.starts_with("net/minecraft/") {
                             self.fail(format!("{here} reads {}#{}", field.owner, field.name));
@@ -447,6 +477,9 @@ impl<'a> Walk<'_, 'a> {
                     if let Ok(class) = crate::class_name(&file.pool, u2(pc + 1)) {
                         paths.other |=
                             matches!(class.as_str(), "java/nio/file/Path" | "java/io/File");
+                        if functional(&class) {
+                            self.callback(&here);
+                        }
                     }
                 }
                 _ => {}
@@ -632,6 +665,19 @@ fn handles(file: &ClassFile, index: u16) -> Option<Vec<(u8, MethodRef)>> {
         }
     }
     Some(out)
+}
+
+/// The JDK's types that lambdas usually stand behind.
+fn functional(class: &str) -> bool {
+    class.starts_with("java/util/function/")
+        || matches!(
+            class,
+            "java/lang/Runnable"
+                | "java/util/concurrent/Callable"
+                | "java/util/Comparator"
+                | "java/lang/Iterable"
+                | "java/util/stream/Collector"
+        )
 }
 
 fn text(file: &ClassFile, index: u16) -> Option<String> {
@@ -1016,5 +1062,41 @@ mod tests {
             found.reflective,
             BTreeSet::from(["demo/Plugin#postApply".to_owned()])
         );
+    }
+
+    /// Another mod may have stored the callable, and what it does is not known. One made in the
+    /// hook is followed instead.
+    #[test]
+    fn a_callable_made_elsewhere_is_named() {
+        for (body, more, named) in [
+            (
+                "Held.HOOK.run();",
+                "class Held { static Runnable HOOK; }",
+                true,
+            ),
+            (
+                "for (Runnable r : Held.HOOKS) r.run();",
+                "class Held { static final List<Runnable> HOOKS = new ArrayList<>(); }",
+                true,
+            ),
+            (
+                "Held.HOOK.go();",
+                "interface Hook { void go(); } class Held { static Hook HOOK; }",
+                true,
+            ),
+            (
+                "Runnable r = () -> System.out.println(1); r.run();",
+                "",
+                false,
+            ),
+        ] {
+            let Some(found) = hook(body, more) else {
+                return;
+            };
+            assert_eq!(found.unproven, BTreeSet::new(), "{body}");
+            let expected = BTreeSet::from(["demo/Plugin#postApply".to_owned()]);
+            let expected = if named { expected } else { BTreeSet::new() };
+            assert_eq!(found.callbacks, expected, "{body}");
+        }
     }
 }

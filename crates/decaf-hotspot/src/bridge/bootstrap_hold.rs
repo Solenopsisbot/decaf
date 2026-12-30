@@ -16,7 +16,8 @@
 //! - code of the mods' that runs while Mixins are applied can neither run game code nor change a
 //!   file outside folders it names (horizon-native-java `apply_code.rs`). Real Fabric runs it
 //!   for every class it loads, Decaf does not for a game class. Those folders become unknown, and
-//!   so do the files a mod has open for writing;
+//!   so do the files a mod has open for writing. Code there that calls by reflection, or a callable
+//!   other code may have made, can do anything, so with it nothing waits ([`application_unproven`]);
 //! - the game was not used yet.
 //!
 //! JVMS 5.5: a class's code first runs when it is initialized. Loading and linking it run none. So
@@ -34,12 +35,13 @@
 //! [`Backend::settle_registration_effects`]. The first use applies both effects, in the order and
 //! with the causes they always had. So does an entrypoint that fails, and the end of `preLaunch`.
 //!
-//! Not proven here: what mod code run at Mixin application calls by reflection (the report names
-//! those methods), and what it writes to a stream that an entrypoint opened and left open.
+//! Not proven here: what mod code run at Mixin application writes to a stream that an entrypoint
+//! opened and left open, and what an object of a mod's class does that this code knows only as a
+//! JDK type such as `List`.
 
 use super::{Backend, SessionLedger, State};
 use horizon_native_java::cow_io::FilesChange;
-use horizon_native_java::{GameMixins, StdHost};
+use horizon_native_java::{ApplyCode, GameMixins, StdHost};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -85,6 +87,25 @@ pub(super) struct Hold {
     apply_folders: Vec<String>,
     open_files: Vec<String>,
     apply_reflective: Vec<String>,
+    apply_callbacks: Vec<String>,
+}
+
+/// Why the mods' code that runs while Mixins are applied may change a file or use the game, if it
+/// may. A folder it names is no reason: that folder alone becomes unknown.
+fn application_unproven(apply: &ApplyCode) -> Option<String> {
+    let why: Vec<String> = [
+        ("", &apply.unproven),
+        ("calls by reflection in ", &apply.reflective),
+        ("a callable made elsewhere in ", &apply.callbacks),
+    ]
+    .into_iter()
+    .filter(|(_, methods)| !methods.is_empty())
+    .map(|(what, methods)| {
+        let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
+        format!("{what}{}", methods.join(", "))
+    })
+    .collect();
+    (!why.is_empty()).then(|| format!("applying Mixins: {}", why.join("; ")))
 }
 
 /// Whether code of `owner` is, or may start, the game's: anything but the JDK's and the Loader's.
@@ -212,13 +233,11 @@ impl Backend {
             GameMixins::Selected(selection) => selection.apply_code().clone(),
             _ => return Some("the selected Mixins are not known".into()),
         };
+        let unproven = application_unproven(&apply);
         self.hold.apply_folders = apply.folders.into_iter().collect();
         self.hold.apply_reflective = apply.reflective.into_iter().collect();
-        if !apply.unproven.is_empty() {
-            let why: Vec<_> = apply.unproven.into_iter().collect();
-            return Some(format!("applying Mixins: {}", why.join("; ")));
-        }
-        self.game_use()
+        self.hold.apply_callbacks = apply.callbacks.into_iter().collect();
+        unproven.or_else(|| self.game_use())
     }
 
     /// The first sign that game code may have run, if any (module docs).
@@ -308,6 +327,7 @@ impl Backend {
                 "folders_unknown": hold.apply_folders,
                 "open_files_unknown": hold.open_files,
                 "reflection_not_followed": hold.apply_reflective,
+                "callables_not_followed": hold.apply_callbacks,
             },
         })
     }
@@ -484,6 +504,35 @@ mod tests {
             let mut state = launch(also, |_| {}, proven);
             assert_eq!(state.backend.hold.not_held.is_none(), held);
             assert_eq!(cause(&mut state).is_none(), held);
+        }
+    }
+
+    /// One call that may lead anywhere is enough. A folder that is named is not.
+    #[test]
+    fn code_that_may_call_anything_while_mixins_are_applied_is_unproven() {
+        let known = ApplyCode {
+            unproven: Default::default(),
+            folders: ["tool".to_owned()].into(),
+            ..ApplyCode::default()
+        };
+        assert_eq!(application_unproven(&known), None);
+        let method = || ["demo/Plugin#postApply".to_owned()].into();
+        for apply in [
+            ApplyCode {
+                unproven: method(),
+                ..known.clone()
+            },
+            ApplyCode {
+                reflective: method(),
+                ..known.clone()
+            },
+            ApplyCode {
+                callbacks: method(),
+                ..known.clone()
+            },
+        ] {
+            let why = application_unproven(&apply);
+            assert!(why.is_some_and(|why| why.contains("demo/Plugin#postApply")));
         }
     }
 

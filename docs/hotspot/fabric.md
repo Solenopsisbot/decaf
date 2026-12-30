@@ -343,7 +343,8 @@ use, at a failed entrypoint, or at the end of `preLaunch`. Every report has `fab
 | `counted_before_release` | Calls counted while the loader was open and the effects waited. Each is one whose skipped code cannot use the game, except the one that released them |
 | `mixin_application.folders_unknown` | Folders in the game directory that mod code run while Mixins are applied may change. They are unknown from selection on |
 | `mixin_application.open_files_unknown` | Files a mod still had open for writing after selection, unknown from then on |
-| `mixin_application.reflection_not_followed` | Methods of that code that call by reflection. What they call is not proven |
+| `mixin_application.reflection_not_followed` | Methods of that code that call by reflection. What they call is not known, so with one of them nothing waits |
+| `mixin_application.callables_not_followed` | Methods of that code that take or call a callable other code may have made, such as a stored `Runnable`. The same holds |
 
 The embedded client path still applies both effects right after selection.
 

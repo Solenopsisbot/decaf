@@ -13455,6 +13455,7 @@ mod tests {
             unproven: BTreeSet::new(),
             folders: BTreeSet::from(["export".to_owned()]),
             reflective: BTreeSet::from(["demo/Reads#it".to_owned()]),
+            callbacks: BTreeSet::from(["demo/Calls#it".to_owned()]),
             methods: 7,
         };
         original.arrays_kept.insert(ArrayAccessor {
@@ -14121,7 +14122,12 @@ mod codec {
         enc.bool(selection.category_sort_verified);
         enc.strings(&selection.reviewed_key_mixins);
         let apply = &selection.apply_code;
-        for set in [&apply.unproven, &apply.folders, &apply.reflective] {
+        for set in [
+            &apply.unproven,
+            &apply.folders,
+            &apply.reflective,
+            &apply.callbacks,
+        ] {
             enc.strings(set);
         }
         enc.len(apply.methods);
@@ -14677,6 +14683,7 @@ mod codec {
             unproven: dec.string_set()?,
             folders: dec.string_set()?,
             reflective: dec.string_set()?,
+            callbacks: dec.string_set()?,
             methods: dec.len()?,
         };
         if dec.pos != dec.bytes.len() {

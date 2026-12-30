@@ -21376,9 +21376,18 @@ fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
     "#,
     );
     assert!(hooked.contains("hook.toml"));
+    // The same write, by a callable that another class stored before.
+    let stored = plugin("", "return true;")
+        .replace("class Plug ", "class Stored ")
+        .replace(
+            "void postApply(String t, ClassNode n, String m, IMixinInfo i) {",
+            "void postApply(String t, ClassNode n, String m, IMixinInfo i) { Main.HOOK.run();",
+        );
+    assert!(stored.contains("class Stored ") && stored.contains("HOOK.run()"));
     rt.compile_with(
         &[
             ("demo/Plug.java", &hooked),
+            ("demo/Stored.java", &stored),
             (
                 "demo/mixin/Boot.java",
                 r#"package demo.mixin;
@@ -21398,10 +21407,12 @@ public class Boot {
                 r#"package demo;
 import java.nio.file.*;
 public class Main {
+    static Runnable HOOK = () -> {};
     static void open(String name) {
         try { Files.newOutputStream(Path.of("config/" + name)); } catch (Throwable ignored) {}
     }
     public static void run() {
+        HOOK = () -> open("hook.toml");
         try {
             Class.forName("net.minecraft.world.Absent", false,
                     net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
@@ -21423,7 +21434,7 @@ public class Main {
             name,
             json!({"schemaVersion":1,"id":"status","version":"1","mixins":["boot.mixins.json"],
                    "entrypoints":{"preLaunch":["demo.Main::run"]}}),
-            &["demo/Main", "demo/Plug", "demo/mixin/Boot"],
+            &["demo/Main", "demo/Plug", "demo/Stored", "demo/mixin/Boot"],
             vec![(
                 "boot.mixins.json",
                 format!(r#"{{"required":true,"package":"demo.mixin",{plugin}"mixins":["Boot"]}}"#)
@@ -21431,9 +21442,10 @@ public class Main {
             )],
         )
     };
-    let (jar, hooked) = (
+    let (jar, hooked, stored) = (
         jar("status.jar", ""),
         jar("hooked.jar", r#""plugin":"demo.Plug","#),
+        jar("stored.jar", r#""plugin":"demo.Stored","#),
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
@@ -21463,15 +21475,19 @@ public class Main {
         hold["released_by"], "net/minecraft/world/Difficulty is initialized",
         "{hold}"
     );
-    let hooked = launch(&hooked, &["--fabric-epoch-ladder"]);
-    let why = hooked["fabric_bootstrap_hold"]["not_held"].as_str();
-    assert!(
-        why.is_some_and(|why| why.contains("demo/Plug#postApply")),
-        "{hooked}"
-    );
-    let writes = &hooked["fabric_game_initialization"]["pre_launch_output_streams"];
-    for row in writes.as_array().unwrap() {
-        assert_eq!(row["counted"], true, "{writes}");
+    for (jar, hook) in [
+        (&hooked, "demo/Plug#postApply"),
+        (&stored, "demo/Stored#postApply"),
+    ] {
+        let hooked = launch(jar, &["--fabric-epoch-ladder"]);
+        let why = hooked["fabric_bootstrap_hold"]["not_held"].as_str();
+        assert!(why.is_some_and(|why| why.contains(hook)), "{hooked}");
+        let writes = &hooked["fabric_game_initialization"]["pre_launch_output_streams"];
+        let writes = writes.as_array().unwrap();
+        assert_eq!(writes.len(), 2, "{hooked}");
+        for row in writes {
+            assert_eq!(row["counted"], true, "{hooked}");
+        }
     }
 
     assert!(plain.get("fabric_first_game_touch").is_none());
