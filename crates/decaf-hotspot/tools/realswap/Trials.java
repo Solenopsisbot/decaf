@@ -37,6 +37,7 @@ final class Trials {
     /** The host answers a level's next entity id itself. The bridge has no such route today. */
     private static boolean givesIds;
     private static int ids = 1 << 30;
+    private static final Map<String, Integer> vouched = new TreeMap<>();
     private static final java.util.Set<String> owed = new java.util.TreeSet<>();
 
     /** What a host does when a mod hands it an object to keep. */
@@ -92,8 +93,10 @@ final class Trials {
 
         @Override public boolean current(Object self, String field) {
             boolean leased = field.startsWith("net/minecraft/server/level/ServerLevel#ENTITY_COUNTER:");
-            ask((self == null ? "static " : "left ") + field + (leased ? " LEASED" : probe ? "" : " COUNT"));
-            return probe || leased;
+            // With ids: what was left from before the stop is taken as true and written down, to see what comes after it.
+            if (givesIds) vouched.merge((self == null ? "static " : self.getClass().getName() + " ") + field, 1, Integer::sum);
+            ask((self == null ? "static " : "left ") + field + (leased ? " LEASED" : givesIds ? " VOUCHED" : probe ? "" : " COUNT"));
+            return probe || leased || givesIds;
         }
     }
 
@@ -564,6 +567,7 @@ final class Trials {
             givesIds = false;
         }
         out("# mod entity types " + n);
+        vouched.forEach((k, v) -> out("owed: vouched for " + v + " times: " + k));
         ends.forEach((k, v) -> out("   " + v + " " + k));
     }
 
