@@ -61,11 +61,27 @@ public final class RealLoads {
 
     private static Declared declaresEntry(decaf.rt.ModClassLoader mods, String path) {
         // The client's inputs are not known.
-        if (mods.findResource(path) != null
-                || ClassLoader.getPlatformClassLoader().getResource(path) != null) return Declared.YES;
+        if (mods.findResource(path) != null || jdk(path)) return Declared.YES;
         java.util.Set<String> all = mods.client() ? null : entries();
         if (all == null) return Declared.MAYBE;
         return all.contains(path) ? Declared.YES : Declared.NO;
+    }
+
+    /**
+     * Whether the JDK's modules have {@code path}. Knot's parent chain ends at the application
+     * class loader, which also finds the modules defined to it ({@code jdk.compiler} and its like).
+     * Its class path here is Decaf's, not the launch's, so only the {@code jrt:} answers count.
+     */
+    private static boolean jdk(String path) {
+        try {
+            var found = ClassLoader.getSystemClassLoader().getResources(path);
+            while (found.hasMoreElements()) {
+                if (found.nextElement().getProtocol().equals("jrt")) return true;
+            }
+            return false;
+        } catch (java.io.IOException unknown) {
+            return true;
+        }
     }
 
     private static synchronized java.util.Set<String> entries() {
@@ -98,6 +114,24 @@ public final class RealLoads {
         names.add(entry);
         // A folder is found by its name without the slash too.
         if (entry.endsWith("/")) names.add(entry.substring(0, entry.length() - 1));
+        // A multi-release jar answers its copy for this Java release under the plain name. A jar
+        // that is not one holds the name only where it says so, and counting more is safe.
+        if (entry.startsWith(VERSIONS)) {
+            int end = entry.indexOf('/', VERSIONS.length());
+            if (end > 0 && release(entry.substring(VERSIONS.length(), end)) <= Runtime.version().feature()) {
+                add(names, entry.substring(end + 1));
+            }
+        }
+    }
+
+    private static final String VERSIONS = "META-INF/versions/";
+
+    private static int release(String text) {
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException none) {
+            return Integer.MAX_VALUE;
+        }
     }
 
     /**
@@ -129,15 +163,48 @@ public final class RealLoads {
     }
 
     /**
-     * {@code mods} answered null, or nothing, for the resource {@code path}. A resource the
-     * declared launch has is counted.
+     * {@code mods} answered null, or nothing, for the resource {@code path}. Unless the declared
+     * launch provably lacks it too, the call is counted: null would be a wrong answer there.
      */
     static void unanswered(ClassLoader loader, String owner, String name, String desc, String path) {
         if (path == null || !(loader instanceof decaf.rt.ModClassLoader mods)) return;
-        Declared there = declaresEntry(mods, path);
-        if (there == Declared.NO) return;
+        if (declaresEntry(mods, path) == Declared.NO) return;
         sign(DIFFERS, "a lookup of the resource " + path + ", which Decaf lacks");
-        if (there == Declared.YES) Boundary.countInert(owner, name, desc);
+        count(owner, name, desc);
+    }
+
+    /**
+     * {@code mods} answered {@code size} copies of the resource {@code path}. Knot lists every copy
+     * its class path has, the mods' and then the game's and the libraries'. Unless the declared
+     * launch provably holds no other copy, the list may be short, and the call is counted.
+     */
+    static void listed(ClassLoader loader, String owner, String name, String desc, String path, int size) {
+        if (path == null || !(loader instanceof decaf.rt.ModClassLoader mods)) return;
+        java.util.Set<String> all = mods.client() ? null : entries();
+        if (all != null && !all.contains(path) && !jdk(path)) {
+            try {
+                if (java.util.Collections.list(mods.findResources(path)).size() == size) return;
+            } catch (java.io.IOException unknown) {
+                // Counted below.
+            }
+        }
+        sign(DIFFERS, "a list of the resource " + path + ", which may be short");
+        count(owner, name, desc);
+    }
+
+    /**
+     * A system class loader's lookup answered something. Its loader has the JDK and the launcher's
+     * jars, never a mod's file, and the files Decaf's lookup serves are the mods'.
+     */
+    static void system(ClassLoader loader, String owner, String name, String desc, String path) {
+        if (path == null || !(loader instanceof decaf.rt.ModClassLoader)) return;
+        sign(DIFFERS, "a system lookup of the resource " + path + ", which answers another file");
+        count(owner, name, desc);
+    }
+
+    /** {@code ClassLoader#resources} is counted where it is answered. */
+    private static void count(String owner, String name, String desc) {
+        if (!name.equals("resources")) Boundary.countInert(owner, name, desc);
     }
 
     /** {@link #named} for each class a method or field descriptor names. */

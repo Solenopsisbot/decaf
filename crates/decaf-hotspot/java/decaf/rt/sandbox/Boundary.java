@@ -1660,7 +1660,13 @@ public final class Boundary {
                 return answer(args);
             } catch (ClassNotFoundException | NoClassDefFoundError failed) {
                 // Any loader may have been asked. The declared launch may have the class.
-                RealLoads.failed(lookup.lookupClass(), failed.getMessage());
+                // A mod's own subclass has a getMessage of its own, which is its code and which
+                // the real launch does not call here: only the JDK's types are read.
+                if (failed.getClass().getClassLoader() == null) {
+                    RealLoads.failed(lookup.lookupClass(), failed.getMessage());
+                } else {
+                    RealLoads.unread();
+                }
                 throw failed;
             }
         }

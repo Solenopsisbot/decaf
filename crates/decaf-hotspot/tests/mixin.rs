@@ -94,7 +94,7 @@ fn server_bundle(work: &Path, library: &[(&str, &str)], game: &[&str]) -> PathBu
         ("META-INF/libraries/t/stand-in.jar".into(), library),
         (
             "META-INF/versions.list".into(),
-            format!("{}\tg\tg/game.jar\n", sha(&game)).into_bytes(),
+            format!("{}\t26.3\tg/game.jar\n", sha(&game)).into_bytes(),
         ),
         ("META-INF/versions/g/game.jar".into(), game),
     ]);
@@ -21568,6 +21568,272 @@ public class Main {
         "java/lang/ProcessBuilder#start",
     ] {
         assert!(counts.contains(counted), "{report}");
+    }
+}
+
+/// A mod's loader throws its own subclass of `ClassNotFoundException`. The launch must not call
+/// the subclass's `getMessage`: Java 25 (Temurin 25.0.4.1+1) makes no such call for
+/// `Class.forName`, and Knot's launch has no code that would.
+#[test]
+fn a_mods_own_class_not_found_message_is_not_read() {
+    let work = work("own-not-found");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+public class Main {
+    static int calls;
+    static final class Counting extends ClassNotFoundException {
+        Counting(String name) { super(name); }
+        @Override public String getMessage() { calls++; return super.getMessage(); }
+    }
+    static final class Throwing extends ClassNotFoundException {
+        Throwing(String name) { super(name); }
+        @Override public String getMessage() { calls++; throw new IllegalStateException("mod code"); }
+    }
+    static final class Own extends ClassLoader {
+        Own() { super(Main.class.getClassLoader()); }
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (name.equals("probe.Counting")) throw new Counting(name);
+            if (name.equals("probe.Throwing")) throw new Throwing(name);
+            return super.loadClass(name, resolve);
+        }
+    }
+    static void load(String name, Class<?> thrown) {
+        try {
+            Class.forName(name, false, new Own());
+            throw new AssertionError("loaded " + name);
+        } catch (ClassNotFoundException expected) {
+            if (expected.getClass() != thrown) throw new AssertionError(expected.getClass().getName());
+        }
+    }
+    public static void run() {
+        load("probe.Counting", Counting.class);
+        load("probe.Throwing", Throwing.class);
+        if (calls != 0) throw new AssertionError("getMessage calls " + calls);
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "own.jar",
+        json!({"schemaVersion":1,"id":"own","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &[
+            "demo/Main",
+            "demo/Main$Counting",
+            "demo/Main$Throwing",
+            "demo/Main$Own",
+        ],
+        vec![],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(
+        report["entrypoint_results"][0]["returned"], true,
+        "{report}"
+    );
+    assert_eq!(report["failed"], json!([]), "{report}");
+}
+
+/// Real Fabric's Knot adds every mod's jar before the server's libraries (all but the logging
+/// ones: `MinecraftGameProvider.unlockClassPath` comes after `FabricLoaderImpl.freeze`), so a
+/// mod's copy of a library class is the one defined. Decaf has a parent-first library on the JVM
+/// class path, which would win, so it refuses the launch instead.
+#[test]
+fn a_mods_copy_of_a_library_class_refuses_the_launch() {
+    let work = work("library-shadow");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let which = |value: &str| {
+        format!(
+            "package io.netty.handler.probe; public class Which {{ public static String V = \"{value}\"; }}"
+        )
+    };
+    let library = which("library");
+    let server = server_bundle(
+        &work.0,
+        &[("io/netty/handler/probe/Which.java", &library)],
+        &[],
+    );
+    rt.compile_with(
+        &[
+            ("io/netty/handler/probe/Which.java", &which("mod")),
+            (
+                "demo/Main.java",
+                r#"package demo;
+public class Main {
+    public static void run() {
+        if (!io.netty.handler.probe.Which.V.equals("mod"))
+            throw new AssertionError(io.netty.handler.probe.Which.V);
+    }
+}"#,
+            ),
+        ],
+        &[],
+    );
+    let jar = rt.jar(
+        "shadow.jar",
+        json!({"schemaVersion":1,"id":"shadow","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "io/netty/handler/probe/Which"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let (report, _, _) = rt.run_output_with(
+        &rt.work,
+        &[&jar],
+        "main",
+        &parent,
+        "",
+        &["--fabric-server-jar", server.to_str().unwrap()],
+        &[("DECAF_CACHE_DIR", &cache)],
+    );
+    assert_eq!(report["status"], "error", "{report}");
+    assert_eq!(report["stage"], "resolve", "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("both hold io/netty/handler/probe/Which"),
+        "{report}"
+    );
+}
+
+/// What a mod's resource lookups count. Knot's `getResource` asks its own class path (the mods,
+/// then the game and the libraries) and then the application class loader, which has the JDK's
+/// modules and the launcher's Loader, ASM and Mixin jars (`KnotClassLoader` bytecode, Loader
+/// 0.20.1). `getResources` lists every copy on Knot's own path. So a null or a short list is a
+/// wrong answer wherever the declared launch has the name, or may have it.
+#[test]
+fn lookups_the_declared_launch_answers_are_counted() {
+    let work = work("resource-counts");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let server = server_bundle(
+        &work.0,
+        &[(
+            "oshi/SystemInfo.java",
+            "package oshi; public class SystemInfo {}",
+        )],
+        &[
+            "shared.txt",
+            "META-INF/versions/21/net/minecraft/world/Versioned.class",
+        ],
+    );
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.util.Collections;
+public class Main {
+    static final ClassLoader LOADER = Main.class.getClassLoader();
+    static void gone(String name) {
+        if (LOADER.getResource(name) != null) throw new AssertionError(name);
+    }
+    static int copies(String name) throws java.io.IOException {
+        return Collections.list(LOADER.getResources(name)).size();
+    }
+    public static void run() throws Exception {
+        // The launcher's Mixin jar, a JDK module of the application loader, a multi-release
+        // copy in the game, and a name no jar has.
+        gone("org/spongepowered/asm/mixin/Mixin.class");
+        gone("com/sun/tools/javac/Main.class");
+        gone("net/minecraft/world/Versioned.class");
+        gone("nobody/at/all.txt");
+        // A mod and the game hold it, only the mod does, and nobody does.
+        if (copies("shared.txt") != 1) throw new AssertionError("shared");
+        if (copies("own.txt") != 1) throw new AssertionError("own");
+        if (copies("nobody/at/all.txt") != 0) throw new AssertionError("nobody");
+        ClassLoader.getSystemResource("own.txt");
+        LOADER.getResourceAsStream("nobody/at/all.txt");
+        Main.class.getResourceAsStream("/nobody/at/all.txt");
+        LOADER.resources("nobody/at/all.txt");
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "resources.jar",
+        json!({"schemaVersion":1,"id":"resources","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main"],
+        vec![
+            ("shared.txt", b"mod".to_vec()),
+            ("own.txt", b"mod".to_vec()),
+        ],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let launch = |args: &[&str]| {
+        rt.run_output_with(
+            &rt.work,
+            &[&jar],
+            "main",
+            &parent,
+            "",
+            args,
+            &[("DECAF_CACHE_DIR", &cache)],
+        )
+        .0
+    };
+    let loader = "java/lang/ClassLoader#";
+    let url = "(Ljava/lang/String;)Ljava/net/URL;";
+    let list = "(Ljava/lang/String;)Ljava/util/Enumeration;";
+    let stream = "(Ljava/lang/String;)Ljava/io/InputStream;";
+    for (args, found, listed, missing_stream) in [
+        // With the server jar: Mixin's, the JDK's and the game's name; the shared list; the
+        // system loader's. The two streams of a name no jar has are exact.
+        (
+            &["--fabric-server-jar", server.to_str().unwrap()][..],
+            3,
+            1,
+            0,
+        ),
+        // Without it any name the JDK and the mods lack may be a library's, and any list may
+        // be short.
+        (&[][..], 4, 3, 1),
+    ] {
+        let report = launch(args);
+        assert_eq!(
+            report["entrypoint_results"][0]["returned"], true,
+            "{report}"
+        );
+        let count = |member: &str| {
+            report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row[0] == member)
+                .map_or(0, |row| row[1].as_u64().unwrap())
+        };
+        assert_eq!(
+            count(&format!("{loader}getResource{url}")),
+            found,
+            "{report}"
+        );
+        assert_eq!(
+            count(&format!("{loader}getResources{list}")),
+            listed,
+            "{report}"
+        );
+        assert_eq!(
+            count(&format!("{loader}getSystemResource{url}")),
+            1,
+            "{report}"
+        );
+        for member in [
+            format!("{loader}getResourceAsStream{stream}"),
+            format!("java/lang/Class#getResourceAsStream{stream}"),
+        ] {
+            assert_eq!(count(&member), missing_stream, "{member}: {report}");
+        }
+        let resources =
+            "java/lang/ClassLoader#resources(Ljava/lang/String;)Ljava/util/stream/Stream;";
+        assert_eq!(count(resources), 1, "{report}");
     }
 }
 

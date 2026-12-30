@@ -39,6 +39,27 @@ const PARENT_FIRST: &[&str] = &[
     "com/llamalad7/mixinextras/",
 ];
 
+/// The SHA-256 of `sponge-mixin-0.17.5+mixin.0.8.7.jar` (`scripts/fetch_mixin.sh`'s pin), which
+/// the real launch has on the launcher's class path beside Loader and ASM.
+const MIXIN_SHA256: &str = "03f0065023bfc3045d71bfb99872451d9ad5a0800a5a0dac34ab8c7d5c134f5d";
+
+/// The entries `McLibrary.LOGGING` names, one row per constant (Loader 0.20.1's bytecode).
+/// `MinecraftGameProvider` adds the first jar holding one of a row to Knot before any mod.
+const BEFORE_MODS: &[&[&str]] = &[
+    &["org/apache/logging/log4j/LogManager.class"],
+    &[
+        "META-INF/services/org.apache.logging.log4j.spi.Provider",
+        "META-INF/log4j-provider.properties",
+    ],
+    &["log4j2.xml"],
+    &["com/mojang/util/UUIDTypeAdapter.class"],
+    &["com/mojang/patchy/LegacyXMLLayout.class"],
+    &["net/minecrell/terminalconsole/util/LoggerNamePatternSelector.class"],
+    &["com/google/gson/TypeAdapter.class"],
+    &["org/slf4j/Logger.class"],
+    &["META-INF/services/org.slf4j.spi.SLF4JServiceProvider"],
+];
+
 /// Where a launch puts its libraries, as the real launch's game folder holds them.
 const PRESENTED: &str = "/horizon/game/libraries";
 
@@ -97,6 +118,8 @@ pub struct ServerLibraries {
     /// The verified game jar on this machine. Nothing loads from it: its entry names say what
     /// the declared launch has.
     pub game: PathBuf,
+    /// The Mixin jar `--cp` gave. Without it the launcher's names are not known.
+    pub mixin: Option<PathBuf>,
 }
 
 /// (CRC-32, size) of each class in a jar or folder, by internal name.
@@ -122,6 +145,13 @@ impl ServerLibraries {
         let [game] = versions.as_slice() else {
             return Err("the server jar must list exactly one game jar".into());
         };
+        if game.name != crate::loader::real::MINECRAFT {
+            return Err(format!(
+                "the server jar is Minecraft {}, not {}",
+                game.name,
+                crate::loader::real::MINECRAFT
+            ));
+        }
 
         let mut given = Vec::new();
         for entry in std::env::split_paths(class_path) {
@@ -142,17 +172,19 @@ impl ServerLibraries {
             let present = given
                 .iter()
                 .any(|g| g.sha256.as_deref() == Some(library.sha256.as_str()));
-            if !present {
-                // Another version of the same classes would answer for this one.
-                for given in &given {
-                    for (name, identity) in &own {
-                        if given.classes.get(name).is_some_and(|c| c != identity) {
-                            return Err(format!(
-                                "{} holds another {name} than the server's {}",
-                                given.path.display(),
-                                library.name
-                            ));
-                        }
+            // Another version of the same classes would answer for this one, where the library
+            // itself is on `--cp` too.
+            for given in &given {
+                if given.sha256.as_deref() == Some(library.sha256.as_str()) {
+                    continue;
+                }
+                for (name, identity) in &own {
+                    if given.classes.get(name).is_some_and(|c| c != identity) {
+                        return Err(format!(
+                            "{} holds another {name} than the server's {}",
+                            given.path.display(),
+                            library.name
+                        ));
                     }
                 }
             }
@@ -187,6 +219,10 @@ impl ServerLibraries {
             game_sha256: game.sha256.clone(),
             libraries,
             game: game_file,
+            mixin: given
+                .iter()
+                .find(|g| g.sha256.as_deref() == Some(MIXIN_SHA256))
+                .map(|g| g.path.clone()),
         })
     }
 
@@ -234,6 +270,128 @@ impl ServerLibraries {
             })).collect::<Vec<_>>(),
         })
     }
+}
+
+/// Refuse a launch in which `class_path` (the JVM's, asked before the mod loader for parent-first
+/// names) defines a class that a mod's jar holds too: real Fabric's Knot holds the mods before
+/// every library but the logging ones, and before the game, so it defines the mod's copy. A file
+/// that is not a class is refused the same way, where the jar is one of Knot's libraries.
+///
+/// `stand_in` says that a name is a shim: Decaf's answer by design for a Fabric API class. A
+/// game class is not one, since the mod's copy is before the game.
+pub fn refuse_shadowed_mods(
+    class_path: &[PathBuf],
+    mods: &[String],
+    stand_in: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut classes: HashMap<String, &str> = HashMap::new();
+    let mut files: HashMap<String, &str> = HashMap::new();
+    for path in mods {
+        for name in entry_names(Path::new(path))? {
+            if let Some(class) = any_release(&name) {
+                if parent_first(class) {
+                    classes.entry(class.to_owned()).or_insert(path);
+                }
+            } else if !name.ends_with('/') && !name.starts_with("META-INF/") {
+                files.entry(name).or_insert(path);
+            }
+        }
+    }
+    let mut early = [false; BEFORE_MODS.len()];
+    for jar in class_path {
+        if !jar.exists() {
+            continue;
+        }
+        let names = entry_names(jar)?;
+        // The first holder of each logging entry comes before the mods in the real launch too.
+        let mut before = false;
+        for (row, seen) in BEFORE_MODS.iter().zip(&mut early) {
+            if !*seen && row.iter().any(|entry| names.iter().any(|n| n == entry)) {
+                (*seen, before) = (true, true);
+            }
+        }
+        if before {
+            continue;
+        }
+        for name in &names {
+            let Some(class) = any_release(name) else {
+                continue;
+            };
+            if !parent_first(class) {
+                continue;
+            }
+            let game = class.starts_with("net/minecraft/") || class.starts_with("com/mojang/");
+            if let Some(holder) = classes.get(class)
+                && (game || !stand_in(class))
+            {
+                return Err(format!(
+                    "{} and {} both hold {class}: real Fabric defines the mod's copy, Decaf \
+                     the class path's",
+                    holder,
+                    jar.display()
+                ));
+            }
+        }
+        // Loader, ASM and Mixin are on the launcher's class path, whose code never sees a mod's
+        // file. A jar with mod metadata takes its place among the mods.
+        if jar.is_file()
+            && !launcher_jar(jar)?
+            && !names.iter().any(|n| n == "fabric.mod.json")
+            && let Some((name, holder)) = names
+                .iter()
+                .find_map(|n| files.get(n.as_str()).map(|holder| (n, holder)))
+        {
+            return Err(format!(
+                "{holder} and {} both hold {name}: the library would read the mod's copy in real \
+                 Fabric",
+                jar.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn launcher_jar(jar: &Path) -> Result<bool, String> {
+    let bytes = std::fs::read(jar).map_err(|e| format!("{}: {e}", jar.display()))?;
+    let found = digest(&bytes);
+    Ok(found == MIXIN_SHA256
+        || crate::loader::real::PINNED
+            .iter()
+            .any(|(_, pinned)| found == *pinned))
+}
+
+/// The entries of a jar, or the files below a folder of the class path.
+fn entry_names(path: &Path) -> Result<Vec<String>, String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    if path.is_dir() {
+        let mut names = Vec::new();
+        let mut folders = vec![path.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).map_err(|e| at(&e))? {
+                let file = entry.map_err(|e| at(&e))?.path();
+                if file.is_dir() {
+                    folders.push(file);
+                } else if let Some(name) = file.strip_prefix(path).ok().and_then(Path::to_str) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        return Ok(names);
+    }
+    let file = std::fs::File::open(path).map_err(|e| at(&e))?;
+    let jar = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| at(&e))?;
+    jar.file_names()
+        .map(|name| name.map(|n| n.into_owned()).map_err(|e| at(&e)))
+        .collect()
+}
+
+/// The internal name an entry defines on some Java release: a multi-release copy's too.
+fn any_release(entry: &str) -> Option<&str> {
+    let entry = entry
+        .strip_prefix("META-INF/versions/")
+        .and_then(|rest| rest.split_once('/'))
+        .map_or(entry, |(_, rest)| rest);
+    class_name(entry)
 }
 
 /// Where unpacked libraries are kept: they are inputs of the launch, on this machine only.
@@ -431,7 +589,7 @@ mod tests {
         entries.push(("META-INF/libraries.list".into(), list.into_bytes()));
         entries.push((
             "META-INF/versions.list".into(),
-            format!("{}\tg\tg/game.jar\n", digest(game)).into_bytes(),
+            format!("{}\t26.3\tg/game.jar\n", digest(game)).into_bytes(),
         ));
         entries.push(("META-INF/versions/g/game.jar".into(), game.to_vec()));
         let entries: Vec<(&str, &[u8])> = entries
@@ -526,6 +684,132 @@ mod tests {
         assert!(error.contains("native code"), "{error}");
     }
 
+    fn put(dir: &Path, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, jar(entries)).unwrap();
+        file
+    }
+
+    fn shadowed(class_path: &[&PathBuf], mods: &[&PathBuf]) -> Result<(), String> {
+        let class_path: Vec<PathBuf> = class_path.iter().map(|p| (*p).clone()).collect();
+        let mods: Vec<String> = mods
+            .iter()
+            .map(|p| p.to_str().unwrap().to_owned())
+            .collect();
+        refuse_shadowed_mods(&class_path, &mods, |name| {
+            name.starts_with("net/fabricmc/fabric/") || name.starts_with("net/minecraft/")
+        })
+    }
+
+    #[test]
+    fn a_mods_class_that_the_class_path_would_define_refuses_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        let library = put(at, "library.jar", &[("io/netty/A.class", b"l")]);
+        let game = put(at, "game.jar", &[("net/minecraft/G.class", b"g")]);
+        let shim = put(at, "shim.jar", &[("net/fabricmc/fabric/S.class", b"s")]);
+        for (held, path) in [
+            ("io/netty/A.class", &library),
+            // Another release's copy is the class that release defines.
+            ("META-INF/versions/21/io/netty/A.class", &library),
+            // The real launch has the mods before the game: a shim of the name is no answer.
+            ("net/minecraft/G.class", &game),
+        ] {
+            let own = put(at, "mod.jar", &[(held, b"m")]);
+            let error = shadowed(&[path], &[&own]).unwrap_err();
+            assert!(error.contains("both hold"), "{held}: {error}");
+        }
+        // A Fabric API stand-in is Decaf's answer by design, and a name that is not parent-first
+        // is looked for among the mods first.
+        let own = put(at, "mod.jar", &[("net/fabricmc/fabric/S.class", b"m")]);
+        assert_eq!(shadowed(&[&shim], &[&own]), Ok(()));
+        let library = put(at, "third.jar", &[("third/party/A.class", b"l")]);
+        let own = put(at, "mod.jar", &[("third/party/A.class", b"m")]);
+        assert_eq!(shadowed(&[&library], &[&own]), Ok(()));
+    }
+
+    #[test]
+    fn the_first_logging_jar_is_before_the_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        // `McLibrary.SLF4J_API` is the first jar with `org/slf4j/Logger.class`.
+        let entries: [(&str, &[u8]); 2] = [
+            ("org/slf4j/Logger.class", b"l"),
+            ("org/slf4j/Extra.class", b"l"),
+        ];
+        let logging = put(at, "slf4j.jar", &entries);
+        let second = put(at, "again.jar", &entries);
+        let own = put(at, "mod.jar", &[("org/slf4j/Extra.class", b"m")]);
+        assert_eq!(shadowed(&[&logging], &[&own]), Ok(()));
+        let error = shadowed(&[&logging, &second], &[&own]).unwrap_err();
+        assert!(error.contains("again.jar"), "{error}");
+    }
+
+    #[test]
+    fn a_resource_a_library_and_a_mod_both_hold_refuses_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path();
+        let library = put(
+            at,
+            "library.jar",
+            &[("data.txt", b"l"), ("META-INF/MANIFEST.MF", b"l")],
+        );
+        let own = put(at, "mod.jar", &[("data.txt", b"m")]);
+        let error = shadowed(&[&library], &[&own]).unwrap_err();
+        assert!(error.contains("would read the mod's copy"), "{error}");
+        // `META-INF` is in every jar, and a jar with mod metadata is one of the mods.
+        let manifest = put(at, "manifest.jar", &[("META-INF/MANIFEST.MF", b"m")]);
+        assert_eq!(shadowed(&[&library], &[&manifest]), Ok(()));
+        let as_mod = put(
+            at,
+            "as-mod.jar",
+            &[("data.txt", b"l"), ("fabric.mod.json", b"{}")],
+        );
+        assert_eq!(shadowed(&[&as_mod], &[&own]), Ok(()));
+    }
+
+    #[test]
+    fn a_server_jar_of_another_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = jar(&[]);
+        let file = put(
+            dir.path(),
+            "server.jar",
+            &[
+                ("META-INF/libraries.list", b""),
+                (
+                    "META-INF/versions.list",
+                    format!("{}\t26.2\tg/game.jar\n", digest(&game)).as_bytes(),
+                ),
+                ("META-INF/versions/g/game.jar", &game),
+            ],
+        );
+        let error = ServerLibraries::read(&file, "", &dir.path().join("cache")).unwrap_err();
+        assert!(error.contains("Minecraft 26.2, not 26.3"), "{error}");
+    }
+
+    #[test]
+    fn a_library_on_the_class_path_is_still_compared_with_the_rest_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = jar(&[("third/party/A.class", b"a")]);
+        let server = bundle(dir.path(), &[("a/own.jar", library.clone())], &jar(&[]));
+        let same = dir.path().join("same.jar");
+        std::fs::write(&same, &library).unwrap();
+        let other = put(
+            dir.path(),
+            "other.jar",
+            &[("third/party/A.class", b"older")],
+        );
+        let class_path = std::env::join_paths([&same, &other]).unwrap();
+        let error = ServerLibraries::read(
+            &server,
+            class_path.to_str().unwrap(),
+            &dir.path().join("cache"),
+        )
+        .unwrap_err();
+        assert!(error.contains("another third/party/A"), "{error}");
+    }
+
     #[test]
     fn a_list_that_does_not_describe_its_jar_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -551,7 +835,7 @@ mod tests {
                     ("META-INF/libraries/a/own.jar", &library),
                     (
                         "META-INF/versions.list",
-                        format!("{}\tg\tg/game.jar\n", digest(&game)).as_bytes(),
+                        format!("{}\t26.3\tg/game.jar\n", digest(&game)).as_bytes(),
                     ),
                     ("META-INF/versions/g/game.jar", &game),
                 ]),

@@ -86,9 +86,10 @@ pub struct Plan {
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
     /// (library jar, presented path) pairs the mod loader holds after `paths`, and the jars whose
-    /// entries the declared launch has besides the mods': its game, libraries and Loader. None
-    /// without `--fabric-server-jar`: then any name nothing here supplies may be one.
-    server_libraries: Option<(Vec<String>, Vec<String>)>,
+    /// entries the declared launch has besides the mods': its game, libraries and launcher
+    /// (Loader, ASM and Mixin), where Mixin's jar is known. None without `--fabric-server-jar`:
+    /// then any name nothing here supplies may be one.
+    server_libraries: Option<(Vec<String>, Option<Vec<String>>)>,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -445,7 +446,10 @@ impl Plan {
         let (libraries, launch_jars) = match &self.server_libraries {
             Some((jars, inputs)) => (
                 JObject::from(crate::jstrings(env, jars)?),
-                JObject::from(crate::jstrings(env, inputs)?),
+                match inputs {
+                    Some(inputs) => JObject::from(crate::jstrings(env, inputs)?),
+                    None => JObject::null(),
+                },
             ),
             None => (JObject::null(), JObject::null()),
         };
@@ -1732,16 +1736,22 @@ fn resolve(
                 .into_iter()
                 .flat_map(|(jar, shown)| [jar, shown])
                 .collect(),
-            {
-                // The real launch also has its Loader and ASM.
-                let loader =
-                    super::real::class_path_value().map_err(|e| Refusal::at("resolve", e))?;
-                libraries
-                    .declared()
-                    .map(Path::to_owned)
-                    .chain(std::env::split_paths(&loader))
-                    .map(|jar| jar.to_string_lossy().into_owned())
-                    .collect()
+            match &libraries.mixin {
+                // The real launch also has its Loader, ASM and Mixin.
+                Some(mixin) => {
+                    let loader =
+                        super::real::class_path_value().map_err(|e| Refusal::at("resolve", e))?;
+                    Some(
+                        libraries
+                            .declared()
+                            .map(Path::to_owned)
+                            .chain(std::env::split_paths(&loader))
+                            .chain([mixin.clone()])
+                            .map(|jar| jar.to_string_lossy().into_owned())
+                            .collect(),
+                    )
+                }
+                None => None,
             },
         )),
         None => None,

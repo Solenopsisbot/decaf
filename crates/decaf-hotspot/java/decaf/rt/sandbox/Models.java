@@ -665,11 +665,17 @@ final class Models {
 
     private static Object resource(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         Object answer = answered(loader, owner, name, desc, args);
-        if (answer == null || answer instanceof java.util.Enumeration<?> none && !none.hasMoreElements()) {
-            String path = (String) args[args.length - 1];
-            if (path != null && args[0] instanceof Class<?> type) path = absolute(type, path);
-            RealLoads.unanswered(loader, owner, name, desc, path);
+        String path = (String) args[args.length - 1];
+        if (path != null && args[0] instanceof Class<?> type) path = absolute(type, path);
+        int size = -1;
+        if (answer instanceof java.util.Enumeration<?> found) {
+            var copies = java.util.Collections.list(found);
+            size = copies.size();
+            answer = java.util.Collections.enumeration(copies);
         }
+        if (answer == null || size == 0) RealLoads.unanswered(loader, owner, name, desc, path);
+        else if (name.startsWith("getSystemResource")) RealLoads.system(loader, owner, name, desc, path);
+        else if (name.equals("getResources")) RealLoads.listed(loader, owner, name, desc, path, size);
         return answer;
     }
 

@@ -1290,10 +1290,19 @@ kind are counted on it, and end the wait like a use of the game.
 
 So does a lookup that finds no class, or no resource, unless the declared launch provably lacks it
 too: the mod goes on another way there. What it has is read from its own inputs (`RealLoads.java`):
-the JDK, the mods' jars, and the game, libraries and Loader that `--fabric-server-jar` and
-`DECAF_FABRIC_RESOLVER_CP` name ([fabric.md](fabric.md#the-servers-libraries)). A name one of them
-has is also counted. Without the option a name the JDK and the mods lack may still be one of the
-others', and ends the wait.
+the JDK as the system class loader sees it (application-loader modules such as `jdk.compiler`
+included), the mods' jars, and the game, libraries, Loader, ASM and Mixin that
+`--fabric-server-jar`, `DECAF_FABRIC_RESOLVER_CP` and `--cp` name
+([fabric.md](fabric.md#the-servers-libraries)). A name one of them has is also counted. So is a
+name Decaf cannot judge: without the option, or with no Mixin jar on `--cp`, or on a client, a name
+the JDK and the mods lack may still be one of the others', and ends the wait. A class load is
+counted by the loader, a resource by this check.
+
+Two answers that are not empty are counted too. `ClassLoader#getResources` is exact only when the
+declared launch has no copy but the mods'. A `getSystemResource*` answer comes from Decaf's system
+loader, which never sees a mod's files and may hold another file of the name. A `getMessage` of a
+mod's own `ClassNotFoundException` subclass is its own code and is not called to read the name: the
+lookup is treated as unread.
 
 ### The end of the game's bootstrap
 

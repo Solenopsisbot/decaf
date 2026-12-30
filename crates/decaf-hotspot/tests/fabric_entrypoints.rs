@@ -818,6 +818,14 @@ public class Stages {
     );
     javac(&["-cp", classes.to_str().unwrap()], &[stages], fixture);
     // A regular selected mod wins over its parent shadow. Game libraries and Fabric API use the parent.
+    // For `com.google.gson` the real launch does so because Loader adds the Gson jar to Knot
+    // before any mod (`McLibrary.GSON`, found by this entry): `classes` stands in for that jar.
+    // Without the marker the mod's copy would be the real launch's, and this launch refuses.
+    let marker = write(
+        &work.0.join("TypeAdapter.java"),
+        "package com.google.gson; public abstract class TypeAdapter {}",
+    );
+    javac(&[], &[marker], classes);
     fs::copy(
         fixture.join("Stages$Library.class"),
         classes.join("Stages$Library.class"),
