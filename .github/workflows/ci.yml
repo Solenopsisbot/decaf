@@ -22,6 +22,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Ephemeral CI runners never reuse incremental dep graphs and do not attach a debugger.
+  # Stripping DWARF shrinks target/debug (~99 GB -> ~12-15 GB) and speeds up linking while
+  # preserving debug_assertions, overflow-checks, and panic/assert source file:line output.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   gates:
     runs-on: ubuntu-latest
@@ -53,6 +61,8 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
       - name: Vendored runtime
         # `mod/src/runtime/` is a copy of `crates/horizon-native-java/src` (the native mod is one
         # crate). Every PR and push must carry the copy its runtime vendors to: `--check`
@@ -125,6 +135,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mod
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL
       - name: Fetch the pinned Sunrise SDK
         # `mod/Cargo.toml` names the mod API by `.sunrise/sdk/` (the only form Sunrise accepts), so the
         # SDK of the build pinned in `mod/sunrise-mod.toml` is fetched before cargo runs. The tool comes
