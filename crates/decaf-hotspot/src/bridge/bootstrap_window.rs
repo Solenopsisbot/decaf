@@ -144,6 +144,31 @@ mod tests {
                 .unwrap()
                 .contains("StringUtils")
         );
+        // A load ends game_ran only when mods have Mixin application code (or register it late).
+        let mut quiet_load = launch();
+        quiet_load.backend.set_application_code(&[]);
+        crate::bridge::bootstrap_hold::real_launch_sign(0, "a load of net/minecraft/A".into());
+        assert_eq!(quiet_load.game_ran_in_pre_launch(), None);
+        let mut app_load = launch();
+        app_load
+            .backend
+            .set_application_code(&["demo/Plug#postApply()V".into()]);
+        crate::bridge::bootstrap_hold::real_launch_sign(0, "a load of net/minecraft/A".into());
+        assert!(
+            app_load
+                .game_ran_in_pre_launch()
+                .unwrap()
+                .contains("net/minecraft/A")
+        );
+        let mut late_load = launch();
+        late_load.backend.set_application_code(&[]);
+        crate::bridge::bootstrap_hold::real_launch_sign(3, "a load of net/minecraft/B".into());
+        assert!(
+            late_load
+                .game_ran_in_pre_launch()
+                .unwrap()
+                .contains("net/minecraft/B")
+        );
         let mut state = launch();
         crate::bridge::bootstrap_hold::initialized_by_name("net/minecraft/world/Difficulty");
         let why = state.game_ran_in_pre_launch().unwrap();

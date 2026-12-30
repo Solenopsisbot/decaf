@@ -73,7 +73,7 @@ final class MergedMembers {
      * listed.
      */
     static List<Weaving.MergedMember> list(String[] rows, Configs configs, Map<String, IReferenceMapper> mappers,
-            List<String> unread) {
+            String[] applicationCode, List<String> unread) {
         List<Weaving.MergedMember> out = new ArrayList<>();
         Map<String, Boolean> foreign = new HashMap<>();
         for (String row : rows) {
@@ -104,11 +104,17 @@ final class MergedMembers {
                 continue;
             }
             try {
+                int before = out.size();
                 byte[] own = Service.ofMod(mixin.replace('.', '/'));
                 merge(out, CF.parse(own == null ? Service.classBytes(mixin) : own), mixin, targets, configs, mappers);
                 if (own == null) {
                     // A shim's class file lacks members of the real one.
                     add(out, targets, "", mixin, "*", "", "unlisted");
+                }
+                if (out.size() == before && applicationCode.length > 0) {
+                    var owner = configs.auditMixins.get(mixin);
+                    String mod = owner == null ? "" : owner.getKey();
+                    addApplicationCode(out, targets, mod, applicationCode[0]);
                 }
             } catch (Exception | LinkageError unreadable) {
                 unread.add(mixin + " cannot be read");
@@ -179,6 +185,24 @@ final class MergedMembers {
             String descriptor, String kind) {
         for (String target : targets) {
             out.add(new Weaving.MergedMember(target, name, descriptor, mod, mixin, name, descriptor, kind));
+        }
+    }
+
+    /** Code a plugin's preApply/postApply or a Mixin extension can add to a target without merged members. */
+    private static void addApplicationCode(List<Weaving.MergedMember> out, Set<String> targets, String mod,
+            String row) {
+        String owner = "org.spongepowered.asm.mixin.transformer.ext.Extensions";
+        String name = "preApply";
+        String descriptor = "()V";
+        int hash = row.indexOf('#');
+        int lparen = hash >= 0 ? row.indexOf('(', hash + 1) : -1;
+        if (hash > 0 && lparen > hash + 1) {
+            owner = row.substring(0, hash).replace('/', '.');
+            name = row.substring(hash + 1, lparen);
+            descriptor = row.substring(lparen);
+        }
+        for (String target : targets) {
+            out.add(new Weaving.MergedMember(target, "*", "", mod, owner, name, descriptor, "application code"));
         }
     }
 

@@ -23443,3 +23443,120 @@ public class LibMixin {
         "F1 negative: {plain}"
     );
 }
+
+/// F2 (review-bootstrap-jvm-3): a config plugin's `postApply` or a Mixin extension can add code
+/// to a bootstrap-window class through an empty Mixin that merges no members of its own, and runs
+/// in `preLaunch` on a mere load of a game class. Without such application code the empty Mixin
+/// stays exact.
+#[test]
+fn application_code_on_a_window_class_is_counted_and_ends_exact_returns() {
+    let work = work("bootstrap-f2-appcode");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shim = write(
+        &work.0.join("shims/net/minecraft/world/item/Items.java"),
+        "package net.minecraft.world.item; public class Items { public static int mark; }",
+    );
+    javac(&[], &[shim], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x21 net/minecraft/world/item/Items java/lang/Object\n\
+         F 0x9 net/minecraft/world/item/Items mark I\n",
+    )
+    .unwrap();
+    let empty_mixin = game_mixin("Empty", COMPONENTS, "@Shadow private static Object CODEC;");
+    let quiet_plug = plugin("", "return true;");
+    let post_plug = quiet_plug
+        .replace("class Plug", "class PostPlug")
+        .replace(
+            "void postApply(String t, ClassNode n, String m, IMixinInfo i) {}",
+            "void postApply(String t, ClassNode n, String m, IMixinInfo i) { demo.Log.LOG.add(\"post\"); }",
+        );
+    let ext_on_load = r#"((org.spongepowered.asm.mixin.transformer.ext.Extensions)
+        ((org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+            org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment()
+                .getActiveTransformer()).getExtensions()).add(new demo.BootExt());"#;
+    let ext_plug = plugin(ext_on_load, "return true;").replace("class Plug", "class ExtPlug");
+    let boot_ext = r#"package demo;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.ext.*;
+import org.objectweb.asm.tree.ClassNode;
+public class BootExt implements IExtension {
+    @Override public boolean checkActive(MixinEnvironment e) { return true; }
+    @Override public void preApply(ITargetClassContext c) {}
+    @Override public void postApply(ITargetClassContext c) {}
+    @Override public void export(MixinEnvironment e, String n, boolean f, ClassNode c) {}
+}"#;
+    let load_only = r#"package demo; public class LoadOnly {
+    public static void load() throws Exception {
+        Class.forName("net.minecraft.world.item.Items", false, LoadOnly.class.getClassLoader());
+    }
+}"#;
+    launch_main_fixture(
+        &rt,
+        &[empty_mixin],
+        &[
+            ("demo/Plug.java", &quiet_plug),
+            ("demo/PostPlug.java", &post_plug),
+            ("demo/ExtPlug.java", &ext_plug),
+            ("demo/BootExt.java", boot_ext),
+            ("demo/LoadOnly.java", load_only),
+        ],
+    );
+    let main = ["demo.Run::run", "demo.Run::tell"];
+    let classes = [
+        "demo/Plug",
+        "demo/PostPlug",
+        "demo/ExtPlug",
+        "demo/BootExt",
+        "demo/LoadOnly",
+        "demo/mixin/Empty",
+    ];
+    let launch = |plug: &str, early: &str| {
+        let config = json!({"mixins": ["Empty"], "plugin": plug});
+        callback_launch_of(&rt, config, &classes, Vec::new(), early, &main)
+    };
+
+    // Plugin postApply on an empty Mixin into a window class counts and ends before main.
+    let post = launch("demo.PostPlug", "demo.Run::early");
+    let rows = post["bootstrap_callbacks"]["callbacks"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| row["kind"] == "application code"
+            && row["target"] == format!("{}#*", COMPONENTS.replace('.', "/"))),
+        "expected application code row for PostPlug: {post}"
+    );
+    assert_void_from(&post, 1, "F2 PostPlug");
+
+    // Mixin extension with an empty Mixin into a window class counts and ends before main.
+    let ext = launch("demo.ExtPlug", "demo.Run::early");
+    let rows = ext["bootstrap_callbacks"]["callbacks"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|row| row["kind"] == "application code"
+            && row["target"] == format!("{}#*", COMPONENTS.replace('.', "/"))),
+        "expected application code row for ExtPlug: {ext}"
+    );
+    assert_void_from(&ext, 1, "F2 ExtPlug");
+
+    // In preLaunch, a mere load (without initialization) of a game class ends the number when
+    // application code exists.
+    let loaded = launch("demo.PostPlug", "demo.LoadOnly::load");
+    assert_void_from(&loaded, 0, "F2 preLaunch load with PostPlug");
+    let why = loaded["exact_returns"]["ended_by"]["game_used_in_pre_launch"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        why.contains("net/minecraft/world/item/Items"),
+        "expected load reason, got: {loaded}"
+    );
+
+    // Negative twin: empty Mixin with empty plugin hooks stays exact, even after loading Items.
+    assert_not_void(
+        &launch("demo.Plug", "demo.Run::early"),
+        "F2 negative quiet preLaunch",
+    );
+    assert_not_void(
+        &launch("demo.Plug", "demo.LoadOnly::load"),
+        "F2 negative load-only without app code",
+    );
+}

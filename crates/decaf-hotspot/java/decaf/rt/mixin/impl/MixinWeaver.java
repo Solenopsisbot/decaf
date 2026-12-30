@@ -1564,19 +1564,23 @@ public final class MixinWeaver implements Weaving {
         return out;
     }
 
-    /** {@link #mergedMembers} for {@link #mergedRows}. */
+    /** {@link #mergedMembers} for {@link #mergedRows} and {@link #mergedAppCode}. */
     private List<Weaving.MergedMember> merged;
     private String[] mergedRows;
+    private String[] mergedAppCode;
     private String mergedUnread;
 
     @Override
     public synchronized List<Weaving.MergedMember> mergedMembers() {
         String[] rows = pluginDecisions();
         if (rows == null || referenceMappers == null) return List.of();
-        if (merged == null || !java.util.Arrays.equals(rows, mergedRows)) {
+        String[] appCode = lateApplicationCode() ? new String[]{"?"} : applicationCode;
+        if (merged == null || !java.util.Arrays.equals(rows, mergedRows)
+                || !java.util.Arrays.equals(appCode, mergedAppCode)) {
             List<String> unread = new ArrayList<>();
-            merged = MergedMembers.list(rows, configs, referenceMappers, unread);
+            merged = MergedMembers.list(rows, configs, referenceMappers, appCode, unread);
             mergedRows = rows;
+            mergedAppCode = appCode.clone();
             mergedUnread = unread.isEmpty() ? null : unread.getFirst();
         }
         return merged;

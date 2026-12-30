@@ -14,6 +14,8 @@ public final class RealLoads {
     private static final int DIFFERS = 1;
     /** A selected Mixin targets a parent library class, which Decaf cannot weave. */
     private static final int LIBRARY = 2;
+    /** Real Fabric loads a shim after mods registered late application code with Mixin. */
+    private static final int LATE_LOAD = 3;
 
     /**
      * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
@@ -34,7 +36,7 @@ public final class RealLoads {
      */
     public static void shim(decaf.rt.ModClassLoader mods, String internal) {
         if (internal.startsWith("net/fabricmc/loader/") || internal.startsWith("net/fabricmc/api/")) return;
-        sign(mods.lateApplicationCode() ? DIFFERS : LOAD, "a load of " + internal);
+        sign(mods.lateApplicationCode() ? LATE_LOAD : LOAD, "a load of " + internal);
     }
 
     /** A mod asked for {@code internal}, which nothing here supplies. */
