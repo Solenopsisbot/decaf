@@ -681,6 +681,18 @@ final class FabricClassLoader extends ModClassLoader {
                 .map(java.util.Map.Entry::getKey).toArray(String[]::new);
     }
 
+    /** B3(d): every class an access widener or class tweaker marks {@code extendable}. */
+    String[] extendableClasses() {
+        return gameFileTweaks.classes().entrySet().stream().filter(e -> (e.getValue() & 2) != 0)
+                .map(java.util.Map.Entry::getKey).toArray(String[]::new);
+    }
+
+    /** B3(d): every method an access widener or class tweaker marks {@code extendable}. */
+    String[] extendableMethods() {
+        return gameFileTweaks.methods().entrySet().stream().filter(e -> (e.getValue() & 2) != 0)
+                .map(java.util.Map.Entry::getKey).toArray(String[]::new);
+    }
+
     private String[] changes(String[] hooks) {
         if (!emptyServerArguments) return new String[]{"?"};
         var changed = new java.util.TreeSet<>(gameFileTweaks.classes().keySet());

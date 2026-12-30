@@ -128,6 +128,8 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
         evidence.refmaps = refmaps;
         // A Java error leaves the selection unread, a loader without the list leaves it unknown.
         evidence.opened = super::optional_strings(env, "mutableFields")?;
+        let extendable_classes = super::optional_strings(env, "extendableClasses")?;
+        let extendable_methods = super::optional_strings(env, "extendableMethods")?;
         let classes = Classes::new(env);
         let lookup = |name: &str| classes.get(name);
         let (mut selection, _) = build_or_load(
@@ -149,6 +151,7 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
             cache.as_deref(),
         )?;
         selection.open_fields(evidence.opened.take());
+        selection.open_extendable(extendable_classes, extendable_methods);
         Ok(selection)
     })();
     let result = selection.and_then(|selection| {

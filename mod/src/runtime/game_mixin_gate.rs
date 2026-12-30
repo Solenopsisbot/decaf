@@ -230,6 +230,9 @@ pub struct Selection {
     /// The game fields, as `owner#name:descriptor`, whose `final` a class tweaker of the launch
     /// takes off ([`Self::open_fields`]).
     opened: Opened,
+    /// B3(d): classes (`owner`) and methods (`owner#name descriptor`) a class tweaker marks `extendable`.
+    extendable_classes: Opened,
+    extendable_methods: Opened,
     /// The game fields that a class of the launch may store ([`Self::store_fields`]).
     stored: Option<crate::runtime::FieldStores>,
     /// Selected `(target, mixin)` pairs whose plugin/config decision was uncertain (treated as
@@ -884,6 +887,8 @@ impl Selection {
             graph: Default::default(),
             player_uuid_kept: Default::default(),
             opened: Default::default(),
+            extendable_classes: Default::default(),
+            extendable_methods: Default::default(),
             stored: None,
             uncertain: BTreeSet::new(),
             asked: Default::default(),
@@ -3100,6 +3105,35 @@ impl Selection {
             Some(fields) => Opened::These(fields.into_iter().collect()),
             None => Opened::Unknown,
         };
+    }
+
+    /// B3(d): install classes (`owner`) and methods (`owner#name descriptor`) a class tweaker
+    /// marks `extendable`, or `None` if unreadable (fails closed on virtual calls).
+    pub fn open_extendable(&mut self, classes: Option<Vec<String>>, methods: Option<Vec<String>>) {
+        self.extendable_classes = match classes {
+            Some(c) => Opened::These(c.into_iter().collect()),
+            None => Opened::Unknown,
+        };
+        self.extendable_methods = match methods {
+            Some(m) => Opened::These(m.into_iter().collect()),
+            None => Opened::Unknown,
+        };
+    }
+
+    pub(crate) fn class_extendable(&self, class: &str) -> bool {
+        match &self.extendable_classes {
+            Opened::None => false,
+            Opened::Unknown => true,
+            Opened::These(set) => set.contains(class),
+        }
+    }
+
+    pub(crate) fn method_extendable(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+        match &self.extendable_methods {
+            Opened::None => false,
+            Opened::Unknown => true,
+            Opened::These(set) => set.contains(&format!("{owner}#{name}{descriptor}")),
+        }
     }
 
     /// Which game fields a class of the launch may store ([`crate::runtime::FieldScan`]). Until this is
@@ -14671,6 +14705,8 @@ mod codec {
             launch_classes,
             player_uuid_kept: Default::default(),
             opened: Default::default(),
+            extendable_classes: Default::default(),
+            extendable_methods: Default::default(),
             stored,
             uncertain,
             refused: Default::default(),

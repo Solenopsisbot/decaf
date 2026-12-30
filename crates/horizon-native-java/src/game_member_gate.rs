@@ -50,6 +50,8 @@ struct Runs {
     version: &'static str,
     client_jar: &'static str,
     server_jar: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    external: Vec<&'static str>,
     classes: Vec<Class>,
     words: Vec<&'static str>,
     intrusive_first: Vec<(&'static str, &'static str)>,
@@ -109,6 +111,11 @@ pub(crate) fn server_jar_sha256() -> &'static str {
     runs().server_jar
 }
 
+#[cfg(test)]
+pub(crate) fn external_allowlist() -> &'static [&'static str] {
+    &runs().external
+}
+
 fn parse(table: &'static str) -> Option<Runs> {
     let mut lines = table.lines().filter(|line| !line.starts_with('#'));
     let version = lines.next()?.strip_prefix("version ")?.trim();
@@ -124,6 +131,15 @@ fn parse(table: &'static str) -> Option<Runs> {
         let line = lines.next()?;
         line.strip_prefix(what)?.trim().parse::<usize>().ok()
     };
+    let external_count = count(&mut lines, "external")?;
+    let mut external = Vec::with_capacity(external_count);
+    for _ in 0..external_count {
+        let entry = lines.next()?.trim();
+        if !entry.contains('#') || !entry.contains('(') {
+            return None;
+        }
+        external.push(entry);
+    }
     let mut classes: Vec<Class> = Vec::new();
     for _ in 0..count(&mut lines, "classes")? {
         let mut parts = lines.next()?.split(' ');
@@ -183,6 +199,7 @@ fn parse(table: &'static str) -> Option<Runs> {
         version,
         client_jar,
         server_jar,
+        external,
         classes,
         words,
         intrusive_first,
@@ -833,6 +850,16 @@ impl StdHost {
             b'x' => self.library_blocker(owner),
             b'm' | b'a' => runs_there(owner),
             b'v' => {
+                // B3(d): a class tweaker marking the class or resolved method `extendable` allows
+                // mod subclasses to override the virtual dispatch target.
+                if selection.class_extendable(owner)
+                    || runs
+                        .ancestors(node.class)
+                        .into_iter()
+                        .any(|anc| selection.method_extendable(runs.name(anc), name, descriptor))
+                {
+                    return Some("a class tweaker makes it extendable".into());
+                }
                 let Some(targets) = targets(selection, runs) else {
                     return Some("target cache lock poisoned".into());
                 };

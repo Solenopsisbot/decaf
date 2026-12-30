@@ -1036,6 +1036,14 @@ public final class Entrypoints {
         return Driver.loader instanceof FabricClassLoader fabric ? fabric.mutableFields() : null;
     }
 
+    private static String[] extendableClasses() {
+        return Driver.loader instanceof FabricClassLoader fabric ? fabric.extendableClasses() : null;
+    }
+
+    private static String[] extendableMethods() {
+        return Driver.loader instanceof FabricClassLoader fabric ? fabric.extendableMethods() : null;
+    }
+
     private static boolean entityEnumExtension(String mixin) {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.weaving != null
                 && fabric.weaving.appliesEnumExtension(mixin);

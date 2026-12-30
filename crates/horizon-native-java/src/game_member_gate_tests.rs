@@ -433,18 +433,98 @@ fn a_call_on_a_vanilla_object_asks_what_made_it() {
     assert!(host.admits_game_call(&state, Some(&on("game/block/demo:own"))));
 }
 
-/// B-W3: verify on a real JDK 25 JVM that every entry in `tools/generate_game_member_runs.py`'s
-/// `no_callback_external` allow-list cannot call back into game or mod code (passing a canary
-/// `Object` subclass whose `equals`, `hashCode`, `toString`, `compareTo` all throw).
+/// B3(c): read the ACTUAL `external` allow-list emitted into `game_member_runs_26_3.tsv`,
+/// cross-check it 1-to-1 against `NO_CALLBACK_EXTERNAL` in `tools/generate_game_member_runs.py`,
+/// forbid environment/callback methods, and test EVERY SINGLE entry on a real JDK 25 JVM under
+/// two distinct environments (US locale + `-da` vs Turkish `tr-TR` locale + `-ea` + system props)
+/// with a `Bomb` canary whose `equals`/`hashCode`/`toString`/`compareTo` all throw.
 #[test]
 fn no_callback_external_allowlist_cannot_call_back() {
+    let table_list: BTreeSet<String> = external_allowlist()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert!(
+        table_list.len() > 200,
+        "expected full explicit external allow-list in table, got {}",
+        table_list.len()
+    );
+
+    // Cross-check against the actual Python generator source (no stale copy!).
+    let gen_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/generate_game_member_runs.py");
+    if gen_path.exists() {
+        let src = std::fs::read_to_string(&gen_path).unwrap();
+        let start = src
+            .find("NO_CALLBACK_EXTERNAL: dict[tuple[str, str, str], str] = {")
+            .expect("NO_CALLBACK_EXTERNAL dict missing from generator");
+        let end = src[start..]
+            .find("\n}")
+            .expect("NO_CALLBACK_EXTERNAL closing brace missing");
+        let block = &src[start..start + end];
+        let mut py_list = BTreeSet::new();
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("(\"")
+                && let Some((tuple_part, proof_part)) = rest.split_once("\"):")
+            {
+                let parts: Vec<&str> = tuple_part.split("\", \"").collect();
+                assert_eq!(parts.len(), 3, "malformed entry: {trimmed}");
+                assert!(
+                    proof_part.trim().len() > 10,
+                    "missing one-line proof for {trimmed}"
+                );
+                py_list.insert(format!("{}#{}{}", parts[0], parts[1], parts[2]));
+            }
+        }
+        assert_eq!(
+            table_list, py_list,
+            "table external allow-list drifted from tools/generate_game_member_runs.py"
+        );
+    }
+
+    // Forbidden environment-dependent or callback-capable methods must NEVER appear.
+    for forbidden in [
+        "java/lang/Math#random()D",
+        "java/lang/StrictMath#random()D",
+        "java/lang/Class#desiredAssertionStatus()Z",
+        "java/lang/String#getBytes()[B",
+        "java/lang/String#getBytes(Ljava/lang/String;)[B",
+        "java/lang/String#getBytes(Ljava/nio/charset/Charset;)[B",
+        "java/lang/String#toLowerCase()Ljava/lang/String;",
+        "java/lang/String#toUpperCase()Ljava/lang/String;",
+        "java/lang/String#intern()Ljava/lang/String;",
+        "java/lang/String#valueOf(Ljava/lang/Object;)Ljava/lang/String;",
+        "java/lang/StringBuilder#append(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+        "java/lang/StringBuffer#append(Ljava/lang/Object;)Ljava/lang/StringBuffer;",
+        "java/lang/Integer#getInteger(Ljava/lang/String;)Ljava/lang/Integer;",
+        "java/lang/Integer#getInteger(Ljava/lang/String;I)Ljava/lang/Integer;",
+        "java/lang/Long#getLong(Ljava/lang/String;)Ljava/lang/Long;",
+        "java/lang/Boolean#getBoolean(Ljava/lang/String;)Z",
+        "java/lang/System#currentTimeMillis()J",
+        "java/lang/System#nanoTime()J",
+        "java/lang/System#getProperty(Ljava/lang/String;)Ljava/lang/String;",
+        "java/util/Locale#getDefault()Ljava/util/Locale;",
+        "java/nio/charset/Charset#defaultCharset()Ljava/nio/charset/Charset;",
+    ] {
+        assert!(
+            !table_list.contains(forbidden),
+            "B3(c): forbidden method admitted in NO_CALLBACK_EXTERNAL: {forbidden}"
+        );
+    }
+
     let dir = std::env::temp_dir().join(format!("decaf-no-callback-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let list_file = dir.join("external.txt");
+    let list_text: String = table_list.iter().map(|s| format!("{s}\n")).collect();
+    std::fs::write(&list_file, &list_text).unwrap();
     let src = dir.join("NoCallbackCanary.java");
     std::fs::write(
         &src,
-        r#"import java.util.*;
+        r#"import java.lang.reflect.*;
+import java.nio.file.*;
+import java.util.*;
 public final class NoCallbackCanary {
     static final class Bomb implements Comparable<Object> {
         @Override public boolean equals(Object o) { throw new AssertionError("callback: equals"); }
@@ -454,58 +534,142 @@ public final class NoCallbackCanary {
     }
     enum Sample { A, B }
     record Rec(int x) {}
-    public static void main(String[] args) {
+
+    private static Class<?>[] parseParams(String desc) throws Exception {
+        List<Class<?>> out = new ArrayList<>();
+        int i = 1;
+        while (desc.charAt(i) != ')') {
+            int start = i;
+            while (desc.charAt(i) == '[') i++;
+            char c = desc.charAt(i++);
+            if (c == 'L') {
+                int semi = desc.indexOf(';', i);
+                String name = desc.substring(start, semi + 1);
+                out.add(start == i - 1
+                        ? Class.forName(desc.substring(i, semi).replace('/', '.'))
+                        : Class.forName(name.replace('/', '.')));
+                i = semi + 1;
+            } else if (start < i - 1) {
+                out.add(Class.forName(desc.substring(start, i)));
+            } else {
+                out.add(switch (c) {
+                    case 'Z' -> boolean.class;
+                    case 'B' -> byte.class;
+                    case 'C' -> char.class;
+                    case 'S' -> short.class;
+                    case 'I' -> int.class;
+                    case 'J' -> long.class;
+                    case 'F' -> float.class;
+                    case 'D' -> double.class;
+                    default -> throw new AssertionError("bad desc: " + desc);
+                });
+            }
+        }
+        return out.toArray(Class<?>[]::new);
+    }
+
+    private static Object sampleArg(Class<?> t, Bomb bomb) {
+        if (t == boolean.class || t == Boolean.class) return Boolean.TRUE;
+        if (t == byte.class || t == Byte.class) return (byte) 7;
+        if (t == char.class || t == Character.class) return 'I';
+        if (t == short.class || t == Short.class) return (short) 7;
+        if (t == int.class || t == Integer.class) return 1;
+        if (t == long.class || t == Long.class) return 7L;
+        if (t == float.class || t == Float.class) return 1.5f;
+        if (t == double.class || t == Double.class) return 1.5d;
+        if (t == String.class) return "1";
+        if (t == Locale.class) return Locale.ROOT;
+        if (t == Throwable.class) return new RuntimeException("cause");
+        if (t == Object.class) return bomb;
+        throw new AssertionError("unhandled arg type in NO_CALLBACK_EXTERNAL: " + t);
+    }
+
+    private static Object sampleReceiver(Class<?> owner, Bomb bomb) {
+        if (owner == Object.class) return bomb;
+        if (owner == Enum.class) return Sample.A;
+        if (owner == Class.class) return Bomb.class;
+        if (owner == String.class) return "I_abc";
+        if (owner == StringBuilder.class) return new StringBuilder("abc");
+        if (owner == StringBuffer.class) return new StringBuffer("abc");
+        if (owner == Boolean.class) return Boolean.TRUE;
+        if (owner == Byte.class) return (byte) 7;
+        if (owner == Character.class) return 'I';
+        if (owner == Short.class) return (short) 7;
+        if (owner == Integer.class) return 7;
+        if (owner == Long.class) return 7L;
+        if (owner == Float.class) return 1.5f;
+        if (owner == Double.class) return 1.5d;
+        if (owner == Optional.class) return Optional.of(bomb);
+        if (owner == OptionalInt.class) return OptionalInt.of(7);
+        if (owner == OptionalLong.class) return OptionalLong.of(7L);
+        if (owner == OptionalDouble.class) return OptionalDouble.of(1.5d);
+        throw new AssertionError("unhandled receiver in NO_CALLBACK_EXTERNAL: " + owner);
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length > 1) Locale.setDefault(Locale.forLanguageTag(args[1]));
         Bomb bomb = new Bomb();
-        // Object.<init>, Object.getClass
-        if (bomb.getClass() != Bomb.class) throw new AssertionError();
-        // Record.<init>
-        if (new Rec(1).x() != 1) throw new AssertionError();
-        // Enum.<init>, ordinal, name, getDeclaringClass
-        if (Sample.A.ordinal() != 0 || !"A".equals(Sample.A.name()) || Sample.A.getDeclaringClass() != Sample.class)
-            throw new AssertionError();
-        // Math / StrictMath (prim_only)
-        if (Math.max(1, 2) != 2 || StrictMath.abs(-3) != 3) throw new AssertionError();
-        // Boxes (prim_or_string)
-        if (Integer.parseInt("42") != 42 || !Boolean.valueOf("true") || Double.valueOf("1.5") != 1.5)
-            throw new AssertionError();
-        // String.equals(Object) with Bomb, toLowerCase/toUpperCase(Locale), prim_or_string
-        if ("hello".equals(bomb)) throw new AssertionError();
-        if (!"hello".toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT).equals("hello"))
-            throw new AssertionError();
-        // StringBuilder / StringBuffer (prim_or_string only)
-        StringBuilder sb = new StringBuilder("a");
-        sb.append("b").append(1);
-        sb.setLength(2);
-        if (sb.length() != 2 || sb.charAt(0) != 'a' || !sb.toString().equals("ab"))
-            throw new AssertionError();
-        StringBuffer sbuf = new StringBuffer("x");
-        sbuf.append("y");
-        if (!sbuf.toString().equals("xy")) throw new AssertionError();
-        // STD_EXCEPTIONS
-        if (new IllegalArgumentException("m").getMessage() == null) throw new AssertionError();
-        if (new IllegalStateException().getMessage() != null) throw new AssertionError();
-        // System.arraycopy with Bomb elements
-        Object[] srcArr = new Object[] { bomb };
-        Object[] dstArr = new Object[1];
-        System.arraycopy(srcArr, 0, dstArr, 0, 1);
-        if (dstArr[0] != bomb) throw new AssertionError();
-        // Class metadata methods with Bomb
-        if (!Bomb.class.isInstance(bomb) || Bomb.class.cast(bomb) != bomb) throw new AssertionError();
-        if (!"NoCallbackCanary$Bomb".equals(Bomb.class.getName()) || !"Bomb".equals(Bomb.class.getSimpleName()))
-            throw new AssertionError();
-        Bomb.class.desiredAssertionStatus();
-        // Objects.requireNonNull / isNull / nonNull with Bomb
-        if (Objects.requireNonNull(bomb) != bomb) throw new AssertionError();
-        if (Objects.requireNonNull(bomb, "msg") != bomb) throw new AssertionError();
-        if (Objects.isNull(bomb) || !Objects.nonNull(bomb)) throw new AssertionError();
-        // Optional / OptionalInt / OptionalLong / OptionalDouble non-callback methods with Bomb
-        Optional<Object> opt = Optional.of(bomb);
-        if (!opt.isPresent() || opt.isEmpty() || opt.get() != bomb || opt.orElse(bomb) != bomb)
-            throw new AssertionError();
-        if (Optional.ofNullable(bomb).get() != bomb || Optional.empty().orElse(bomb) != bomb)
-            throw new AssertionError();
-        if (OptionalInt.of(7).getAsInt() != 7 || OptionalLong.of(8L).getAsLong() != 8L || OptionalDouble.of(1.0).getAsDouble() != 1.0)
-            throw new AssertionError();
+        List<String> lines = Files.readAllLines(Path.of(args[0]));
+        StringBuilder digest = new StringBuilder();
+        for (String line : lines) {
+            if (line.isEmpty()) continue;
+            int hash = line.indexOf('#');
+            int paren = line.indexOf('(', hash);
+            String ownerName = line.substring(0, hash);
+            String name = line.substring(hash + 1, paren);
+            String desc = line.substring(paren);
+            Class<?> owner = Class.forName(ownerName.replace('/', '.'));
+            Class<?>[] params = parseParams(desc);
+            if ("<init>".equals(name)) {
+                if (owner == Record.class || owner == Enum.class) {
+                    new Rec(1);
+                    Sample.A.ordinal();
+                    continue;
+                }
+                Constructor<?> ctor = owner.getDeclaredConstructor(params);
+                Object[] callArgs = new Object[params.length];
+                for (int i = 0; i < params.length; i++) callArgs[i] = sampleArg(params[i], bomb);
+                ctor.newInstance(callArgs);
+                continue;
+            }
+            if (owner == System.class && "arraycopy".equals(name)) {
+                Object[] s = new Object[] { bomb };
+                Object[] d = new Object[1];
+                System.arraycopy(s, 0, d, 0, 1);
+                if (d[0] != bomb) throw new AssertionError("arraycopy mismatch");
+                continue;
+            }
+            Method m = owner.getDeclaredMethod(name, params);
+            Object recv = Modifier.isStatic(m.getModifiers()) ? null : sampleReceiver(owner, bomb);
+            Object[] callArgs = new Object[params.length];
+            for (int i = 0; i < params.length; i++) callArgs[i] = sampleArg(params[i], bomb);
+            // Special bounds-safe args for substring/offsetByCodePoints/parseInt radix/codePointOf.
+            if (owner == Character.class && "codePointOf".equals(name)) { callArgs[0] = "SPACE"; }
+            if (owner == String.class && "offsetByCodePoints".equals(name)) { callArgs[0] = 0; callArgs[1] = 1; }
+            if (owner == String.class && "substring".equals(name) && params.length == 2) { callArgs[0] = 0; callArgs[1] = 1; }
+            if ((owner == Integer.class || owner == Long.class || owner == Byte.class || owner == Short.class)
+                    && (name.startsWith("parse") || name.equals("valueOf") || name.equals("toString"))
+                    && params.length == 2 && params[1] == int.class) {
+                callArgs[1] = 10;
+            }
+            if (owner == Integer.class && "toUnsignedString".equals(name) && params.length == 2) {
+                callArgs[1] = 10;
+            }
+            if (owner == Long.class && "toUnsignedString".equals(name) && params.length == 2) {
+                callArgs[1] = 10;
+            }
+            Object out = m.invoke(recv, callArgs);
+            if (out == bomb) {
+                digest.append(line).append("=BOMB\n");
+            } else if (out instanceof char[] ca) {
+                digest.append(line).append("=").append(Arrays.toString(ca)).append("\n");
+            } else if (out instanceof Optional<?> opt) {
+                digest.append(line).append("=OPT:").append(opt.isPresent()).append("\n");
+            } else {
+                digest.append(line).append("=").append(String.valueOf(out)).append("\n");
+            }
+        }
+        System.out.print(digest);
     }
 }
 "#,
@@ -522,18 +686,38 @@ public final class NoCallbackCanary {
         "javac failed: {}",
         String::from_utf8_lossy(&javac_bin.stderr)
     );
-    let run = Command::new("java")
-        .arg("-cp")
+    let run1 = Command::new("java")
+        .args(["-da", "-cp"])
         .arg(&dir)
         .arg("NoCallbackCanary")
+        .arg(&list_file)
+        .arg("en-US")
+        .output()
+        .expect("java required for NO_CALLBACK_EXTERNAL canary");
+    assert!(
+        run1.status.success(),
+        "NoCallbackCanary (en-US, -da) failed:\n{}\n{}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let run2 = Command::new("java")
+        .args(["-ea", "-D1=999", "-Ddecaf.prop=true", "-cp"])
+        .arg(&dir)
+        .arg("NoCallbackCanary")
+        .arg(&list_file)
+        .arg("tr-TR")
         .output()
         .expect("java required for NO_CALLBACK_EXTERNAL canary");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        run.status.success(),
-        "NoCallbackCanary failed:\n{}\n{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
+        run2.status.success(),
+        "NoCallbackCanary (tr-TR, -ea) failed:\n{}\n{}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert_eq!(
+        run1.stdout, run2.stdout,
+        "B3(c): NO_CALLBACK_EXTERNAL entry depended on locale/assertions/system properties!"
     );
 }
 
@@ -869,8 +1053,9 @@ fn b5_jar_digest_binding_requires_matching_side_and_rejects_absent_and_cross_sid
         host.install_game_mixins(GameMixins::Selected(base_selection()));
         host
     };
-    let range = member(RANGE);
-    let inherited_range = member(("demo/Sub", "getRange", "(F)F"));
+    let range = member(("net/minecraft/network/chat/Style", "isBold", "()Z"));
+    let inherited_range = member(("demo/Sub", "isBold", "()Z"));
+    let style_owner = "net/minecraft/network/chat/Style";
 
     // Match, mismatch, absent (None), and cross-side on BOTH SERVER and CLIENT.
     let cases = [
@@ -902,7 +1087,7 @@ fn b5_jar_digest_binding_requires_matching_side_and_rejects_absent_and_cross_sid
             "B5 admits_game_member failed for {label}"
         );
         assert_eq!(
-            host.admits_inherited_member(&[SOUND.to_owned()], &inherited_range),
+            host.admits_inherited_member(&[style_owner.to_owned()], &inherited_range),
             expected,
             "B5 admits_inherited_member failed for {label}"
         );
@@ -1308,4 +1493,140 @@ fn b2_intrusive_holder_table_backed_and_prelaunch_and_exception_order() {
     );
     // Absent / Pending gate state must not throw a guessed exception.
     assert!(!StdHost::new().proves_post_freeze_intrusive_throw(&bet_ctor));
+}
+
+#[test]
+fn b3_clinit_edges_no_slicing_pure_external_and_sealed_virtual_dispatch() {
+    const INT_TAG: &str = "net/minecraft/nbt/IntTag";
+    const PACK_TYPE: &str = "net/minecraft/server/packs/PackType";
+    const STYLE: &str = "net/minecraft/network/chat/Style";
+    const BLOCK: &str = "net/minecraft/world/level/block/Block";
+    let classes = compile(&[
+        (
+            "IntTagStaticInit",
+            "@Mixin(targets = \"net.minecraft.nbt.IntTag\") public abstract class IntTagStaticInit { static { demo.N.n++; } }",
+        ),
+        (
+            "PackTypeClinitTail",
+            "@Mixin(targets = \"net.minecraft.server.packs.PackType\") public abstract class PackTypeClinitTail { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void t(CallbackInfo ci) { demo.N.n++; } }",
+        ),
+    ]);
+    let clean = launch(&classes, &[], &[], &[]);
+
+    // B3(a): every static method and constructor has JLS 12.4 <clinit> edges.
+    // Identifier.isValidPath is now `u` because Identifier.<clinit> is unproven.
+    assert!(
+        !clean.admits_game_member(&member(VALID)),
+        "B3(a): Identifier.isValidPath admitted without Identifier.<clinit> proof"
+    );
+    // IntTag.valueOf(I) and PackType.SERVER_DATA ARE admitted on a clean launch...
+    let int_tag_value_of = member((INT_TAG, "valueOf", "(I)Lnet/minecraft/nbt/IntTag;"));
+    let pack_server_data = member((
+        PACK_TYPE,
+        "SERVER_DATA",
+        "Lnet/minecraft/server/packs/PackType;",
+    ));
+    assert!(
+        clean.admits_game_member(&int_tag_value_of),
+        "B3(a): clean IntTag.valueOf(I) should be admitted"
+    );
+    assert!(
+        clean.admits_game_member(&pack_server_data),
+        "B3(a): clean PackType.SERVER_DATA should be admitted"
+    );
+    // ...and MUST count when a Mixin adds static{} or @Inject(<clinit>, TAIL) to their class!
+    let int_tag_hooked = launch(&classes, &[("IntTagStaticInit", &[INT_TAG])], &[], &[]);
+    assert!(
+        !int_tag_hooked.admits_game_member(&int_tag_value_of),
+        "B3(a): static method IntTag.valueOf(I) ignored Role::StaticInitializer on IntTag"
+    );
+    let pack_hooked = launch(&classes, &[("PackTypeClinitTail", &[PACK_TYPE])], &[], &[]);
+    assert!(
+        !pack_hooked.admits_game_member(&pack_server_data),
+        "B3(a): PackType.SERVER_DATA ignored @Inject(<clinit>, TAIL)"
+    );
+
+    // B3(b): <clinit> slicing removed — Vec3i.ZERO and BlockPos.ZERO (with unknown sibling CODEC) count.
+    for sliced in [
+        (
+            "net/minecraft/core/Vec3i",
+            "ZERO",
+            "Lnet/minecraft/core/Vec3i;",
+        ),
+        (
+            "net/minecraft/core/BlockPos",
+            "ZERO",
+            "Lnet/minecraft/core/BlockPos;",
+        ),
+    ] {
+        assert!(
+            !clean.admits_game_member(&member(sliced)),
+            "B3(b): sliced <clinit> static field admitted despite unknown sibling: {sliced:?}"
+        );
+    }
+
+    // B3(c): env-dependent / callback external calls count (Crypt.digestData -> String.getBytes(String)).
+    assert!(
+        !clean.admits_game_member(&member((
+            "net/minecraft/util/Crypt",
+            "digestData",
+            "(Ljava/lang/String;Ljava/security/PublicKey;Ljavax/crypto/SecretKey;)[B",
+        ))),
+        "B3(c): Crypt.digestData (String.getBytes(String)) admitted"
+    );
+
+    // B3(d): non-final virtual dispatch nodes on non-final classes / interfaces count.
+    for unsealed in [
+        ("net/minecraft/world/entity/Entity", "getId", "()I"),
+        (
+            "net/minecraft/world/level/block/Block",
+            "asItem",
+            "()Lnet/minecraft/world/item/Item;",
+        ),
+        ("net/minecraft/WorldVersion", "name", "()Ljava/lang/String;"),
+    ] {
+        assert!(
+            !clean.admits_game_member(&member(unsealed)),
+            "B3(d): non-final virtual dispatch admitted: {unsealed:?}"
+        );
+    }
+    // Sealed virtual calls (final class Style.isBold, final method Block.defaultBlockState) ARE
+    // admitted on a clean launch, and MUST count when a class tweaker marks them `extendable`!
+    let style_is_bold = member((STYLE, "isBold", "()Z"));
+    let block_default = member((
+        BLOCK,
+        "defaultBlockState",
+        "()Lnet/minecraft/world/level/block/state/BlockState;",
+    ));
+    assert!(clean.admits_game_member(&style_is_bold));
+    assert!(clean.admits_game_member(&block_default));
+
+    let make_extendable = |cls: Option<Vec<String>>, meth: Option<Vec<String>>| {
+        let mut sel = Selection::default();
+        sel.store_fields(Some(FieldStores::default()));
+        sel.open_extendable(cls, meth);
+        let mut host = StdHost::new()
+            .with_environment_type("SERVER")
+            .with_game_version("26.3")
+            .with_game_jar_sha256(runs().server_jar);
+        host.install_game_mixins(GameMixins::Selected(Arc::new(sel)));
+        host
+    };
+    let ext_cls = make_extendable(Some(vec![STYLE.to_owned()]), Some(vec![]));
+    assert!(
+        !ext_cls.admits_game_member(&style_is_bold),
+        "B3(d): extendable class tweaker on final Style did not block Style.isBold"
+    );
+    assert!(ext_cls.admits_game_member(&block_default));
+    let ext_meth = make_extendable(
+        Some(vec![]),
+        Some(vec![
+            "net/minecraft/world/level/block/Block#defaultBlockState()Lnet/minecraft/world/level/block/state/BlockState;".to_owned(),
+        ]),
+    );
+    assert!(
+        !ext_meth.admits_game_member(&block_default),
+        "B3(d): extendable method tweaker on Block.defaultBlockState did not block it"
+    );
+    assert!(ext_meth.admits_game_member(&style_is_bold));
 }
