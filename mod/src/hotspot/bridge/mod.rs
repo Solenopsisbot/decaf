@@ -4621,7 +4621,7 @@ impl State {
                         }?
                         .c()?,
                     )
-                } else {
+                } else if is_number {
                     unsafe {
                         env.call_method_unchecked(
                             obj,
@@ -4631,6 +4631,8 @@ impl State {
                         )
                     }?
                     .i()?
+                } else {
+                    env.call_method(obj, "intValue", "()I", &[])?.i()?
                 };
                 return Ok(Value::Int(i));
             }
