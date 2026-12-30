@@ -542,7 +542,7 @@ pub fn bootstrap_window(client: bool, owner: &str, game_jar: Option<&str>) -> Bo
     let loaded = !client && crate::runtime::mixin_class_loading::server_loads_before_mods(owner);
     if loaded || side_order(side).contains_key(owner) {
         BootstrapWindow::Uses
-    } else if !client && game_jar.is_some_and(|jar| lists_are_of(jar)) {
+    } else if !client && game_jar.is_some_and(lists_are_of) {
         BootstrapWindow::Outside
     } else {
         BootstrapWindow::Unknown

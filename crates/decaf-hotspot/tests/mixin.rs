@@ -288,12 +288,22 @@ impl Runtime {
         fs::create_dir_all(&cwd).unwrap();
         let mut parent = vec![self.classes.as_path()];
         parent.extend(self.libs.iter().map(PathBuf::as_path));
+        self.start_embedded_in(&cwd, jars, stage, &parent)
+    }
+
+    fn start_embedded_in(
+        &self,
+        cwd: &Path,
+        jars: &[&Path],
+        stage: &str,
+        parent: &[&Path],
+    ) -> Value {
         let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
-            .current_dir(&cwd)
+            .current_dir(cwd)
             .env("TMPDIR", &self.tmp)
             .env("DECAF_SPIKE_FACTS", "1")
             .args(["ticks", "--n", "1", "--kind", stage, "--cp"])
-            .arg(class_path(&parent))
+            .arg(class_path(parent))
             .arg("--facts")
             .arg(&self.facts)
             .args(jars)
@@ -374,6 +384,19 @@ fn assert_clean(report: &Value) {
     assert_eq!(report["failed"], json!([]), "{report}");
     assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
     assert_eq!(report["mixin"]["failed_transformations"], 0, "{report}");
+}
+
+/// What a run counted, without what its Mixins merge into classes the game's bootstrap may use
+/// (docs/hotspot/mixin.md, "Mods' code inside the game's bootstrap"). Nothing here proves the game
+/// jar, so that is every class no mod has.
+fn counted_outside_the_bootstrap(report: &Value) -> Vec<Value> {
+    let members = report["bootstrap_callbacks"]["callbacks"].as_array();
+    let members: Vec<_> = members.into_iter().flatten().collect();
+    let calls = report["unknown_host_calls"].as_array().unwrap();
+    let other = calls
+        .iter()
+        .filter(|call| members.iter().all(|row| row["target"] != call[0]));
+    other.cloned().collect()
 }
 
 /// A mod class every injector of the brief targets. `Check` asserts each woven answer.
@@ -15179,7 +15202,7 @@ public class Start {
         if hooked {
             assert_eq!(report["verdict"], "refused", "{opts:?} {report}");
             assert_eq!(
-                report["unknown_host_calls"],
+                json!(counted_outside_the_bootstrap(&report)),
                 json!([[
                     concat!(
                         "net/minecraft/world/level/block/state/BlockBehaviour$Properties#of()",
@@ -15599,17 +15622,18 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
         let (r, _, log) = rt.launch_output(&cwd, jars, "main", parent);
         assert_eq!(r["failed"], json!([]), "{r}");
         assert!(log.contains("game mixin gate:"), "{log}");
-        let counted = r["unknown_host_call_count"] != 0;
+        let calls = counted_outside_the_bootstrap(&r);
+        let counted = !calls.is_empty();
         if counted {
             assert_eq!(
-                r["unknown_host_calls"],
+                json!(calls),
                 json!([[
                     "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V",
                     1
                 ]])
             );
         } else {
-            assert_clean(&r);
+            assert_eq!(r["bridge_refusals"], json!([]), "{r}");
         }
         assert_eq!(
             (counted, log.contains("game mixin gate: cache hit")),
@@ -17293,15 +17317,20 @@ public class ThingMixin {
                     .to_vec(),
             )],
         );
-        rt.run_output(
-            &work.0,
-            &[&first, &second],
-            "main",
-            &parent,
-            "",
-            &["--mixin-selection", query],
-        )
-        .0
+        let report = rt
+            .run_output(
+                &work.0,
+                &[&first, &second],
+                "main",
+                &parent,
+                "",
+                &["--mixin-selection", query],
+            )
+            .0;
+        // A run counts the other Mixin, into a game class, and that alone makes the files unknown.
+        // An embedded start does not.
+        let started = rt.start_embedded_in(&work.0, &[&first, &second], "main", &parent);
+        (report, started)
     };
 
     for (label, body, expected_key) in [
@@ -17385,7 +17414,7 @@ public class ThingMixin {
             "java/lang/constant/MethodTypeDesc#resolveConstantDesc(",
         ),
     ] {
-        let report = run_case(label, body);
+        let (report, started) = run_case(label, body);
         assert!(
             report["unknown_host_calls"]
                 .to_string()
@@ -17414,15 +17443,15 @@ public class ThingMixin {
         );
         // P3: assert countInert left the file-model epoch unpoisoned for subsequent reads!
         assert_eq!(
-            observed(&report),
+            observed(&started),
             "count=42 file=hello-inert",
-            "{label}: countInert must leave file-model epoch unpoisoned: {report}"
+            "{label}: countInert must leave file-model epoch unpoisoned: {started}"
         );
         assert!(
-            !report["unknown_host_calls"]
+            !started["unknown_host_calls"]
                 .to_string()
                 .contains("java/nio/file/Files#"),
-            "{label}: subsequent Files.readString must not count as epoch-poisoned: {report}"
+            "{label}: subsequent Files.readString must not count as epoch-poisoned: {started}"
         );
     }
 }
@@ -18245,15 +18274,20 @@ public class ThingMixin {
                     .to_vec(),
             )],
         );
-        rt.run_output(
-            &work.0,
-            &[&first, &second],
-            "main",
-            &parent,
-            "",
-            &["--mixin-selection", query],
-        )
-        .0
+        let report = rt
+            .run_output(
+                &work.0,
+                &[&first, &second],
+                "main",
+                &parent,
+                "",
+                &["--mixin-selection", query],
+            )
+            .0;
+        // A run counts the other Mixin, into a game class, and that alone makes the files unknown.
+        // An embedded start does not.
+        let started = rt.start_embedded_in(&work.0, &[&first, &second], "main", &parent);
+        (report, started)
     };
 
     for (label, body) in [
@@ -18290,7 +18324,7 @@ public class ThingMixin {
                return !mixin.endsWith("DeclinedMixin");"#,
         ),
     ] {
-        let report = run_case(label, body);
+        let (report, started) = run_case(label, body);
         assert_eq!(
             report["mixin"]["selection_global"],
             Value::Null,
@@ -18312,15 +18346,15 @@ public class ThingMixin {
             "P2-B ({label}): {report}"
         );
         assert_eq!(
-            observed(&report),
+            observed(&started),
             "count=42 file=hello-p2b",
-            "P2-B ({label}): countInert must leave file-model epoch unpoisoned: {report}"
+            "P2-B ({label}): countInert must leave file-model epoch unpoisoned: {started}"
         );
         assert!(
-            !report["unknown_host_calls"]
+            !started["unknown_host_calls"]
                 .to_string()
                 .contains("java/nio/file/Files#"),
-            "P2-B ({label}): subsequent Files.readString must not count: {report}"
+            "P2-B ({label}): subsequent Files.readString must not count: {started}"
         );
     }
 }
@@ -18770,10 +18804,13 @@ public class ThingMixin {
             json!({"certain": true, "complete": true, "mixins": [["other.mixin.ThingMixin", true]]}),
             "P1-2 ({label}): {report}"
         );
+        // A run counts the other Mixin, into a game class, and that alone makes the files unknown.
+        // An embedded start does not.
+        let started = rt.start_embedded_in(&work.0, &[&first, &second], "main", &parent);
         assert_eq!(
-            observed(&report),
+            observed(&started),
             "count=42 file=hello-p12",
-            "P1-2 ({label}): countInert must leave file-model epoch unpoisoned: {report}"
+            "P1-2 ({label}): countInert must leave file-model epoch unpoisoned: {started}"
         );
     }
 }
@@ -19199,10 +19236,13 @@ public class ThingMixin {
             json!({"demo.Plug": "counted in its own window", "other.Plug": null}),
             "P2-1 ({label}): must taint demo.Plug in its own window: {report}"
         );
+        // A run counts the other Mixin, into a game class, and that alone makes the files unknown.
+        // An embedded start does not.
+        let started = rt.start_embedded_in(&work.0, &[&first, &second], "main", &parent);
         assert_eq!(
-            observed(&report),
+            observed(&started),
             "count=42 file=hello-p21",
-            "P2-1 ({label}): countInert must leave file-model epoch unpoisoned: {report}"
+            "P2-1 ({label}): countInert must leave file-model epoch unpoisoned: {started}"
         );
     }
 
@@ -19894,7 +19934,10 @@ fn lifecycle_remapped_parent_pluginless() {
     );
     assert_eq!(
         report["unknown_host_calls"],
-        json!([["org/apache/commons/lang3/StringUtils#<load>()V", 1]]),
+        json!([
+            ["org/apache/commons/lang3/StringUtils#<load>()V", 1],
+            ["org/apache/commons/lang3/StringUtils#count", 1]
+        ]),
         "{report}"
     );
 }
@@ -19960,7 +20003,11 @@ fn lifecycle_missing_optional_revokes_all_rows_and_counts_once() {
     assert!(mixin["selection_global"].is_string(), "{report}");
     assert_eq!(
         report["unknown_host_calls"],
-        json!([["demo/Observe#<load>()V", 1], ["demo/Target#<load>()V", 1]]),
+        json!([
+            ["demo/Observe#<load>()V", 1],
+            ["demo/Target#<load>()V", 1],
+            ["org/spongepowered/asm/mixin/Mixins#addConfiguration", 1]
+        ]),
         "{report}"
     );
 }
@@ -20122,7 +20169,13 @@ fn resolution_normal_empty_results() {
             usize::from(expected.starts_with("net.minecraft.")),
             "{report}"
         );
-        assert_clean(&report);
+        // Without the game's own jar, a class no mod has may be one the bootstrap uses.
+        let counted = match plug {
+            Some(_) => json!([]),
+            None => json!([[format!("{}#count", expected.replace('.', "/")), 1]]),
+        };
+        assert_eq!(report["unknown_host_calls"], counted, "{report}");
+        assert_eq!(report["failed"], json!([]), "{report}");
         let index = &report["mixin"]["host_index"];
         assert_eq!(index["known"], 1, "{report}");
         let mixins = if plug.is_some() {

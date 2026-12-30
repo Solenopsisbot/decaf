@@ -883,7 +883,11 @@ pub(crate) fn run<'vm>(
         let void_from = first_member
             .as_ref()
             .and_then(|_| used_from.map(|(from, _)| from).or(started_at));
-        let exact_returns = exact_returns(&first_failure, returned.len(), void_from, first_member);
+        // A failed entrypoint counts as one that used the game. The failure is what is certain.
+        let failed_there = started_at != void_from
+            && void_from.is_some_and(|from| first_failure["returned_before"] == from);
+        let ended = void_from.filter(|_| !failed_there);
+        let exact_returns = exact_returns(&first_failure, returned.len(), ended, first_member);
         // Hooks.startClient/startServer invoke main before the side-specific
         // stage. Fabric collects failures across the whole stage, then throws.
         let mut failed_main = false;
