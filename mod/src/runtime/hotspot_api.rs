@@ -39,7 +39,10 @@ impl StdHost {
             return false;
         };
         if self.game_version.as_deref() != Some("26.3")
-            || !crate::runtime::game_member_gate::jar_matches(self.game_jar_sha256.as_deref())
+            || !crate::runtime::game_member_gate::jar_matches_side(
+                self.environment_type.as_str(),
+                self.game_jar_sha256.as_deref(),
+            )
             || selection.stored(
                 "net/minecraft/DetectedVersion",
                 "BUILT_IN",
@@ -3087,7 +3090,10 @@ mod tests {
     #[test]
     fn immediate_version_answers_require_a_live_certain_26_3_session() {
         fn seeded(version: &str, rows: &[String]) -> StdHost {
-            let mut host = StdHost::new().with_game_version(version);
+            let mut host = StdHost::new()
+                .with_environment_type("SERVER")
+                .with_game_version(version)
+                .with_game_jar_sha256(crate::runtime::game_member_gate::server_jar_sha256());
             host.set_launch_mixin_decisions(LaunchMixinDecisions::parse(rows).unwrap());
             let mut selection = Selection::default();
             selection.store_fields(Some(crate::runtime::FieldStores::default()));

@@ -1,6 +1,7 @@
 # Written by tools/generate_game_member_runs.py from 26.3's jars. Names, digests and edges only.
 version 26.3
-jars 4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6
+client_jar 4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d
+server_jar a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6
 classes 3550
 0 com/mojang/blaze3d/platform/ClipboardManager 
 28 FramerateLimitTracker *

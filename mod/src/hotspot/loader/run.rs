@@ -552,8 +552,12 @@ pub(crate) fn run<'vm>(
     // The bridge takes the jar by shared reference.
     let jar = std::sync::Arc::new(jar);
     let facts = facts?;
-    if let Some(game_jar) = super::builtin_roots::server_game_jar(&facts) {
-        host = host.with_game_jar_sha256(game_jar);
+    if server {
+        if let Some(game_jar) = super::builtin_roots::server_game_jar(&facts) {
+            host = host.with_game_jar_sha256(game_jar);
+        }
+    } else if let Some(cv) = &args.fabric_config.client_version {
+        host = host.with_game_jar_sha256(cv.jar_sha256());
     }
     if args.fabric_config.game_effects.is_some() && !facts.pinned_fabric_surface() {
         return Err("--fabric-game-file-effects requires the pinned Fabric 26.3 facts".into());

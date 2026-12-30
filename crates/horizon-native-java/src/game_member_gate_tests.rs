@@ -108,7 +108,10 @@ fn launch_stores(
         reflective: all(reflective_stored).into_iter().collect(),
         ..Default::default()
     }));
-    let mut host = StdHost::new().with_game_version("26.3");
+    let mut host = StdHost::new()
+        .with_environment_type("SERVER")
+        .with_game_version("26.3")
+        .with_game_jar_sha256(runs().server_jar);
     host.install_game_mixins(GameMixins::Selected(Arc::new(selection)));
     host
 }
@@ -836,8 +839,75 @@ fn bw7_version_mismatch_counts_every_member() {
         &[],
         &[],
     )
-    .with_game_jar_sha256(runs().jars[0]);
+    .with_game_jar_sha256(runs().server_jar);
     assert!(good_jar.admits_game_member(&member(RANGE)));
+}
+
+#[test]
+fn b5_jar_digest_binding_requires_matching_side_and_rejects_absent_and_cross_side() {
+    let classes = compile(&[(
+        "Unrelated",
+        "@Mixin(targets = \"net.minecraft.client.Minecraft\") public abstract class Unrelated {}",
+    )]);
+    let base_selection = || {
+        let mut selection = Selection::default();
+        selection.store_fields(Some(FieldStores::default()));
+        Arc::new(selection)
+    };
+    let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
+    let server_jar = runs().server_jar;
+    let client_jar = runs().client_jar;
+    assert_ne!(server_jar, client_jar);
+
+    let make = |side: &str, jar: Option<&str>| {
+        let mut host = StdHost::new()
+            .with_environment_type(side)
+            .with_game_version("26.3");
+        if let Some(j) = jar {
+            host = host.with_game_jar_sha256(j);
+        }
+        host.install_game_mixins(GameMixins::Selected(base_selection()));
+        host
+    };
+    let range = member(RANGE);
+    let inherited_range = member(("demo/Sub", "getRange", "(F)F"));
+
+    // Match, mismatch, absent (None), and cross-side on BOTH SERVER and CLIENT.
+    let cases = [
+        ("SERVER match", "SERVER", Some(server_jar), true),
+        ("SERVER absent", "SERVER", None, false),
+        ("SERVER mismatch", "SERVER", Some(wrong), false),
+        (
+            "SERVER with client jar (cross-side)",
+            "SERVER",
+            Some(client_jar),
+            false,
+        ),
+        ("CLIENT match", "CLIENT", Some(client_jar), true),
+        ("CLIENT absent (client-without)", "CLIENT", None, false),
+        ("CLIENT mismatch", "CLIENT", Some(wrong), false),
+        (
+            "CLIENT with server jar (cross-side)",
+            "CLIENT",
+            Some(server_jar),
+            false,
+        ),
+        ("Unknown side with server jar", "", Some(server_jar), false),
+    ];
+    for (label, side, jar, expected) in cases {
+        let host = make(side, jar);
+        assert_eq!(
+            host.admits_game_member(&range),
+            expected,
+            "B5 admits_game_member failed for {label}"
+        );
+        assert_eq!(
+            host.admits_inherited_member(&[SOUND.to_owned()], &inherited_range),
+            expected,
+            "B5 admits_inherited_member failed for {label}"
+        );
+        let _ = &classes;
+    }
 }
 
 #[test]

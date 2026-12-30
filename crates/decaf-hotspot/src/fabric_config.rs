@@ -39,6 +39,10 @@ impl ClientVersion {
     /// SHA-256 of [`Self::LANGUAGE_FILES`] over that jar: each name, a newline and its bytes.
     const LANGUAGE: &str = "c215f69c3e5a28f3a574efdddb78be4cfef47f3c1ec1735caa75529825678090";
 
+    pub(crate) fn jar_sha256(&self) -> &'static str {
+        Self::JAR
+    }
+
     pub fn read(path: &str) -> Result<Self, String> {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mut hash = Sha256::new();

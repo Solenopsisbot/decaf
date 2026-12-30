@@ -1828,7 +1828,11 @@ fn resolve(
     if let Some(version) = exact_builtins.get("minecraft") {
         seed = seed.with_game_version(version);
     }
-    if !client && let Some(digest) = game_jar {
+    if client {
+        if let Some(cv) = &config.client_version {
+            seed = seed.with_game_jar_sha256(cv.jar_sha256());
+        }
+    } else if let Some(digest) = game_jar {
         seed = seed.with_game_jar_sha256(digest);
     }
     if let Some(raw) = &config.load_late {

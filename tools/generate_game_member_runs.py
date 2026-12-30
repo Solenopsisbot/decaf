@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import re
 import struct
 import sys
@@ -343,18 +344,33 @@ class Class:
 class World:
     def __init__(self, jars: list[str]):
         self.classes: dict[str, list[Class]] = {}
-        self.jar_digests: list[str] = []
+        self.client_jar: str | None = None
+        self.server_jar: str | None = None
         for jar in jars:
-            self.jar_digests.append(hashlib.sha256(Path(jar).read_bytes()).hexdigest())
-            with zipfile.ZipFile(jar) as z:
-                for entry in z.namelist():
+            raw = Path(jar).read_bytes()
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                names = z.namelist()
+                bundled = [n for n in names if n.startswith("META-INF/versions/") and n.endswith(".jar")]
+                if bundled:
+                    raw = z.read(bundled[0])
+            digest = hashlib.sha256(raw).hexdigest()
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                names = z.namelist()
+                if "net/minecraft/client/main/Main.class" in names:
+                    self.client_jar = digest
+                else:
+                    self.server_jar = digest
+                for entry in names:
                     if entry.endswith(".class") and game(entry):
                         data = z.read(entry)
                         c = Class(data)
                         have = self.classes.setdefault(c.name, [])
                         if all(h.data != data for h in have):
                             have.append(c)
-        self.jar_digests.sort()
+        if not self.client_jar or not self.server_jar:
+            raise ValueError(
+                f"expected both client and server game jars (client={self.client_jar}, server={self.server_jar})"
+            )
         self.below = defaultdict(set)
         for name, versions in self.classes.items():
             for c in versions:
@@ -904,7 +920,8 @@ def rows(w: World, sources: list[Path], version: str) -> str:
     out = [
         f"# Written by tools/generate_game_member_runs.py from {version}'s jars. Names, digests and edges only.",
         f"version {version}",
-        f"jars {' '.join(w.jar_digests)}",
+        f"client_jar {w.client_jar}",
+        f"server_jar {w.server_jar}",
         f"classes {len(order)}",
     ]
     last = ""

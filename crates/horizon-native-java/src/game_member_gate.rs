@@ -48,7 +48,8 @@ pub(crate) const TABLE: &str = include_str!("game_member_runs_26_3.tsv");
 /// The table, parsed. Classes, words and nodes are sorted, so each is found by bisection.
 struct Runs {
     version: &'static str,
-    jars: Vec<&'static str>,
+    client_jar: &'static str,
+    server_jar: &'static str,
     classes: Vec<Class>,
     words: Vec<&'static str>,
     nodes: Vec<Node>,
@@ -88,12 +89,23 @@ fn runs() -> &'static Runs {
     RUNS.get_or_init(|| parse(TABLE).expect("the generated member table is well formed"))
 }
 
-/// Whether `jar_sha256` (when declared) matches one of the jars the member table was generated from.
-pub(crate) fn jar_matches(jar_sha256: Option<&str>) -> bool {
-    match jar_sha256 {
-        None => true,
-        Some(digest) => runs().jars.contains(&digest),
+/// Whether `jar_sha256` matches the table's digest for `side` (`"CLIENT"` or `"SERVER"`).
+/// `None` (no jar digest proven for this launch) and cross-side digests return `false`.
+pub(crate) fn jar_matches_side(side: &str, jar_sha256: Option<&str>) -> bool {
+    let Some(digest) = jar_sha256 else {
+        return false;
+    };
+    let runs = runs();
+    match side {
+        "CLIENT" => digest == runs.client_jar,
+        "SERVER" => digest == runs.server_jar,
+        _ => false,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn server_jar_sha256() -> &'static str {
+    runs().server_jar
 }
 
 fn parse(table: &'static str) -> Option<Runs> {
@@ -102,12 +114,9 @@ fn parse(table: &'static str) -> Option<Runs> {
     if version.is_empty() {
         return None;
     }
-    let jars: Vec<&'static str> = lines
-        .next()?
-        .strip_prefix("jars ")?
-        .split_whitespace()
-        .collect();
-    if jars.is_empty() {
+    let client_jar = lines.next()?.strip_prefix("client_jar ")?.trim();
+    let server_jar = lines.next()?.strip_prefix("server_jar ")?.trim();
+    if client_jar.is_empty() || server_jar.is_empty() {
         return None;
     }
     let count = |lines: &mut dyn Iterator<Item = &'static str>, what: &str| {
@@ -165,7 +174,8 @@ fn parse(table: &'static str) -> Option<Runs> {
         });
     whole.then_some(Runs {
         version,
-        jars,
+        client_jar,
+        server_jar,
         classes,
         words,
         nodes,
@@ -526,9 +536,10 @@ impl StdHost {
             return true;
         }
         let runs = runs();
-        if let Some(jar) = self.game_jar_sha256.as_deref()
-            && !runs.jars.contains(&jar)
-        {
+        if !jar_matches_side(
+            self.environment_type.as_str(),
+            self.game_jar_sha256.as_deref(),
+        ) {
             return false;
         }
         let selection = match self.game_mixins() {
@@ -645,9 +656,10 @@ impl StdHost {
     /// Fails closed if any game parent has a `u` row or is missing/incomplete in the table, or if
     /// any `com/mojang/*` library parent is blocked by a Mixin.
     pub(crate) fn admits_inherited_member(&self, above: &[String], m: &MethodRef) -> bool {
-        if let Some(jar) = self.game_jar_sha256.as_deref()
-            && !runs().jars.contains(&jar)
-        {
+        if !jar_matches_side(
+            self.environment_type.as_str(),
+            self.game_jar_sha256.as_deref(),
+        ) {
             return false;
         }
         match self.game_mixins() {
