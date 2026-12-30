@@ -841,6 +841,12 @@ public final class LibraryGen {
                     // for Guava's StandardSystemProperty; a library resolving a class is no sink.
                     "java/lang/ClassLoader#loadClass", "java/lang/ClassLoader#findClass",
                     "java/lang/ClassLoader#findSystemClass", "java/lang/ClassLoader#findLoadedClass",
+                    // GUARD to count what a mod asks of the mod loader (Policy.loaderState).
+                    "java/lang/ClassLoader#getDefinedPackage", "java/lang/ClassLoader#getDefinedPackages",
+                    "java/lang/ClassLoader#getPackage", "java/lang/ClassLoader#getPackages",
+                    "java/lang/ClassLoader#setPackageAssertionStatus", "java/lang/ClassLoader#setClassAssertionStatus",
+                    "java/lang/ClassLoader#clearAssertionStatus", "java/lang/Package#getPackage",
+                    "java/lang/Package#getPackages", "java/lang/Module#getPackages",
                     "java/lang/invoke/MethodType#fromMethodDescriptorString",
                     "java/lang/constant/ClassDesc#resolveConstantDesc", "java/lang/constant/ConstantDesc#resolveConstantDesc",
                     "java/lang/constant/MethodTypeDesc#resolveConstantDesc",

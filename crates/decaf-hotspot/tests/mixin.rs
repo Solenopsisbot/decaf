@@ -21427,6 +21427,289 @@ public class Main {
     assert_eq!(report["unknown_host_call_count"], 0, "{report}");
 }
 
+/// A mod's reads of its class loader (docs of `bridge/bootstrap_hold.rs`). What Decaf's loader
+/// answers as Knot does is not counted, and the pack's files stay known. Any other read is counted
+/// and ends the wait, by every way to ask.
+#[test]
+fn a_read_of_the_mod_loader_is_knots_or_is_counted_and_ends_the_file_hold() {
+    let work = work("loader-reads");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let difficulty = write(
+        &work.0.join("shims/net/minecraft/world/Difficulty.java"),
+        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+    );
+    let early = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    // The shims have Knot's interface, which Decaf's loader does not implement.
+    let access = write(
+        &work.0.join("KnotClassDelegate.java"),
+        "package net.fabricmc.loader.impl.launch.knot; class KnotClassDelegate { interface ClassLoaderAccess {} }",
+    );
+    javac(&[], &[difficulty, early, access], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n\
+        C 0x0600 net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess java/lang/Object\n",
+    )
+    .unwrap();
+    rt.compile_with(
+        &[
+            (
+                "demo/mixin/Boot.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.world.Difficulty")
+public class Boot {
+    @Inject(method = "<clinit>", at = @At("HEAD"), remap = false)
+    private static void write(CallbackInfo ci) throws Exception {
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/first.toml"), "set");
+    }
+}"#,
+            ),
+            // A mod's own loader answers for itself.
+            (
+                "demo/Own.java",
+                "package demo; public class Own extends ClassLoader { public Own(ClassLoader up) { super(up); } }",
+            ),
+            (
+                "demo/Main.java",
+                r#"package demo;
+import java.lang.invoke.*;
+import java.lang.reflect.*;
+import java.nio.file.*;
+import java.util.function.*;
+import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+public class Main {
+    static final ClassLoader LOADER = Main.class.getClassLoader();
+    static final String KNOT = "net.fabricmc.loader.impl.launch.knot.KnotClassLoader";
+    static void open(String name) {
+        try { Files.newOutputStream(Path.of("config/" + name)); } catch (Throwable ignored) {}
+    }
+    static void is(Object expected, Object got) {
+        if (!java.util.Objects.equals(expected, got)) throw new AssertionError("expected " + expected + ", got " + got);
+    }
+    interface Read { Object read() throws Throwable; }
+    static void reads(Read read) throws Exception {
+        open("before.toml");
+        try { read.read(); } catch (Throwable e) { throw new AssertionError(e); }
+        open("after.toml");
+    }
+    public static void none() throws Exception { reads(() -> 1); }
+    public static void exact() throws Exception {
+        reads(() -> {
+            Class<?> type = LOADER.getClass();
+            is(KNOT, type.getName());
+            is("KnotClassLoader", type.getSimpleName());
+            is("net.fabricmc.loader.impl.launch.knot", type.getPackageName());
+            is("class " + KNOT, type.toString());
+            is(KNOT, Object.class.getMethod("getClass").invoke(LOADER) instanceof Class<?> c ? c.getName() : null);
+            Function<Object, Class<?>> of = Object::getClass;
+            is(type, of.apply(LOADER));
+            is(Modifier.FINAL, type.getModifiers());
+            is("knot", LOADER.getName());
+            is(KNOT + "@" + Integer.toHexString(System.identityHashCode(LOADER)), LOADER.toString());
+            is(KNOT + "@" + Integer.toHexString(LOADER.hashCode()), "" + LOADER);
+            is(false, LOADER instanceof java.net.URLClassLoader);
+            is(false, java.net.URLClassLoader.class.isInstance(LOADER));
+            is(false, java.net.URLClassLoader.class.isAssignableFrom(type));
+            is(false, (Object) LOADER instanceof AutoCloseable);
+            is(true, LOADER instanceof java.security.SecureClassLoader);
+            is("other", switch ((Object) LOADER) { case java.io.Closeable c -> "closeable"; default -> "other"; });
+            try { Object cast = (java.net.URLClassLoader) LOADER; throw new AssertionError(); }
+            catch (ClassCastException e) {
+                if (!e.getMessage().contains(KNOT + " is in unnamed module of loader 'app'")) throw e;
+            }
+            is(true, LOADER.isRegisteredAsParallelCapable());
+            // Knot's class is the launcher's, and so are the Loader's own.
+            is(PreLaunchEntrypoint.class.getClassLoader(), type.getClassLoader());
+            is(false, LOADER == type.getClassLoader());
+            is(org.spongepowered.asm.mixin.Mixins.class.getClassLoader(), type.getClassLoader());
+            // Knot defines the game and its libraries as it does the mods.
+            is(LOADER, Thread.currentThread().getContextClassLoader());
+            is(LOADER, net.minecraft.world.Difficulty[].class.getClassLoader());
+            is(LOADER, com.google.gson.Gson.class.getClassLoader());
+            is(LOADER, Class.class.getMethod("getClassLoader").invoke(com.google.gson.Gson.class));
+            Function<Class<?>, ClassLoader> loaderOf = Class::getClassLoader;
+            is(LOADER, loaderOf.apply(com.google.gson.Gson.class));
+            is(LOADER.getUnnamedModule(), com.google.gson.Gson.class.getModule());
+            is(Main.class.getModule(), LOADER.getUnnamedModule());
+            is(null, String.class.getClassLoader());
+            is("com.google.gson", com.google.gson.Gson.class.getPackage().getName());
+            is(null, com.google.gson.Gson.class.getPackage().getImplementationTitle());
+            is(null, com.google.gson.Gson[].class.getPackage());
+            is(null, Main.class.getPackage().getImplementationVersion());
+            is(0, new Own(LOADER).getDefinedPackages().length);
+            return null;
+        });
+    }
+    public static void superclass() throws Exception { reads(() -> LOADER.getClass().getSuperclass()); }
+    public static void generic() throws Exception { reads(() -> LOADER.getClass().getGenericSuperclass()); }
+    public static void interfaces() throws Exception { reads(() -> LOADER.getClass().getInterfaces()); }
+    public static void methods() throws Exception { reads(() -> LOADER.getClass().getMethods()); }
+    public static void annotations() throws Exception { reads(() -> LOADER.getClass().getAnnotations()); }
+    public static void jar() throws Exception { reads(() -> {
+        try { return LOADER.getClass().getProtectionDomain(); } catch (Error counted) { return null; }
+    }); }
+    public static void packageOf() throws Exception { reads(() -> LOADER.getClass().getPackage()); }
+    public static void resource() throws Exception { reads(() -> LOADER.getClass().getResource("KnotClassLoader.class")); }
+    public static void reflected() throws Exception {
+        Method read = Class.class.getMethod("getSuperclass");
+        reads(() -> read.invoke(LOADER.getClass()));
+    }
+    public static void reference() throws Exception {
+        Function<Class<?>, Class<?>> read = Class::getSuperclass;
+        reads(() -> read.apply(LOADER.getClass()));
+    }
+    public static void handle() throws Exception {
+        reads(() -> {
+            try { return MethodHandles.lookup().findVirtual(Class.class, "getSuperclass", MethodType.methodType(Class.class)); }
+            catch (Error refused) { return null; }
+        });
+    }
+    public static void named() throws Exception { reads(() -> Class.forName(KNOT).getDeclaredFields()); }
+    public static void absent() throws Exception { reads(() -> {
+        try { return Class.forName("net.fabricmc.loader.impl.launch.knot.KnotClassLoaderInterface"); }
+        catch (ClassNotFoundException e) { return null; }
+    }); }
+    public static void above() throws Exception {
+        reads(() -> Class.forName("net.fabricmc.loader.impl.launch.knot.KnotClassDelegate$ClassLoaderAccess").isInstance(LOADER));
+    }
+    public static void defined() throws Exception { reads(() -> LOADER.getDefinedPackages()); }
+    public static void definedReflected() throws Exception {
+        Method read = ClassLoader.class.getMethod("getDefinedPackage", String.class);
+        reads(() -> read.invoke(LOADER, "demo"));
+    }
+    public static void definedReference() throws Exception {
+        Supplier<Package[]> read = LOADER::getDefinedPackages;
+        reads(read::get);
+    }
+    public static void definedHandle() throws Exception {
+        reads(() -> {
+            try { return MethodHandles.lookup().findVirtual(ClassLoader.class, "getDefinedPackages", MethodType.methodType(Package[].class)); }
+            catch (Error refused) { return null; }
+        });
+    }
+    public static void secure() throws Exception { reads(() -> ((java.security.SecureClassLoader) LOADER).getDefinedPackages()); }
+    public static void packages() throws Exception { reads(() -> Package.getPackages()); }
+    public static void module() throws Exception { reads(() -> Main.class.getModule().getPackages()); }
+    public static void assertions() throws Exception { reads(() -> { LOADER.setClassAssertionStatus("demo.Own", true); return null; }); }
+    public static void library() throws Exception { reads(() -> com.google.gson.reflect.TypeToken.get(LOADER.getClass()).getRawType()); }
+    public static void parent() throws Exception { reads(() -> { try { return LOADER.getParent(); } catch (Error refused) { return null; } }); }
+    public static void secureParent() throws Exception { reads(() -> {
+        try { return ((java.security.SecureClassLoader) LOADER).getParent(); } catch (Error refused) { return null; }
+    }); }
+}"#,
+            ),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let launch = |method: &str| {
+        let jar = rt.jar(
+            &format!("{method}.jar"),
+            json!({"schemaVersion":1,"id":"reads","version":"1","mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":[format!("demo.Main::{method}")]}}),
+            &["demo/Main", "demo/Main$Read", "demo/Own", "demo/mixin/Boot"],
+            vec![(
+                "boot.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","mixins":["Boot"]}"#.to_vec(),
+            )],
+        );
+        rt.run_output(
+            &rt.work,
+            &[&jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            &["--fabric-epoch-ladder"],
+        )
+        .0
+    };
+    let none = launch("none");
+    let class = "java/lang/Class#";
+    let loader = "java/lang/ClassLoader#";
+    let gson = "com/google/gson/reflect/TypeToken#get";
+    let knot = "net/fabricmc/loader/impl/launch/knot/";
+    for (method, counted) in [
+        ("none", None),
+        ("exact", None),
+        ("superclass", Some(format!("{class}getSuperclass"))),
+        ("generic", Some(format!("{class}getGenericSuperclass"))),
+        ("interfaces", Some(format!("{class}getInterfaces"))),
+        ("methods", Some(format!("{class}getMethods"))),
+        ("annotations", Some(format!("{class}getAnnotations"))),
+        ("jar", Some(format!("{class}getProtectionDomain"))),
+        ("packageOf", Some(format!("{class}getPackage"))),
+        ("resource", Some(format!("{class}getResource"))),
+        ("reflected", Some(format!("{class}getSuperclass"))),
+        ("reference", Some(format!("{class}getSuperclass"))),
+        ("handle", Some(String::new())),
+        ("named", Some(format!("{class}getDeclaredFields"))),
+        ("absent", Some(String::new())),
+        (
+            "above",
+            Some(format!("{knot}KnotClassDelegate$ClassLoaderAccess#<load>")),
+        ),
+        ("defined", Some(format!("{loader}getDefinedPackages"))),
+        (
+            "definedReflected",
+            Some(format!("{loader}getDefinedPackage(")),
+        ),
+        (
+            "definedReference",
+            Some(format!("{loader}getDefinedPackages")),
+        ),
+        ("definedHandle", Some(String::new())),
+        (
+            "secure",
+            Some("java/security/SecureClassLoader#getDefinedPackages".into()),
+        ),
+        ("packages", Some("java/lang/Package#getPackages".into())),
+        ("module", Some("java/lang/Module#getPackages".into())),
+        (
+            "assertions",
+            Some(format!("{loader}setClassAssertionStatus")),
+        ),
+        ("library", Some(gson.into())),
+        ("parent", Some(String::new())),
+        ("secureParent", Some(String::new())),
+    ] {
+        let report = launch(method);
+        // A refused read fails its entrypoint, also when the mod catches it.
+        let refused = matches!(
+            method,
+            "jar" | "handle" | "definedHandle" | "parent" | "secureParent"
+        );
+        assert_eq!(report["failed"] != json!([]), refused, "{method}: {report}");
+        let hold = &report["fabric_bootstrap_hold"];
+        assert_eq!(hold["held"], true, "{method}: {report}");
+        let kept = hold["released_by"] == "the end of the entrypoints";
+        assert_eq!(kept, counted.is_none(), "{method}: {report}");
+        let writes = report["fabric_game_initialization"]["pre_launch_output_streams"]
+            .as_array()
+            .unwrap();
+        let rows: Vec<_> = writes
+            .iter()
+            .map(|row| row["counted"].as_bool().unwrap())
+            .collect();
+        assert_eq!(rows, [false, counted.is_some()], "{method}: {report}");
+        let calls = report["unknown_host_calls"].to_string();
+        match counted {
+            Some(key) => assert!(calls.contains(&key), "{method}: {report}"),
+            None => assert_eq!(calls, none["unknown_host_calls"].to_string(), "{method}"),
+        }
+    }
+}
+
 /// A game class only loaded has run nothing: the write before its initializer is answered, the one
 /// after it is counted under the bootstrap pass's mark (`bridge/bootstrap_hold.rs`). A plugin's
 /// `postApply` runs at the load in real Fabric, whatever it does, so then neither is answered.

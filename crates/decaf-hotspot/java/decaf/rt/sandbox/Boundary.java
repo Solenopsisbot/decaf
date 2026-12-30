@@ -49,6 +49,7 @@ public final class Boundary {
         static final MethodHandle REFLECTION_PASSES;
         static final MethodHandle CLASS_REFLECTION_PASSES;
         static final MethodHandle NO_UNVERIFIED_HIDDEN;
+        static final MethodHandle HANDS_NO_LOADER;
         static final MethodHandle RUNS_DIRECT;
 
         static {
@@ -66,6 +67,8 @@ public final class Boundary {
                         MethodType.methodType(boolean.class, String.class, Class.class));
                 NO_UNVERIFIED_HIDDEN = lookup.findStatic(Boundary.class, "noUnverifiedHidden",
                         MethodType.methodType(boolean.class));
+                HANDS_NO_LOADER = lookup.findStatic(Boundary.class, "handsNoLoader",
+                        MethodType.methodType(boolean.class, Object.class));
                 RUNS_DIRECT = lookup.findVirtual(Site.class, "runsDirect",
                         MethodType.methodType(boolean.class, Object.class));
             } catch (ReflectiveOperationException e) {
@@ -815,11 +818,20 @@ public final class Boundary {
 
     private static boolean classReflectionPasses(String name, Class<?> target) {
         return !classReflectionDenied(name, target) && !classReflectionPluginGameShape(name, target)
-                && !RealLoads.loaderShape(name, target);
+                && !RealLoads.loaderShape(name, target) && RealLoads.knotAnswer(name, target) == null;
     }
 
     private static boolean noUnverifiedHidden() {
         return !decaf.rt.DfuCodecs.hasUnverifiedHiddenClasses() && !PluginCalls.inWindow();
+    }
+
+    private static boolean handsNoLoader(Object argument) {
+        return !RealLoads.handsLoader(argument);
+    }
+
+    private static boolean handsLoader(Object[] args) {
+        for (Object arg : args) if (RealLoads.handsLoader(arg)) return true;
+        return false;
     }
 
     private static boolean isBoundaryGlueFrame(String className) {
@@ -1551,10 +1563,25 @@ public final class Boundary {
             } else if (plan == Action.GUARD && LibraryPolicy.hiddenOnly(owner, name, desc)
                     && (isStatic || Modifier.isFinal(type.parameterType(0).getModifiers()))) {
                 MethodHandle test = MethodHandles.dropArguments(Handles.NO_UNVERIFIED_HIDDEN, 0, type.parameterList());
-                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, original.asType(type), slow));
+                MethodHandle direct = original.asType(type);
+                for (int i = 0; i < type.parameterCount(); i++) {
+                    if (!mayHandLoader(type.parameterType(i))) continue;
+                    MethodHandle none = Handles.HANDS_NO_LOADER
+                            .asType(MethodType.methodType(boolean.class, type.parameterType(i)));
+                    direct = MethodHandles.guardWithTest(MethodHandles.dropArguments(none, 0,
+                            type.parameterList().subList(0, i)), direct, slow);
+                }
+                callSite = new ConstantCallSite(MethodHandles.guardWithTest(test, direct, slow));
             } else {
                 callSite = new ConstantCallSite(slow);
             }
+        }
+
+        /** Whether a value of this static type can be the mod loader, its class, or an array of either. */
+        private static boolean mayHandLoader(Class<?> declared) {
+            return declared.isAssignableFrom(ModClassLoader.class) || declared.isAssignableFrom(Class.class)
+                    || declared.isArray() && !declared.getComponentType().isPrimitive()
+                            && mayHandLoader(DecafNames.element(declared));
         }
 
         private MethodHandle receiverTarget(Object receiver) {
@@ -1666,6 +1693,13 @@ public final class Boundary {
                 }
             }
             if (AsyncFiles.any()) AsyncFiles.drainIfFree();
+            // `getResource`, `getProtectionDomain`: beside the loader's class are Decaf's files.
+            if (plan == Action.MODEL && !isStatic && args[0] instanceof Class<?> read
+                    && RealLoads.loaderShape(name, read)) {
+                RealLoads.loaderRead(name);
+                // The model itself counts the other.
+                if (!name.equals("getProtectionDomain")) countInert(owner, name, desc);
+            }
             // Modelled library members still observe their ordinary inline-task and
             // hidden-reader guards, including through a captured handle.
             if (plan == Action.MODEL && (GameGson.model(owner, name, desc) || GameCommands.member(owner, name))) {
@@ -2051,6 +2085,10 @@ public final class Boundary {
                             if (argsContainUnverifiedHidden(args, 1, 1)) {
                                 return counted(owner, name, desc, result);
                             }
+                            if (handsLoader(args)) {
+                                RealLoads.loaderHanded(internal(member.getDeclaringClass()), member.getName());
+                                countInert(internal(member.getDeclaringClass()), member.getName(), descriptor(member));
+                            }
                             if (PluginCalls.inWindow() && argsContainShimmedGameClass(args, 1, 1)) {
                                 countInert(internal(member.getDeclaringClass()), member.getName(),
                                         descriptor(member));
@@ -2095,10 +2133,20 @@ public final class Boundary {
                                 && member instanceof Method selected && !Modifier.isStatic(selected.getModifiers())
                                 && target instanceof Class<?> cls
                                 && !classReflectionDenied(selected.getName(), cls)
-                                && (classReflectionPluginGameShape(selected.getName(), cls)
-                                    || RealLoads.loaderShape(selected.getName(), cls))) {
-                            if (RealLoads.loaderShape(selected.getName(), cls)) RealLoads.loaderRead(selected.getName());
-                            countInert("java/lang/Class", selected.getName(), descriptor(selected));
+                                && !classReflectionPasses(selected.getName(), cls)) {
+                            String read = selected.getName();
+                            if (RealLoads.loaderShape(read, cls)) RealLoads.loaderRead(read);
+                            if (RealLoads.loaderShape(read, cls) || classReflectionPluginGameShape(read, cls)) {
+                                countInert("java/lang/Class", read, descriptor(selected));
+                            }
+                            Object answer = RealLoads.knotAnswer(read, cls);
+                            if (answer != null) return answer;
+                        } else if (decision.action == Action.GUARD && member instanceof Method selected
+                                && Policy.loaderState(internal(member.getDeclaringClass()), member.getName())) {
+                            if (RealLoads.loaderState(member.getName(), target)) {
+                                RealLoads.loaderStateRead(internal(member.getDeclaringClass()), member.getName());
+                                countInert(internal(member.getDeclaringClass()), member.getName(), descriptor(selected));
+                            }
                         } else {
                             // A counted reflective call may be any member: it sets the epoch
                             // (review round 5: reflection is on no allow-list).
@@ -2365,6 +2413,13 @@ public final class Boundary {
                     RealLoads.loaderRead(name);
                     countInert(owner, name, desc);
                 } else if (classReflectionPluginGameShape(name, target)) {
+                    countInert(owner, name, desc);
+                }
+                Object answer = RealLoads.knotAnswer(name, target);
+                if (answer != null) return answer;
+            } else if (Policy.loaderState(owner, name)) {
+                if (RealLoads.loaderState(name, receiver)) {
+                    RealLoads.loaderStateRead(owner, name);
                     countInert(owner, name, desc);
                 }
             } else if (owner.startsWith("java/util/logging/")) {
@@ -2695,6 +2750,10 @@ public final class Boundary {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
                 if (PluginCalls.inWindow() && argsContainShimmedGameClass(args, 0, isStatic ? -1 : 0)) {
+                    countInert(owner, name, desc);
+                }
+                if (handsLoader(args)) {
+                    RealLoads.loaderHanded(owner, name);
                     countInert(owner, name, desc);
                 }
             }

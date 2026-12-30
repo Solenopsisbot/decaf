@@ -31,8 +31,18 @@ public final class RealLoads {
      * code that runs then was asked when the selection ended, so later code is asked for here.
      */
     public static void shim(decaf.rt.ModClassLoader mods, String internal) {
+        if (aboveKnot(internal)) {
+            sign(DIFFERS, "a load of " + internal + ", which the mod loader is not here");
+            Boundary.countInert(internal, "<load>", "()V");
+        }
         if (internal.startsWith("net/fabricmc/loader/") || internal.startsWith("net/fabricmc/api/")) return;
         sign(mods.lateApplicationCode() ? DIFFERS : LOAD, "a load of " + internal);
+    }
+
+    /** Knot's superclass and interface: a shim of either is no type of Decaf's loader. */
+    private static boolean aboveKnot(String internal) {
+        return internal.equals("net/fabricmc/loader/impl/mrj/AbstractSecureClassLoader")
+                || internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess");
     }
 
     /** A mod asked for {@code internal}, which nothing here supplies. */
@@ -82,16 +92,87 @@ public final class RealLoads {
     }
 
     /**
-     * Whether {@code Class#name} reads the members of Decaf's own class loader, which are not
-     * Knot's. A mod that finds Knot's can put its own transformer in front of every later load.
+     * Whether {@code Class#name} reads more of the mod loader's class than Decaf's has right. Its
+     * names and modifiers are Knot's, it is defined by the launcher's loader as Knot's is, and a
+     * type test against a JDK class answers as there. Its superclass, interface, members,
+     * annotations, package and jar are not Knot's, nor are those of Decaf's classes above it. A mod
+     * that finds Knot's fields can put its own transformer in front of every later load.
+     *
+     * <p>Asked where {@link Policy} does not pass the member. What it passes
+     * ({@link Policy#serviceClassExact} less {@link Policy#pluginGameClassShape}) is exact here.
      */
     static boolean loaderShape(String name, Class<?> target) {
-        return Policy.hiddenClassShape(name) && ClassLoader.class.isAssignableFrom(target)
-                && target.getClassLoader() == RealLoads.class.getClassLoader();
+        return loaderClass(target) && !name.equals("getClassLoader") && !name.equals("newInstance");
+    }
+
+    private static boolean loaderClass(Class<?> type) {
+        return ClassLoader.class.isAssignableFrom(type) && type.getClassLoader() == RealLoads.class.getClassLoader();
     }
 
     static void loaderRead(String name) {
         sign(DIFFERS, "Class#" + name + " on the mod loader");
+    }
+
+    /**
+     * Whether a {@link Policy#loaderState} member answers from what Decaf's loader or its parent
+     * defined. A mod's own loader keeps its own, except where the JDK asks its parents too.
+     */
+    static boolean loaderState(String name, Object receiver) {
+        if (receiver instanceof Module module) return !module.isNamed() && !ownLoader(module.getClassLoader());
+        return name.equals("getPackage") || name.equals("getPackages") || !ownLoader(receiver);
+    }
+
+    private static boolean ownLoader(Object loader) {
+        return loader != null && loader.getClass().getClassLoader() instanceof decaf.rt.ModClassLoader;
+    }
+
+    static void loaderStateRead(String owner, String name) {
+        sign(DIFFERS, owner + "#" + name + ", which the real loader answers otherwise");
+    }
+
+    /**
+     * Whether {@code value} hands a library's reflection the mod loader or its class: itself, or in
+     * an array. The library then reads what {@link #loaderShape} counts.
+     */
+    static boolean handsLoader(Object value) {
+        if (value instanceof Object[] values) {
+            for (Object each : values) if (!(each instanceof Object[]) && handsLoader(each)) return true;
+            return false;
+        }
+        return value instanceof Class<?> type ? loaderClass(type) : value instanceof decaf.rt.ModClassLoader;
+    }
+
+    static void loaderHanded(String owner, String name) {
+        sign(DIFFERS, owner + "#" + name + " on the mod loader");
+    }
+
+    /**
+     * What {@code Class#name} answers for {@code target} in the real launch, when that is Knot's and
+     * Decaf's parent loader defined the class here. Null: the call as written is exact. Fabric's
+     * launch gives Knot the game, its libraries and every mod. Only the Loader's own jars stay with
+     * the parent (Fabric Loader 0.20.1, {@code LoaderLibrary}): the Loader, Mixin and ASM.
+     */
+    static Object knotAnswer(String name, Class<?> target) {
+        if (!(decaf.rt.Driver.loader instanceof decaf.rt.ModClassLoader mods) || !mods.knot()) return null;
+        return switch (name) {
+            case "getClassLoader" -> knotDefines(DecafNames.element(target)) ? mods : null;
+            case "getModule" -> !target.getModule().isNamed() && knotDefines(DecafNames.element(target)) ? mods.getUnnamedModule() : null;
+            // Knot defines each package with no attribute, whatever the jar's manifest says.
+            case "getPackage" -> !target.isArray() && knotDefines(target) ? mods.plainPackage(target.getPackageName()) : null;
+            default -> null;
+        };
+    }
+
+    private static boolean knotDefines(Class<?> type) {
+        if (type.getClassLoader() != RealLoads.class.getClassLoader()) return false;
+        // A proxy goes to its interface's loader, in a module of its own.
+        if (java.lang.reflect.Proxy.isProxyClass(type)) {
+            return type.getInterfaces().length != 0 && knotDefines(type.getInterfaces()[0]);
+        }
+        String name = type.getName();
+        return !name.startsWith("decaf.") && !name.startsWith("net.fabricmc.loader.")
+                && !name.startsWith("net.fabricmc.api.") && !name.startsWith("org.spongepowered.")
+                && !name.startsWith("org.objectweb.asm.");
     }
 
     private static void sign(int kind, String what) {

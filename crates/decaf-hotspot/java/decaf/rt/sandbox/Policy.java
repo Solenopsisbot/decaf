@@ -117,6 +117,9 @@ final class Policy {
      */
     static final String MIXIN_SERVICE = "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot";
 
+    /** The mod class loader's class, under Fabric Loader 0.20.1's name. No mod can link to it: it is package-private. */
+    static final String KNOT_LOADER = "net/fabricmc/loader/impl/launch/knot/KnotClassLoader";
+
     /**
      * A call naming the service's class as its owner (a mod that casts to
      * {@code MixinServiceKnot}, as it could on Fabric): an interface member has that interface's
@@ -222,6 +225,10 @@ final class Policy {
 
     static Action direct(String owner, String name, String type) {
         if (owner.equals(MIXIN_SERVICE)) return mixinService(name, type);
+        // A loader's members are `ClassLoader`'s through this class too, which Knot also extends.
+        if (owner.equals("java/security/SecureClassLoader") && !name.equals("<init>")
+                && !name.equals("getPermissions")) owner = "java/lang/ClassLoader";
+        if (loaderState(owner, name)) return Action.GUARD;
         // Re-review 2 B1: a throwable of a refused package (`javax.management`'s
         // `BadBinaryOpValueExpException`, say) is refused as every member there is, not passed by
         // the JDK-throwable shortcut ahead of the refusal.
@@ -833,6 +840,23 @@ final class Policy {
         };
     }
 
+    /**
+     * What a loader has defined so far, and the settings later loads read. Decaf's loader and its
+     * parent define other classes than Knot, and at other times ({@link RealLoads#loaderState}).
+     */
+    static boolean loaderState(String owner, String name) {
+        return switch (owner) {
+            case "java/lang/ClassLoader", "java/security/SecureClassLoader" -> switch (name) {
+                case "getDefinedPackage", "getDefinedPackages", "getPackage", "getPackages",
+                        "setPackageAssertionStatus", "setClassAssertionStatus", "clearAssertionStatus" -> true;
+                default -> false;
+            };
+            case "java/lang/Package" -> name.equals("getPackage") || name.equals("getPackages");
+            case "java/lang/Module" -> name.equals("getPackages");
+            default -> false;
+        };
+    }
+
     /** The packages and classes every member of which is refused ({@link #other}). */
     static boolean refusedPackage(String owner) {
         return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") ||
@@ -884,6 +908,6 @@ final class Policy {
 
     static boolean internal(String owner) {
         return owner.startsWith("decaf/rt/") || owner.startsWith("jdk/internal/") || owner.startsWith("sun/misc/")
-                || owner.equals(MIXIN_SERVICE);
+                || owner.equals(MIXIN_SERVICE) || owner.equals(KNOT_LOADER);
     }
 }
