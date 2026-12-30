@@ -273,6 +273,11 @@ def parse_list_output(suite: str, stdout_text: str, returncode: int) -> tuple[se
         if LIST_BENCH_RE.match(line):
             continue
         return None, [f"suite `{suite}` `--list --format=terse` produced unknown line: {line!r}"]
+    if not tests and not suite.startswith("bin:"):
+        # A library or integration test binary with no tests at all is what a wrong `cfg` leaves
+        # behind: it would run, print `0 passed` and look green. Only a `[[bin]]` target's own
+        # unit-test binary may be empty.
+        return None, [f"suite `{suite}` lists no tests; only a `bin:` suite may be empty"]
     return tests, []
 
 
@@ -1144,6 +1149,14 @@ def self_test() -> int:
     )
     ok, errs, _, _ = evaluate_runs(["facts_mutation"], [interleaved_skip], [], [])
     check("nb2_interleaved_skipped_line_caught", not ok and any("unexpected silent skip" in e and "facts_mutation" in e for e in errs), str(errs))
+
+    # 1r. A library or integration test binary that lists no tests is an error; a `bin:` suite may be empty
+    listed, list_errs = parse_list_output("facts_mutation", "\n", 0)
+    check("empty_integration_suite_is_an_error", listed is None and any("lists no tests" in e for e in list_errs), str(list_errs))
+    listed, list_errs = parse_list_output("lib", "", 0)
+    check("empty_lib_suite_is_an_error", listed is None and any("lists no tests" in e for e in list_errs), str(list_errs))
+    listed, list_errs = parse_list_output("bin:decaf-hotspot", "", 0)
+    check("empty_bin_suite_is_allowed", listed == set() and not list_errs, str(list_errs))
 
     # 1p. Two targets with one suite id (an integration test file named `lib.rs`) must be an error
     dup_meta = {
