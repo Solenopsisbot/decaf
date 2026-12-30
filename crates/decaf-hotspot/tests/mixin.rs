@@ -21762,7 +21762,9 @@ public class Main {
         try { return LOADER.getClass().getProtectionDomain(); } catch (Error counted) { return null; }
     }); }
     public static void packageOf() throws Exception { reads(() -> LOADER.getClass().getPackage()); }
-    public static void resource() throws Exception { reads(() -> LOADER.getClass().getResource("KnotClassLoader.class")); }
+    public static void resource() throws Exception { reads(() -> {
+        try { return LOADER.getClass().getResource("KnotClassLoader.class"); } catch (Error counted) { return null; }
+    }); }
     public static void reflected() throws Exception {
         Method read = Class.class.getMethod("getSuperclass");
         reads(() -> read.invoke(LOADER.getClass()));
@@ -21891,9 +21893,10 @@ public class Main {
     ] {
         let report = launch(method);
         // A refused read fails its entrypoint, also when the mod catches it.
+        // Merged launch-names-2 ClassResources also refuses launcherClass getResource reads.
         let refused = matches!(
             method,
-            "jar" | "handle" | "definedHandle" | "parent" | "secureParent"
+            "jar" | "resource" | "handle" | "definedHandle" | "parent" | "secureParent"
         );
         assert_eq!(report["failed"] != json!([]), refused, "{method}: {report}");
         let hold = &report["fabric_bootstrap_hold"];
@@ -24925,7 +24928,7 @@ fn loader_closed_classes_b_ks_and_b_ln() {
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
     for lib in &extra_libs {
-        if !parent.iter().any(|p| *p == lib.as_path()) {
+        if !parent.contains(&lib.as_path()) {
             parent.push(lib.as_path());
         }
     }

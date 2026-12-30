@@ -183,7 +183,7 @@ public final class RealLoads {
      * {@link decaf.rt.ModClassLoader}) resolved {@code answer} from Decaf's application class path
      * where the reference launch's application class loader does not hold it.
      */
-    static boolean foreignAppClass(ClassLoader caller, ClassLoader requested, Class<?> answer) {
+    private static boolean foreignAppClass(ClassLoader caller, ClassLoader requested, Class<?> answer) {
         if (requested == null || answer == null
                 || !(caller instanceof decaf.rt.ModClassLoader mods) || mods.fabricSources() == null
                 || underModLoader(requested, mods)) {
@@ -842,7 +842,7 @@ public final class RealLoads {
                 || value instanceof java.util.Spliterator<?>)) {
             return false;
         }
-        return holdsLoader(value, new java.util.IdentityHashMap<>(), new java.util.IdentityHashMap<>(), 0);
+        return holdsLoader(value, new java.util.IdentityHashMap<>(), new java.util.IdentityHashMap<>(), 0, true);
     }
 
     /**
@@ -858,10 +858,15 @@ public final class RealLoads {
                     || exactReceiverCall(target, owner, method.getName())) {
                 return;
             }
-            // A mod's own concrete class, whose code is looked at itself.
+            // A mod's own concrete class or runtime mod override, whose code is looked at itself.
             if (modDefined(declaring) && !declaring.isInterface()
                     && !java.lang.reflect.Modifier.isAbstract(method.getModifiers())
                     && !java.lang.reflect.Proxy.isProxyClass(declaring)) return;
+            String key = owner + "#" + method.getName() + Boundary.descriptor(method);
+            if (target != null && !java.lang.reflect.Modifier.isStatic(method.getModifiers())
+                    && runsModCode(target, key)) {
+                return;
+            }
             boolean reflectiveInvoke = (declaring == java.lang.reflect.Method.class && method.getName().equals("invoke"))
                     || (declaring == java.lang.reflect.Constructor.class && method.getName().equals("newInstance"));
             boolean reads = reflectiveInvoke || LoaderWatch.readsFields(owner)
@@ -1047,6 +1052,11 @@ public final class RealLoads {
      */
     private static boolean holdsLoader(Object value, java.util.IdentityHashMap<Object, Boolean> seen,
             java.util.IdentityHashMap<Class<?>, Boolean> seenClasses, int depth) {
+        return holdsLoader(value, seen, seenClasses, depth, false);
+    }
+
+    private static boolean holdsLoader(Object value, java.util.IdentityHashMap<Object, Boolean> seen,
+            java.util.IdentityHashMap<Class<?>, Boolean> seenClasses, int depth, boolean modStructural) {
         if (value == null) return false;
         if (isDirectLoader(value, 0)) return true;
         Class<?> type = value.getClass();
@@ -1054,30 +1064,76 @@ public final class RealLoads {
         if (seen.put(value, Boolean.TRUE) != null) return false;
         if (depth > WALK_DEPTH || seen.size() > WALK_OBJECTS) return true;
         if (value instanceof Object[] values) {
-            for (Object each : values) if (holdsLoader(each, seen, seenClasses, depth + 1)) return true;
+            for (Object each : values) if (holdsLoader(each, seen, seenClasses, depth + 1, modStructural)) return true;
             return false;
         }
         if (type.isArray()) return false;
         if (type.getClassLoader() == null || type.getClassLoader() == ClassLoader.getPlatformClassLoader()) {
             return jdkHolds(value, seen, seenClasses, depth);
         }
-        // Gson JSON AST nodes: JsonNull is a stateless singleton; JsonPrimitive, JsonArray, and
-        // JsonObject are walked for nested values (catching e.g. a mod Number subclass holding L).
-        // Gson and GsonBuilder are NEVER exempted (B-KS2: registered TypeAdapterFactory can hold L).
+        // Gson containers & configuration objects: JsonNull / LazilyParsedNumber / FormattingStyle
+        // and Gson enums hold no arbitrary objects; JsonPrimitive, JsonArray, JsonObject,
+        // TypeToken, Excluder, GsonBuilder, and Gson walk every user-supplied value/factory/adapter
+        // so B-KS2 is closed while ordinary Gson instances without loaders stay clean.
         if (type.getClassLoader() == RealLoads.class.getClassLoader()) {
             String tname = type.getName();
             if (tname.equals("com.google.gson.JsonNull")
-                    || tname.equals("com.google.gson.internal.LazilyParsedNumber")) {
+                    || tname.equals("com.google.gson.internal.LazilyParsedNumber")
+                    || tname.equals("com.google.gson.FormattingStyle")
+                    || tname.equals("decaf.rt.sandbox.GameGson$Filter")) {
                 return false;
             }
-            if (tname.equals("com.google.gson.JsonPrimitive")) {
+            if (tname.startsWith("com.google.gson.") && type.isEnum()) {
+                return false;
+            }
+            if (tname.equals("com.google.gson.reflect.TypeToken")) {
+                return walkNamedFields(type, value, new String[] {"type", "rawType"}, seen, seenClasses, depth);
+            }
+            if (tname.equals("com.google.gson.internal.Excluder")) {
+                return walkNamedFields(type, value,
+                        new String[] {"serializationStrategies", "deserializationStrategies"},
+                        seen, seenClasses, depth);
+            }
+            if (tname.equals("com.google.gson.GsonBuilder")) {
+                return walkNamedFields(type, value,
+                        new String[] {"excluder", "longSerializationPolicy", "fieldNamingPolicy",
+                                "instanceCreators", "factories", "hierarchyFactories",
+                                "objectToNumberStrategy", "numberToNumberStrategy", "reflectionFilters"},
+                        seen, seenClasses, depth);
+            }
+            if (tname.equals("com.google.gson.Gson")) {
+                if (walkNamedFields(type, value,
+                        new String[] {"builderFactories", "builderHierarchyFactories", "instanceCreators",
+                                "excluder", "fieldNamingStrategy", "objectToNumberStrategy",
+                                "numberToNumberStrategy", "reflectionFilters"},
+                        seen, seenClasses, depth)) {
+                    return true;
+                }
                 try {
-                    var f = type.getDeclaredField("value");
-                    if (!f.trySetAccessible()) return true;
-                    return holdsLoader(f.get(value), seen, seenClasses, depth + 1);
+                    var tlField = type.getDeclaredField("threadLocalAdapterResults");
+                    if (!tlField.trySetAccessible()) return true;
+                    if (tlField.get(value) instanceof ThreadLocal<?> tl
+                            && holdsLoader(tl.get(), seen, seenClasses, depth + 1)) {
+                        return true;
+                    }
+                    var factoriesField = type.getDeclaredField("factories");
+                    if (!factoriesField.trySetAccessible()) return true;
+                    if (factoriesField.get(value) instanceof Iterable<?> fs) {
+                        for (Object f : fs) {
+                            if (f == null) continue;
+                            String fn = f.getClass().getName();
+                            if (fn.startsWith("com.google.gson.internal.bind.")
+                                    || fn.startsWith("com.google.gson.Gson$")) continue;
+                            if (holdsLoader(f, seen, seenClasses, depth + 1)) return true;
+                        }
+                    }
+                    return false;
                 } catch (ReflectiveOperationException | LinkageError | RuntimeException unread) {
                     return true;
                 }
+            }
+            if (tname.equals("com.google.gson.JsonPrimitive")) {
+                return walkNamedFields(type, value, new String[] {"value"}, seen, seenClasses, depth);
             }
             if (tname.equals("com.google.gson.JsonArray") && value instanceof Iterable<?> it) {
                 try {
@@ -1110,7 +1166,17 @@ public final class RealLoads {
         }
         for (Class<?> at = type; at != null && at != Object.class; at = at.getSuperclass()) {
             if (at.getClassLoader() == null) {
-                if (at.getName().equals("java.lang.Record") || at.getName().equals("java.lang.Enum")) {
+                String jdkName = at.getName();
+                if (jdkName.equals("java.lang.Record") || jdkName.equals("java.lang.Enum")
+                        || jdkName.equals("java.util.AbstractCollection")
+                        || jdkName.equals("java.util.AbstractList")
+                        || jdkName.equals("java.util.AbstractSequentialList")
+                        || jdkName.equals("java.util.AbstractSet")
+                        || jdkName.equals("java.util.AbstractMap")) {
+                    return false;
+                }
+                if (modStructural && (jdkName.equals("java.util.AbstractMap$SimpleEntry")
+                        || jdkName.equals("java.util.AbstractMap$SimpleImmutableEntry"))) {
                     return false;
                 }
                 return jdkHolds(value, seen, seenClasses, depth);
@@ -1123,13 +1189,28 @@ public final class RealLoads {
                     if (isStatic && !walkStatics) continue;
                     if (!field.trySetAccessible()) return true;
                     Object fieldValue = field.get(isStatic ? null : value);
-                    if (holdsLoader(fieldValue, seen, seenClasses, depth + 1)) return true;
+                    if (holdsLoader(fieldValue, seen, seenClasses, depth + 1, modStructural)) return true;
                 }
             } catch (IllegalAccessException | LinkageError | RuntimeException unread) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean walkNamedFields(Class<?> type, Object value, String[] fieldNames,
+            java.util.IdentityHashMap<Object, Boolean> seen,
+            java.util.IdentityHashMap<Class<?>, Boolean> seenClasses, int depth) {
+        try {
+            for (String fieldName : fieldNames) {
+                var f = type.getDeclaredField(fieldName);
+                if (!f.trySetAccessible()) return true;
+                if (holdsLoader(f.get(value), seen, seenClasses, depth + 1)) return true;
+            }
+            return false;
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException unread) {
+            return true;
+        }
     }
 
     /**
