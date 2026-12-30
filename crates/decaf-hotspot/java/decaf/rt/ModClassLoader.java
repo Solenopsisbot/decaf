@@ -53,7 +53,6 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureClassLoader;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -80,7 +79,7 @@ import java.util.ServiceLoader;
  * Everything else is HotSpot's own: verification, linking, the JDK, invokedynamic string
  * concatenation, records, switch-on-strings.
  */
-public class ModClassLoader extends SecureClassLoader {
+public class ModClassLoader extends net.fabricmc.loader.impl.mrj.AbstractSecureClassLoader {
     /**
      * The mods' jars. A field, not the superclass: Knot is neither a {@code URLClassLoader} nor
      * {@code Closeable}, and any type test a mod makes asks the JVM.
@@ -240,6 +239,7 @@ public class ModClassLoader extends SecureClassLoader {
         // Before anything below looks a class up through this loader.
         index = JarIndex.of(urlLoader.getURLs());
         inputs.childFirst(this::childFirst);
+        inputs.modClasses(owner -> !isShim(owner) && definesItself(owner));
         // H7 adversarial round 2: a library name this loader defines from a mod jar, or a shim
         // of the game's, is not the parent's library (docs/hotspot/sandbox.md, "Game libraries").
         Rewrite.localClasses(this::definesItself);

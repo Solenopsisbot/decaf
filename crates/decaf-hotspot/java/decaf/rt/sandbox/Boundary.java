@@ -818,7 +818,8 @@ public final class Boundary {
 
     private static boolean classReflectionPasses(String name, Class<?> target) {
         return !classReflectionDenied(name, target) && !classReflectionPluginGameShape(name, target)
-                && !RealLoads.loaderShape(name, target) && RealLoads.knotAnswer(name, target) == null;
+                && !RealLoads.loaderShape(name, target) && RealLoads.knotAnswer(name, target) == null
+                && !RealLoads.proxyModule(name, target);
     }
 
     private static boolean noUnverifiedHidden() {
@@ -907,6 +908,16 @@ public final class Boundary {
             }
         }
         return false;
+    }
+
+    private static boolean namesLoggerForCaller(Method factory) {
+        if (!factory.getDeclaringClass().getName().equals("org.apache.logging.log4j.LogManager")
+                || !factory.getName().equals("getLogger") && !factory.getName().equals("getFormatterLogger")) {
+            return false;
+        }
+        Class<?>[] parameters = factory.getParameterTypes();
+        return parameters.length == 0
+                || parameters.length == 1 && parameters[0].getName().endsWith("MessageFactory");
     }
 
     private static boolean isForwarderMethod(String name) {
@@ -2044,6 +2055,10 @@ public final class Boundary {
                                     selected.getName(), descriptor(selected))) {
                         return invokeGson(selected, args);
                     }
+                    // Its logger is named for its caller, which through reflection is this class here.
+                    if (decision.member instanceof Method factory && namesLoggerForCaller(factory)) {
+                        countInert(internal(factory.getDeclaringClass()), factory.getName(), descriptor(factory));
+                    }
                     if (decision.action == Action.MODEL && name.equals("invoke")
                             && decision.member instanceof Method selected
                             && GameCommands.registers(internal(selected.getDeclaringClass()), selected.getName())) {
@@ -2140,6 +2155,10 @@ public final class Boundary {
                             String read = selected.getName();
                             if (RealLoads.loaderShape(read, cls)) RealLoads.loaderRead(read);
                             if (RealLoads.loaderShape(read, cls) || classReflectionPluginGameShape(read, cls)) {
+                                countInert("java/lang/Class", read, descriptor(selected));
+                            }
+                            if (RealLoads.proxyModule(read, cls)) {
+                                RealLoads.proxyRead(read);
                                 countInert("java/lang/Class", read, descriptor(selected));
                             }
                             Object answer = RealLoads.knotAnswer(read, cls);
@@ -2416,6 +2435,10 @@ public final class Boundary {
                     RealLoads.loaderRead(name);
                     countInert(owner, name, desc);
                 } else if (classReflectionPluginGameShape(name, target)) {
+                    countInert(owner, name, desc);
+                }
+                if (RealLoads.proxyModule(name, target)) {
+                    RealLoads.proxyRead(name);
                     countInert(owner, name, desc);
                 }
                 Object answer = RealLoads.knotAnswer(name, target);
@@ -2771,6 +2794,11 @@ public final class Boundary {
                 countedClassLookup = true;
             }
             Object answer = (Object) originalArray.invokeExact(args);
+            // The JDK infers a record's source from the stack at its first reading.
+            if (answer instanceof String source && owner.equals("java/util/logging/LogRecord")
+                    && (source.startsWith("decaf.") || isForwarderMethod(source))) {
+                countInert(owner, name, desc);
+            }
             if (receiver instanceof Field field && name.equals("get")
                     && MixinNodes.models(field.getDeclaringClass(), field.getName())) {
                 answer = MixinNodes.exposed(answer, args[1]);
@@ -3662,7 +3690,7 @@ public final class Boundary {
                 + descriptor(m);
     }
 
-    private static String descriptor(Member m) {
+    static String descriptor(Member m) {
         return switch (m) {
             case Method method -> MethodType.methodType(method.getReturnType(), method.getParameterTypes()).descriptorString();
             case Constructor<?> constructor -> MethodType.methodType(void.class, constructor.getParameterTypes()).descriptorString();

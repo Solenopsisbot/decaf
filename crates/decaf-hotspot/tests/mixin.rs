@@ -23014,3 +23014,323 @@ fn bootstrap_tail_failure_does_not_stop_the_embedded_start() {
         .sum();
     assert_eq!(left, 3, "{calls:?}");
 }
+
+/// Code a mod hands its loader, or the loader's class, is counted; the members shown exact are not.
+/// Every method of this fixture also runs on real Fabric Loader 0.20.1's Knot (Temurin 25.0.4.1),
+/// where each assertion in it holds: the expected values are that launch's.
+#[test]
+fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
+    let work = work("loader-hands");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let Some(game) = game_libs(&rt.libs) else {
+        return;
+    };
+    let early = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[early], &rt.classes);
+    let mut extra = vec![rt.classes.clone()];
+    extra.extend(game.iter().cloned());
+    rt.compile_with(&[("demo/Main.java", LOADER_HANDS)], &extra);
+    let mut classes: Vec<String> = fs::read_dir(rt.fixture.join("demo"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".class")
+                .map(|name| format!("demo/{name}"))
+        })
+        .collect();
+    classes.sort();
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(game.iter().map(PathBuf::as_path));
+    let launch = |methods: &[&str]| {
+        let entrypoints: Vec<String> = methods.iter().map(|m| format!("demo.Main::{m}")).collect();
+        let jar = rt.jar(
+            &format!("{}.jar", methods.join("-")),
+            json!({"schemaVersion":1,"id":"hands","version":"1",
+                   "entrypoints":{"preLaunch":entrypoints}}),
+            &classes,
+            vec![],
+        );
+        rt.run_output(
+            &rt.work,
+            &[&jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            &["--fabric-epoch-ladder"],
+        )
+        .0
+    };
+    let gson = "com/google/gson/Gson#toJson";
+    let distance = "org/apache/commons/lang3/reflect/InheritanceUtils#distance";
+    let builder = "org/apache/commons/lang3/builder/ReflectionToStringBuilder#";
+    let none = launch(&["hierarchy"]);
+    for (method, counted, reached) in [
+        ("hierarchy", None, false),
+        ("exact", None, false),
+        ("distance", Some(distance.to_string()), true),
+        (
+            "updater",
+            Some("java/util/concurrent/atomic/AtomicReferenceFieldUpdater#newUpdater".into()),
+            true,
+        ),
+        (
+            "intUpdater",
+            Some("java/util/concurrent/atomic/AtomicIntegerFieldUpdater#newUpdater".into()),
+            true,
+        ),
+        ("holder", Some(gson.into()), true),
+        ("listed", Some(gson.into()), true),
+        ("reference", Some(gson.into()), true),
+        ("staticReference", Some(distance.into()), true),
+        ("madeReference", Some(format!("{builder}<init>")), true),
+        ("subclass", Some(format!("{builder}<init>")), true),
+        ("inherited", Some(format!("{builder}setUpToClass")), true),
+        ("reflected", Some(distance.into()), true),
+        ("invokeReference", Some(distance.into()), true),
+        (
+            "typeToken",
+            Some("com/google/common/reflect/TypeToken#of".into()),
+            true,
+        ),
+        (
+            "beans",
+            Some("java/beans/Introspector#getBeanInfo".into()),
+            true,
+        ),
+        (
+            "stored",
+            Some("com/google/common/collect/ImmutableList#of".into()),
+            true,
+        ),
+        (
+            "proxyModule",
+            Some("java/lang/Class#getModule".into()),
+            false,
+        ),
+        (
+            "proxyPackage",
+            Some("java/lang/Class#getPackage".into()),
+            false,
+        ),
+        (
+            "proxyModuleReference",
+            Some("java/lang/Class#getModule".into()),
+            false,
+        ),
+        (
+            "locator",
+            Some("org/apache/logging/log4j/util/StackLocatorUtil#getCallerClass".into()),
+            false,
+        ),
+        ("context", Some("#getClassContext".into()), false),
+    ] {
+        let report = launch(&[method]);
+        assert_eq!(report["failed"], json!([]), "{method}: {report}");
+        let hold = &report["fabric_bootstrap_hold"];
+        let kept = hold["released_by"] == "the end of the entrypoints";
+        assert_eq!(kept, counted.is_none(), "{method}: {report}");
+        let calls = report["unknown_host_calls"].to_string();
+        match counted {
+            Some(key) => assert!(calls.contains(&key), "{method}: {report}"),
+            None => assert_eq!(
+                calls,
+                none["unknown_host_calls"].to_string(),
+                "{method}: {report}"
+            ),
+        }
+        let row = &report["entrypoint_results"][0];
+        assert_eq!(
+            row["possibly_untransformed"] == true,
+            reached,
+            "{method}: {report}"
+        );
+        assert_eq!(
+            !report["fabric_loader_reached"].is_null(),
+            reached,
+            "{method}: {report}"
+        );
+    }
+    // The mark starts at the entrypoint that reached the loader and covers every later one.
+    let report = launch(&["exact", "distance", "hierarchy"]);
+    let marked: Vec<bool> = report["entrypoint_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["possibly_untransformed"] == true)
+        .collect();
+    assert_eq!(marked, [false, true, true], "{report}");
+    assert_eq!(
+        report["fabric_loader_reached"]["entrypoints_from"], 1,
+        "{report}"
+    );
+    assert_eq!(
+        report["launch_main"]["possibly_untransformed"], true,
+        "{report}"
+    );
+}
+
+const LOADER_HANDS: &str = r##"package demo;
+import com.google.gson.Gson;
+import com.google.gson.annotations.SerializedName;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.*;
+import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+import net.fabricmc.loader.impl.mrj.AbstractSecureClassLoader;
+import org.apache.commons.lang3.builder.ReflectionToStringBuilder;
+import org.apache.commons.lang3.reflect.InheritanceUtils;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.analysis.BasicValue;
+import org.objectweb.asm.tree.analysis.SimpleVerifier;
+public class Main {
+    static final ClassLoader LOADER = Main.class.getClassLoader();
+    static final String KNOT = "net/fabricmc/loader/impl/launch/knot/KnotClassLoader";
+    static final String ABSTRACT = "net/fabricmc/loader/impl/mrj/AbstractSecureClassLoader";
+    static final String SECURE = "java/security/SecureClassLoader";
+    static void is(Object expected, Object got) {
+        if (!java.util.Objects.equals(expected, got)) throw new AssertionError("expected " + expected + ", got " + got);
+    }
+    public static class Holder { public ClassLoader loader = LOADER; }
+    public static class Plain { public String text = "x"; public List<Object> items = new ArrayList<>(List.of("y")); }
+    @Retention(RetentionPolicy.RUNTIME) public @interface Mine {}
+    @Mine @SerializedName("q") public static String named;
+    static final class Common extends ClassWriter {
+        Common() { super(0); }
+        String of(String a, String b) { return getCommonSuperClass(a, b); }
+    }
+    static final class Context extends SecurityManager {
+        Class<?>[] frames() { return getClassContext(); }
+    }
+    static void helper(Object handed) { handed.hashCode(); }
+
+    public static void hierarchy() throws Exception {
+        Common common = new Common();
+        is("java/lang/ClassLoader", common.of(KNOT, "java/lang/ClassLoader"));
+        is(SECURE, common.of(KNOT, SECURE));
+        is(SECURE, common.of(KNOT, "java/net/URLClassLoader"));
+        is(SECURE, common.of("java/net/URLClassLoader", KNOT));
+        is(ABSTRACT, common.of(KNOT, ABSTRACT));
+        is(ABSTRACT, common.of(ABSTRACT, KNOT));
+        is(KNOT, common.of(KNOT, KNOT));
+        is("java/lang/Object", common.of(KNOT, "java/lang/Object"));
+        is("java/lang/Object", common.of(KNOT, "java/io/Closeable"));
+        is("java/lang/Object", common.of(KNOT, "java/lang/String"));
+        SimpleVerifier verifier = new SimpleVerifier();
+        verifier.setClassLoader(LOADER);
+        for (String other : new String[] {ABSTRACT, SECURE}) {
+            BasicValue merged = verifier.merge(new BasicValue(Type.getObjectType(KNOT)), new BasicValue(Type.getObjectType(other)));
+            is(Type.getObjectType(other), merged.getType());
+        }
+        is(true, (Object) LOADER instanceof AbstractSecureClassLoader);
+        is("knot", ((AbstractSecureClassLoader) LOADER).getName());
+        try { LOADER.loadClass(null); throw new AssertionError(); }
+        catch (NullPointerException e) { is(null, e.getMessage()); }
+    }
+
+    public static void exact() throws Exception {
+        is("knot", String.valueOf(LOADER.getName()));
+        is(true, String.format("%s", LOADER).startsWith("net.fabricmc"));
+        is(true, new StringBuilder().append(LOADER).length() > 0);
+        is(LOADER, Objects.requireNonNull(LOADER));
+        is(LOADER, List.of(LOADER).get(0));
+        Map<ClassLoader, String> map = new HashMap<>();
+        map.put(LOADER, "a");
+        is("a", map.get(LOADER));
+        is(LOADER, new AtomicReference<>(LOADER).get());
+        is(LOADER, new java.lang.ref.WeakReference<>(LOADER).get());
+        is(true, Optional.of(LOADER).isPresent());
+        is(true, Arrays.asList(LOADER).contains(LOADER));
+        Runnable proxy = (Runnable) Proxy.newProxyInstance(LOADER, new Class<?>[] {Runnable.class}, (p, m, a) -> null);
+        is(LOADER, proxy.getClass().getClassLoader());
+        is(false, ServiceLoader.load(Runnable.class, LOADER).iterator().hasNext());
+        Thread.currentThread().setContextClassLoader(LOADER);
+        is(false, Thread.holdsLock(LOADER));
+        is("com.google.gson.Gson", org.apache.commons.lang3.ClassUtils.getClass(LOADER, "com.google.gson.Gson", false).getName());
+        is("{\"text\":\"x\",\"items\":[\"y\"]}", new Gson().toJson(new Plain()));
+        helper(LOADER);
+        helper(LOADER.getClass());
+        is("knot", ClassLoader.class.getMethod("getName").invoke(LOADER));
+        is(LOADER.getClass(), Object.class.getMethod("getClass").invoke(LOADER));
+        is(true, Class.class.getMethod("isInstance", Object.class).invoke(LOADER.getClass(), LOADER));
+        Consumer<Object> into = new ArrayList<>()::add;
+        into.accept(LOADER);
+        // A mod's own annotation is a proxy the mod loader defines.
+        Object own = Main.class.getField("named").getAnnotation(Mine.class);
+        is(LOADER.getUnnamedModule().getClassLoader(), own.getClass().getModule().getClassLoader());
+    }
+
+    public static void distance() throws Exception { InheritanceUtils.distance(LOADER.getClass(), ClassLoader.class); }
+    public static void updater() throws Exception {
+        try { AtomicReferenceFieldUpdater.newUpdater((Class) LOADER.getClass(), Object.class, "delegate"); }
+        catch (RuntimeException closed) {}
+    }
+    public static void intUpdater() throws Exception {
+        try { AtomicIntegerFieldUpdater.newUpdater((Class) LOADER.getClass(), "delegate"); }
+        catch (RuntimeException closed) {}
+    }
+    public static void holder() throws Exception {
+        try { new Gson().toJson(new Holder()); } catch (RuntimeException closed) {}
+    }
+    public static void listed() throws Exception {
+        try { new Gson().toJson(List.of(LOADER)); } catch (RuntimeException closed) {}
+    }
+    public static void reference() throws Exception {
+        Function<Object, String> write = new Gson()::toJson;
+        try { write.apply(new Holder()); } catch (RuntimeException closed) {}
+    }
+    public static void staticReference() throws Exception {
+        BiFunction<Class<?>, Class<?>, Integer> distance = InheritanceUtils::distance;
+        distance.apply(LOADER.getClass(), ClassLoader.class);
+    }
+    public static void madeReference() throws Exception {
+        Function<Object, ReflectionToStringBuilder> make = ReflectionToStringBuilder::new;
+        make.apply(LOADER);
+    }
+    public static void subclass() throws Exception { new ReflectionToStringBuilder(LOADER) {}; }
+    static final class Inherited extends ReflectionToStringBuilder {
+        Inherited() { super(new Object()); }
+        void limit() { setUpToClass(LOADER.getClass()); }
+    }
+    public static void inherited() throws Exception {
+        try { new Inherited().limit(); } catch (IllegalArgumentException notAbove) {}
+    }
+    public static void reflected() throws Exception {
+        InheritanceUtils.class.getMethod("distance", Class.class, Class.class).invoke(null, LOADER.getClass(), ClassLoader.class);
+    }
+    public static void invokeReference() throws Exception {
+        Method method = InheritanceUtils.class.getMethod("distance", Class.class, Class.class);
+        interface Call { Object of(Object target, Object... arguments) throws Exception; }
+        Call call = method::invoke;
+        call.of(null, LOADER.getClass(), ClassLoader.class);
+    }
+    public static void typeToken() throws Exception { com.google.common.reflect.TypeToken.of(LOADER.getClass()); }
+    public static void beans() throws Exception { java.beans.Introspector.getBeanInfo(LOADER.getClass()); }
+    public static void stored() throws Exception { com.google.common.collect.ImmutableList.of(LOADER); }
+    public static void proxyModule() throws Exception {
+        Object library = Main.class.getField("named").getAnnotation(SerializedName.class);
+        library.getClass().getModule();
+    }
+    public static void proxyPackage() throws Exception {
+        Object library = Main.class.getField("named").getAnnotation(SerializedName.class);
+        library.getClass().getPackage();
+    }
+    public static void proxyModuleReference() throws Exception {
+        Object library = Main.class.getField("named").getAnnotation(SerializedName.class);
+        Function<Class<?>, Module> module = Class::getModule;
+        module.apply(library.getClass());
+    }
+    public static void locator() throws Exception { org.apache.logging.log4j.util.StackLocatorUtil.getCallerClass(1); }
+    public static void context() throws Exception { new Context().frames(); }
+}
+"##;

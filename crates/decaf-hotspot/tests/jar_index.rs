@@ -27,6 +27,7 @@ fn jar_index_answers_what_url_class_loader_answers() {
         .arg(&classes)
         .arg(java.join("decaf/rt/JarIndex.java"))
         .arg(java.join("decaf/rt/fixtures/IndexProbe.java"))
+        .arg(java.join("decaf/rt/AbstractSecureClassLoader.java"))
         .output()
         .expect("javac");
     assert!(
@@ -91,6 +92,7 @@ fn run_probe(package: &str, probe: &str, expected: &str) {
         .arg("-d")
         .arg(&classes)
         .arg(java.join(format!("decaf/rt/{package}/fixtures/{probe}.java")))
+        .arg(java.join("decaf/rt/AbstractSecureClassLoader.java"))
         .output()
         .expect("javac");
     assert!(

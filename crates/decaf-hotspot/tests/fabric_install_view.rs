@@ -21,6 +21,7 @@ fn a_declared_game_folder_proves_absent_links() {
         .arg("-d")
         .arg(&classes)
         .arg(java.join("decaf/rt/fixtures/InstallProbe.java"))
+        .arg(java.join("decaf/rt/AbstractSecureClassLoader.java"))
         .output()
         .expect("javac");
     assert!(javac.status.success(), "{}", text(&javac));

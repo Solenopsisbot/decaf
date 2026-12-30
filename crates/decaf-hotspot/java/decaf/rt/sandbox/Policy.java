@@ -119,6 +119,7 @@ final class Policy {
 
     /** The mod class loader's class, under Fabric Loader 0.20.1's name. No mod can link to it: it is package-private. */
     static final String KNOT_LOADER = "net/fabricmc/loader/impl/launch/knot/KnotClassLoader";
+    static final String KNOT_SUPERCLASS = "net/fabricmc/loader/impl/mrj/AbstractSecureClassLoader";
 
     /**
      * A call naming the service's class as its owner (a mod that casts to
@@ -226,8 +227,8 @@ final class Policy {
     static Action direct(String owner, String name, String type) {
         if (owner.equals(MIXIN_SERVICE)) return mixinService(name, type);
         // A loader's members are `ClassLoader`'s through this class too, which Knot also extends.
-        if (owner.equals("java/security/SecureClassLoader") && !name.equals("<init>")
-                && !name.equals("getPermissions")) owner = "java/lang/ClassLoader";
+        if ((owner.equals("java/security/SecureClassLoader") || owner.equals(KNOT_SUPERCLASS))
+                && !name.equals("<init>") && !name.equals("getPermissions")) owner = "java/lang/ClassLoader";
         if (loaderState(owner, name)) return Action.GUARD;
         // Re-review 2 B1: a throwable of a refused package (`javax.management`'s
         // `BadBinaryOpValueExpException`, say) is refused as every member there is, not passed by
@@ -714,9 +715,13 @@ final class Policy {
             };
             case "java/util/logging/LogRecord" -> switch (name) {
                 case "getMillis", "getInstant", "getSequenceNumber", "getThreadID", "getLongThreadID" -> Action.COUNT;
+                // Inferred from the stack: Boundary counts a name of Decaf's.
+                case "getSourceClassName", "getSourceMethodName" -> Action.GUARD;
                 default -> Action.PASS;
             };
             case "java/util/logging/SimpleFormatter" -> name.equals("format") ? Action.COUNT : Action.PASS;
+            // Its answer is every frame's class, the launcher's included, which here is Decaf's.
+            case "java/lang/SecurityManager" -> name.equals("getClassContext") ? Action.COUNT : other(owner, name, type);
             case "java/util/UUID" -> name.equals("randomUUID") ? Action.MODEL : other(owner, name, type);
             case "java/lang/Math", "java/lang/StrictMath" -> name.equals("random") ? Action.COUNT : Action.PASS;
             default -> other(owner, name, type);
@@ -870,7 +875,7 @@ final class Policy {
     static boolean canGateMethods(String owner) {
         // H7 adversarial round: a mod class may inherit a counted library method.
         if (LibraryPolicy.library(owner)) return true;
-        return jdk(owner) && (!Audited.purePackage(owner) ||
+        return jdk(owner) && (!Audited.purePackage(owner) || owner.equals("java/lang/SecurityManager") ||
                 owner.startsWith("java/lang/invoke/") || owner.startsWith("java/lang/reflect/") ||
                 owner.startsWith("java/lang/ref/Cleaner") || owner.startsWith("java/lang/management/") ||
                 owner.startsWith("java/lang/instrument/") || owner.startsWith("java/lang/foreign/") ||

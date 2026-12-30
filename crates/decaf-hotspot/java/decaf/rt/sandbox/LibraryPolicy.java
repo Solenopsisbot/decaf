@@ -211,7 +211,7 @@ final class LibraryPolicy {
                             ? commonsIoAction(owner, name, type)
                     : counted(name);
             case TAINT -> {
-                if (gameLoggingState(owner, name)) yield counted(name);
+                if (gameLoggingState(owner, name) || answersFromTheStack(owner, name)) yield counted(name);
                 // H10 in-game round 4: a read of the game command dispatcher's tree is counted,
                 // per receiver (GameCommands).
                 if (GameCommands.member(owner, name)) yield Action.MODEL;
@@ -665,6 +665,15 @@ final class LibraryPolicy {
                     "com/google/gson/internal/bind/ReflectiveTypeAdapterFactory" -> true;
             default -> false;
         };
+    }
+
+    /**
+     * Library members that answer with a class, loader or frame taken from the stack. Through the
+     * boundary that stack holds Decaf's frames, and below a mod's frames it always does.
+     */
+    private static boolean answersFromTheStack(String owner, String name) {
+        return owner.startsWith("org/apache/logging/log4j/util/StackLocator") && !name.equals("getInstance")
+                || owner.equals("org/slf4j/helpers/Util") && name.equals("getCallingClass");
     }
 
     /**

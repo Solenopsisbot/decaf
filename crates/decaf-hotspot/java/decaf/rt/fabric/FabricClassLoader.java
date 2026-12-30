@@ -1158,6 +1158,8 @@ public class FabricClassLoader extends ModClassLoader {
 
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        // Knot takes the name's lock first, so a null name throws there, without a message.
+        if (name == null) getClassLoadingLock(null);
         // H9: this loader's own lookup (guards, the resource search) is LOOKUP; the parent's
         // load and findClass are timed inside it and charged to their own phases.
         Scale.begin();

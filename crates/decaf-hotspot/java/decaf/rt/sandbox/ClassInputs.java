@@ -63,6 +63,19 @@ public final class ClassInputs {
      */
     private Predicate<String> childFirst = name -> false;
 
+    /** Whether the loader defines an internal name from a mod's jar. */
+    private Predicate<String> modClass = name -> false;
+
+    public void modClasses(Predicate<String> answer) { this.modClass = answer; }
+
+    /** {@link #modClasses}, with the dependency the answer rests on. */
+    boolean modClass(String internalName) {
+        boolean mod = modClass.test(internalName);
+        if (mod) dependLocal(internalName);
+        else depend(internalName);
+        return mod;
+    }
+
     public ClassInputs(Function<String, URL> resource) {
         this(resource, ClassInputs::open);
     }

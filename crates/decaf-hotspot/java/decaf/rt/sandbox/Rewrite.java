@@ -160,7 +160,48 @@ public final class Rewrite {
         // Stage 1 (M11'/M20): `toString()` / String-returning formatters & sinks pass through
         // the same guards for direct calls and method references.
         return handleConversion(i) || gameInterface(i) || site(i).action != Action.PASS || getClassCall(i)
-                || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null;
+                || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null
+                || watched(i) != null;
+    }
+
+    /** The operands of a call that may be the mod loader, and the class its member is declared in. */
+    private record Watch(String owner, boolean[] operands) {}
+
+    private Watch watched(InvokeInstruction i) {
+        String owner = i.owner().asInternalName();
+        // Decaf's own classes are refused to mods; an array has only the JVM's members.
+        if (owner.startsWith("[") || owner.startsWith("decaf/")) return null;
+        String name = i.name().stringValue(), type = i.type().stringValue();
+        if (i.opcode() == Opcode.INVOKESTATIC && type.lastIndexOf('L', type.indexOf(')')) < 0) return null;
+        String declared = owner;
+        if (!Policy.jdk(owner) && inputs.modClass(owner)) {
+            Set<String> dependencies = new HashSet<>();
+            declared = declaration(owner, name + type, new HashSet<>(), dependencies);
+            inputs.dependAll(dependencies);
+            if (declared.isEmpty() || !Policy.jdk(declared) && inputs.modClass(declared)) return null;
+        }
+        boolean[] operands = LoaderWatch.operands(declared, name, type, i.opcode() == Opcode.INVOKESTATIC);
+        if (operands == null) return null;
+        // A counted or refused call never reaches the member.
+        Action action = site(i).action;
+        return action == Action.COUNT || action == Action.REFUSE ? null : new Watch(declared, operands);
+    }
+
+    /** The member a method reference names, when {@link #watched} looks at its operands. */
+    private InvokeInstruction watchedReference(InvokeDynamicInstruction i) {
+        if (!isLambda(i.bootstrapMethod()) || i.bootstrapArgs().size() < 2
+                || !(i.bootstrapArgs().get(1) instanceof DirectMethodHandleDesc h)
+                || !(i.invokedynamic().bootstrap().arguments().get(1) instanceof MethodHandleEntry handle)) return null;
+        Opcode opcode = switch (h.kind()) {
+            case INTERFACE_VIRTUAL -> Opcode.INVOKEINTERFACE;
+            case VIRTUAL -> Opcode.INVOKEVIRTUAL;
+            case STATIC, INTERFACE_STATIC -> Opcode.INVOKESTATIC;
+            case SPECIAL, INTERFACE_SPECIAL, CONSTRUCTOR -> Opcode.INVOKESPECIAL;
+            default -> null;
+        };
+        if (opcode == null) return null;
+        InvokeInstruction call = InvokeInstruction.of(opcode, handle.reference());
+        return watched(call) == null ? null : call;
     }
 
     /** The WorldVersion interface shares name() with other interfaces.
@@ -177,7 +218,7 @@ public final class Rewrite {
     }
 
     public boolean needsInvokeDynamic(InvokeDynamicInstruction i) {
-        return deniedBootstrap(i) || lambdaSite(i) != null;
+        return deniedBootstrap(i) || lambdaSite(i) != null || watchedReference(i) != null;
     }
 
     public boolean needs(CodeElement element) {
@@ -320,6 +361,13 @@ public final class Rewrite {
             Casts casts = enumTargets == null ? deferredCasts(i) : null;
             if (site == null && enumTargets != null)
                 site = new Site("java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", Action.PASS, 0);
+            // A serializable lambda's implementation is named in its stream, so it keeps its own.
+            InvokeInstruction watched = casts == null && !serializable(i) ? watchedReference(i) : null;
+            boolean only = watched != null && site == null;
+            if (only) {
+                site = new Site(watched.owner().asInternalName(), watched.name().stringValue(),
+                        watched.type().stringValue(), Action.PASS, 0);
+            }
             if (site == null && casts == null) return "";
             if (names == null) {
                 names = new HashSet<>();
@@ -351,7 +399,7 @@ public final class Rewrite {
                 }
                 args.set(2, instantiated);
             }
-            forwarders.add(new Forwarder(name, type, site, ORIGIN_CLASS.get(), enumTargets, casts));
+            forwarders.add(new Forwarder(name, type, site, ORIGIN_CLASS.get(), enumTargets, casts, watched, only));
             DirectMethodHandleDesc.Kind kind = isInterface ? DirectMethodHandleDesc.Kind.INTERFACE_STATIC
                     : DirectMethodHandleDesc.Kind.STATIC;
             args.set(1, MethodHandleDesc.ofMethod(kind, owner, name, type));
@@ -448,6 +496,12 @@ public final class Rewrite {
                         castArguments(code, f);
                         return;
                     }
+                    // A linked site with its instruction runs through `rewrite`, which looks itself.
+                    if (f.watched != null && f.site.stringCall == null) watchForwarder(code, f);
+                    if (f.watchedOnly) {
+                        forwardAsWritten(code, f);
+                        return;
+                    }
                     if (f.enumTargets != null) {
                         code.aload(code.parameterSlot(0)).ldc(f.enumTargets)
                                 .invokestatic(ClassDesc.of("decaf.rt.sandbox.Tweaks"), "checkEnum",
@@ -508,9 +562,38 @@ public final class Rewrite {
         }
     }
 
+    private static boolean serializable(InvokeDynamicInstruction i) {
+        return i.bootstrapMethod().methodName().equals("altMetafactory") && i.bootstrapArgs().size() > 3
+                && i.bootstrapArgs().get(3) instanceof Integer flags
+                && (flags & java.lang.invoke.LambdaMetafactory.FLAG_SERIALIZABLE) != 0;
+    }
+
     static boolean explicitRun(String owner, String name, String desc) {
         return owner.equals("java/util/concurrent/CompletableFuture") && name.equals("runAsync")
                 && desc.equals("(Ljava/lang/Runnable;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;");
+    }
+
+    private void watchForwarder(CodeBuilder code, Forwarder f) {
+        Watch watch = watched(f.watched);
+        if (watch == null) return;
+        boolean ctor = f.watched.name().equalsString("<init>");
+        LoaderWatch.checkParameters(code, f.type, watch.owner,
+                watch.owner + "#" + f.watched.name().stringValue() + f.watched.type().stringValue(),
+                ctor || f.watched.opcode() == Opcode.INVOKESTATIC, watch.operands);
+    }
+
+    /** A forwarder that only looks: the reference's own call follows. */
+    private static void forwardAsWritten(CodeBuilder code, Forwarder f) {
+        InvokeInstruction call = f.watched;
+        boolean ctor = call.name().equalsString("<init>");
+        if (ctor) code.new_(call.owner().asSymbol()).dup();
+        for (int p = 0; p < f.type.parameterCount(); p++) {
+            code.loadLocal(TypeKind.from(f.type.parameterType(p)), code.parameterSlot(p));
+        }
+        code.with(call);
+        // A factory may drop a result the interface does not return.
+        if (ctor) code.areturn();
+        else code.return_(TypeKind.from(f.type.returnType()));
     }
 
     /**
@@ -728,6 +811,8 @@ public final class Rewrite {
         if (guarded && guardPlaceholder(code, element)) return true;
         switch (element) {
             case InvokeInstruction i -> {
+                Watch watch = watched(i);
+                if (watch != null) LoaderWatch.check(code, i, watch.owner, watch.operands);
                 Site site = site(i);
                 // Both PASS and the selected/conditional library paths must guard the real
                 // message before any argument can see a partially formatted builder.
@@ -748,6 +833,7 @@ public final class Rewrite {
                     }
                     StringSink sink = stringSink(i);
                     boolean check = checkedStringResult(i);
+                    // The loader still writes the call itself, after what `watch` put before it.
                     if (sink == null && !check) return false;
                     if (sink == null) code.with(i);
                     else emitStringSink(code, i, sink, site);
@@ -1260,7 +1346,7 @@ public final class Rewrite {
     }
 
     private record Forwarder(String name, MethodTypeDesc type, Site site, String originClass, String enumTargets,
-                             Casts casts) {}
+                             Casts casts, InvokeInstruction watched, boolean watchedOnly) {}
 
     /** {@link Pass#deferredCasts}: the lambda's body, the types its proxy casts to, and which are checked. */
     private record Casts(DirectMethodHandleDesc body, MethodTypeDesc instantiated, int captured,

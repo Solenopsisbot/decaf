@@ -12,6 +12,8 @@ public final class RealLoads {
     private static final int LOAD = 0;
     /** Any other code. */
     private static final int DIFFERS = 1;
+    /** A reach of the loader's fields, which holds the transformer of every later class. */
+    private static final int REACHED = 2;
 
     /**
      * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
@@ -39,10 +41,12 @@ public final class RealLoads {
         sign(mods.lateApplicationCode() ? DIFFERS : LOAD, "a load of " + internal);
     }
 
-    /** Knot's superclass and interface: a shim of either is no type of Decaf's loader. */
+    /**
+     * Knot's interface: a shim of it is no type of Decaf's loader. Its superclass is Decaf's own
+     * class of that name, which the loader extends.
+     */
     private static boolean aboveKnot(String internal) {
-        return internal.equals("net/fabricmc/loader/impl/mrj/AbstractSecureClassLoader")
-                || internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess");
+        return internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess");
     }
 
     /** A mod asked for {@code internal}, which nothing here supplies. */
@@ -118,6 +122,10 @@ public final class RealLoads {
 
     static void loaderRead(String name) {
         sign(DIFFERS, "Class#" + name + " on the mod loader");
+        if (name.equals("getDeclaredField") || name.equals("getDeclaredFields") || name.equals("getField")
+                || name.equals("getFields")) {
+            sign(REACHED, "Class#" + name + " on the mod loader");
+        }
     }
 
     /**
@@ -151,6 +159,120 @@ public final class RealLoads {
 
     static void loaderHanded(String owner, String name) {
         sign(DIFFERS, owner + "#" + name + " on the mod loader");
+        // What is handed the loader can read its fields.
+        sign(REACHED, owner + "#" + name + " on the mod loader");
+    }
+
+    /**
+     * Code that Rewrite puts before a mod's call into code that is not a mod's ({@link LoaderWatch}):
+     * {@code value} is an operand of {@code call}, written {@code owner#name} and descriptor.
+     */
+    public static void seen(Object value, String call) {
+        if (value != null && isLoader(value, 0)) handed(call);
+    }
+
+    /**
+     * {@link #seen} for {@code method.invoke(target, arguments)}. A member of {@code Class} is the
+     * boundary's to answer, and an exact member is as exact through reflection.
+     */
+    public static void invoked(java.lang.reflect.Method method, Object target, Object[] arguments) {
+        if (method == null) return;
+        Class<?> declaring = method.getDeclaringClass();
+        String owner = declaring.getName().replace('.', '/');
+        if (declaring == Class.class || LoaderWatch.exact(owner, method.getName())) return;
+        boolean handed = LoaderWatch.readsFields(owner)
+                ? holdsLoader(new Object[] {target, arguments}, new java.util.IdentityHashMap<>(), 0)
+                : target != null && isLoader(target, 0) || arguments != null && isLoader(arguments, 0);
+        if (handed) handed(owner + "#" + method.getName() + Boundary.descriptor(method));
+    }
+
+    /** {@link #seen} for code that reads the fields of what it is given. */
+    public static void seenInside(Object value, String call) {
+        if (value != null && holdsLoader(value, new java.util.IdentityHashMap<>(), 0)) handed(call);
+    }
+
+    /** The loader or its class, itself or in an array (which {@code invoke} nests). */
+    private static boolean isLoader(Object value, int depth) {
+        if (value instanceof Class<?> type) {
+            while (type.isArray()) type = type.getComponentType();
+            return loaderClass(type);
+        }
+        if (value instanceof decaf.rt.ModClassLoader) return true;
+        if (depth < 3 && value instanceof Object[] values) {
+            for (Object each : values) if (each != null && isLoader(each, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static final int WALK_DEPTH = 16, WALK_OBJECTS = 4096;
+
+    /**
+     * Whether the loader is reachable through the fields, elements and values of {@code value}.
+     * A graph too large to read, or one with a field that cannot be read, counts as holding it.
+     * No method of a mod runs: only fields, and the elements of the JDK's own containers.
+     */
+    private static boolean holdsLoader(Object value, java.util.IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (value == null) return false;
+        if (isLoader(value, 3)) return true;
+        Class<?> type = value.getClass();
+        if (value instanceof String || value instanceof Number || value instanceof Boolean
+                || value instanceof Character || value instanceof Class<?> || type.isEnum()) {
+            return false;
+        }
+        if (seen.put(value, Boolean.TRUE) != null) return false;
+        if (depth > WALK_DEPTH || seen.size() > WALK_OBJECTS) return true;
+        if (value instanceof Object[] values) {
+            for (Object each : values) if (holdsLoader(each, seen, depth + 1)) return true;
+            return false;
+        }
+        if (type.isArray()) return false;
+        if (type.getClassLoader() == null || type.getClassLoader() == ClassLoader.getPlatformClassLoader()) {
+            return jdkHolds(value, seen, depth);
+        }
+        // Gson's own trees and adapters hold no loader that was not given to it, and looked at, first.
+        if (type.getName().startsWith("com.google.gson.") || type.getName().startsWith("decaf.")) return false;
+        for (Class<?> at = type; at != null && at != Object.class; at = at.getSuperclass()) {
+            if (at.getClassLoader() == null) {
+                return !at.getName().equals("java.lang.Record") && jdkHolds(value, seen, depth);
+            }
+            try {
+                for (java.lang.reflect.Field field : at.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) continue;
+                    if (!field.trySetAccessible() || holdsLoader(field.get(value), seen, depth + 1)) return true;
+                }
+            } catch (IllegalAccessException | LinkageError | TypeNotPresentException unread) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** What a JDK object hands on: a container's content. Another JDK object's fields are closed. */
+    private static boolean jdkHolds(Object value, java.util.IdentityHashMap<Object, Boolean> seen, int depth) {
+        if (value instanceof java.util.concurrent.atomic.AtomicReference<?> ref) return holdsLoader(ref.get(), seen, depth + 1);
+        if (value instanceof java.lang.ref.Reference<?> ref) return holdsLoader(ref.get(), seen, depth + 1);
+        if (value instanceof java.util.Optional<?> optional) return holdsLoader(optional.orElse(null), seen, depth + 1);
+        if (value instanceof java.util.Map.Entry<?, ?> entry && value.getClass().getClassLoader() == null) {
+            return holdsLoader(entry.getKey(), seen, depth + 1) || holdsLoader(entry.getValue(), seen, depth + 1);
+        }
+        if (!(value instanceof java.util.Collection<?>) && !(value instanceof java.util.Map<?, ?>)) return false;
+        // A mod's subclass of a container may answer its iteration with anything.
+        if (value.getClass().getClassLoader() != null) return true;
+        if (value instanceof java.util.Map<?, ?> map) {
+            for (var entry : map.entrySet()) {
+                if (holdsLoader(entry.getKey(), seen, depth + 1) || holdsLoader(entry.getValue(), seen, depth + 1)) return true;
+            }
+            return false;
+        }
+        for (Object each : (java.util.Collection<?>) value) if (holdsLoader(each, seen, depth + 1)) return true;
+        return false;
+    }
+
+    private static void handed(String call) {
+        int name = call.indexOf('#'), type = call.indexOf('(', name);
+        String owner = call.substring(0, name), member = call.substring(name + 1, type);
+        loaderHanded(owner, member);
+        Boundary.countInert(owner, member, call.substring(type));
     }
 
     /**
@@ -168,6 +290,22 @@ public final class RealLoads {
             case "getPackage" -> !target.isArray() && knotDefines(target) ? mods.plainPackage(target.getPackageName()) : null;
             default -> null;
         };
+    }
+
+    /**
+     * A proxy that Knot's loader defines and Decaf's parent loader defined here (an annotation of a
+     * library's type, or a proxy the library makes): its module and that module's package belong to
+     * the defining loader, and nothing here can stand for them.
+     */
+    static boolean proxyModule(String name, Class<?> target) {
+        if (!name.equals("getModule") && !name.equals("getPackage")) return false;
+        Class<?> element = target;
+        while (element.isArray()) element = element.getComponentType();
+        return java.lang.reflect.Proxy.isProxyClass(element) && knotAnswer("getClassLoader", element) != null;
+    }
+
+    static void proxyRead(String name) {
+        sign(DIFFERS, "Class#" + name + " on a proxy the mod loader defines");
     }
 
     private static boolean knotDefines(Class<?> type) {
