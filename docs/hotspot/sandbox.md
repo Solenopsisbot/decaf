@@ -12,7 +12,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass, except in a process without a network (below). The no-arg `Socket` constructor can create an unbound object. In a process without a network `new ServerSocket(0)` binds a real port (see "Ephemeral ports"). Other constructors that can connect or bind are refused. A `jar:` connection over a selected mod archive answers its manifest (fabric.md). |
 | HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
 | Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
-| Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`, except a class file: `getResourceAsStream` opens a mod's own as its jar has it (`FabricSources.bytes`). Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
+| Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | On a Fabric launch a mod's `getResource`, `getResourceAsStream` and `getResources` answer as Knot does or are counted ("Resources a mod asks its loader for"). Elsewhere resource lookups source their names and bytes from `StdHost`. Direct reads of `System.out` and `System.err` reach the host console sink. |
 | Processes | `ProcessBuilder.start` is counted. `Runtime.exec` ends with `MissingMethod` before starting a process. | An inert `ProcessBuilder` can be constructed. Starting a process counts and answers null. Direct `Runtime.exec` is refused. |
 | Exit, halt and runtime queries | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op, answers `availableProcessors`, and counts `freeMemory`/`totalMemory`/`maxMemory` (no Java heap). | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. `Runtime.maxMemory()` answers the recorded heap limit on a declared launch and is counted on any other; `freeMemory()` and `totalMemory()` remain counted (GC timing and Decaf's own allocations). |
 | Environment and properties | `System.getenv` exposes the seeded environment, with an immutable map for the no-arg call. Properties come from the host or the live modeled `Properties` object. | Both environment accessors and property lookups use a per-launch overlay seeded from `StdHost` (see "System properties"). Mod-owned writes via `System.setProperty`, `System.clearProperty`, `System.setProperties(null)` (when untainted), and the live `System.getProperties()` object are visible to `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`, and `Long.getLong` within the same launch without touching Decaf's own `java.lang.System.props`. Writes to reserved JDK/library/game/Decaf keys and non-null `System.setProperties(custom)` stay counted and taint affected reads. |
@@ -2360,6 +2360,47 @@ Biomes O' Plenty reads `config/biomesoplenty/biome_toggles.json` with it. The wh
 - **Unknown file, a directory, or a file another stream holds:** counted as the `Files` read it is, and refused, since a `String` has no placeholder. A read changes nothing, so other declared files stay known.
 
 Still counted under its own name: a `File` subclass, a null, a path the model can't hold, a commons-io that isn't the pinned jar, a mod's own copy, and every other `FileUtils` member, `write` and the charset overloads included. Reflection counts as `Method#invoke` (`commons_io_reads_a_known_file_from_the_model`, tests/mixin.rs).
+
+## Resources a mod asks its loader for
+
+`getResource`, `getResourceAsStream` and `getResources`, of a mod's class loader, of a `Class`
+and of the application class loader (`getSystemResource*`), on a Fabric launch
+(`sandbox/ClassResources.java`). These once answered null, or an empty enumeration, for every
+name no mod jar held, so a mod that asked for a JDK, library or game class took a branch real
+Fabric never takes, with nothing counted.
+
+**What Knot does** (Loader 0.20.1, read with `javap` and seen in a run with the 26.3 server).
+`KnotClassLoader` asks a `URLClassLoader` over its own class path first: the libraries Loader
+makes visible before the mods (Log4j, SLF4J, Mojang logging, authlib, Gson), the mods, the
+server game jar, the other libraries. Only when that has nothing does it ask the application
+class loader: the JDK's modules, then the launcher's jars (Loader, ASM, Mixin). `getResources`
+lists its own copies, or else the parent's. A class under a Mixin still answers with the jar's
+entry, not the transformed bytes. A directory entry of a jar gives a URL and an empty stream.
+
+**What Decaf has** is the mods' jars and the same JDK. It has the names, never the bytes, of the
+other jars: `data/launch-26.3-classpath.txt`, written by `tools/launch_classpath.py` from jars
+whose digests the server bundle and the client manifest pin, and read by
+`loader/launch_classpath.rs`. The game's own entries are kept exactly, the libraries' by
+directory, so the index can only say "maybe" too often, never "no" wrongly.
+
+| The name is | Answer |
+|---|---|
+| maybe in a library that is before the mods | counted |
+| in a mod's jar | that jar's entry, the first mod's if two have it; `getResources` also needs that no jar Decaf lacks may have it |
+| in the server game jar, and no mod's | surely there: a placeholder that refuses every use (a URL has none, so `getResource` refuses) |
+| maybe in another library, the client's jars or the launcher's | counted |
+| a JDK module's | the JDK's own URL and stream |
+| in no jar of the launch | null, or an empty enumeration |
+
+A class file or directory in a mod's jar opens with the JDK's own jar stream, as Knot's does;
+other files keep the host's stream, which the audited library readers accept. No game, library or
+launcher byte is ever supplied, even where Decaf holds an identical jar.
+
+Counted still, as before: reflective and method-handle calls of these methods, `URL#openStream`,
+`openConnection` and `equals` on an answered URL, a receiver that is not a Fabric mod loader, and
+the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and other launches keep
+the old host answer, null for what the host was not given.
+`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) covers each row.
 
 ## Scope and remaining gaps
 
