@@ -158,9 +158,25 @@ of objects without a `hashCode` of their own is ordered by identity hash. A few 
 Log files are not compared: they are full of times. `server.properties` and `eula.txt` are written by the real server after
 the stop and are absent here.
 
-The pinned pack of 198 mods, 238 entrypoints in 3 stages, JDK 25.0.4.1+1, two cores of a loaded machine:
+The pinned pack of 198 mods, 238 entrypoints in 3 stages, JDK 25.0.4.1+1, two cores; memory and time of one pair of launches:
 
-@@TABLE@@
+| | cold | warm |
+|---|---|---|
+| entrypoint outcomes equal | 238 of 238 | 238 of 238 |
+| returned before the first failure | 238 | 238 |
+| registries with the same keys (29,847 keys) | 116 of 116 | 116 of 116 |
+| of those, order random on the real server | 20 | 20 |
+| files equal, or different as real launches differ | 171 or 172 of 172 | 172 of 172 |
+| files of `.fabric`, `libraries`, `versions`, `mods` equal | 416 of 416 | 416 of 416 |
+| time to the stop, quiet machine | 59 s | 57 s |
+| resident at the stop, `-Xmx512m` | 805 MiB | 806 MiB |
+| heap used / committed | 445 / 452 MiB | 445 / 452 MiB |
+| classes | 55,632 | 55,767 |
+
+Four launches of each, `-Xmx448m` among them, against eleven of the real server. The one file that ever came out
+different holds a port a mod asks the kernel for, capped at the mod's own maximum: 35535 in most launches, another
+number in one of five. The real server does the same (5 of 30 launches with that mod alone; Decaf 8 of 30), but not in
+the eleven compared here, so the tool calls it a difference.
 
 `tools/realstart/test.sh` runs the whole check on any folder of mods: refusals, cold and warm launches against the real
 server, what a probe mod can see, and each way to end early. It needs the user's `server.jar`, so no CI runs it. The unit
@@ -174,7 +190,9 @@ for a new world's default packs and normal dimensions, collects, and reports res
 services nor the EULA. It is out of the game's order: what mods hang on the steps between is skipped. `owners` also lists
 which classes keep the heap's byte arrays.
 
-@@DATA@@
+On the pinned pack at `-Xmx768m`, twice: 90 packs, 9,312 recipes and 260 registries load in 10 s without an error. After
+it and a full collection the process holds **1,000 MiB** (heap 539 used, 587 committed; metaspace 213). The load runs
+mod code (reload listeners, pack discovery, command registration), which writes nine more config files.
 
 ## Not built
 
