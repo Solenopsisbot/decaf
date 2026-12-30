@@ -24655,13 +24655,17 @@ import java.util.concurrent.*;
 public class B1V6 {
     public static volatile boolean ran;
     public static volatile Thread holder;
+    public static volatile CountDownLatch threadGo;
     public static volatile CompletableFuture<Void> cfHolder;
+    public static volatile CountDownLatch cfGo;
     public static volatile Object finHolder;
     public static void quiet() { int x = 1 + 1; if (x < 0) ran = true; }
     public static void spawnThread() {
+        CountDownLatch go = new CountDownLatch(1);
+        threadGo = go;
         Thread t = new Thread(() -> {
             try {
-                Thread.sleep(60);
+                go.await();
                 Class.forName("net.minecraft.server.MinecraftServer");
             } catch (Throwable ignored) {}
         });
@@ -24669,16 +24673,24 @@ public class B1V6 {
         holder = t;
     }
     public static void readFlag() { boolean v = ran; if (v) System.identityHashCode(B1V6.class); }
-    public static void joinThread() throws Exception { holder.join(); }
+    public static void joinThread() throws Exception {
+        threadGo.countDown();
+        holder.join();
+    }
     public static void spawnCommonPoolFuture() {
-        cfHolder = CompletableFuture.supplyAsync(() -> {
-            try { Thread.sleep(60); } catch (Throwable ignored) {}
-            return 1;
-        }).thenRun(() -> {
-            try { Class.forName("net.minecraft.server.MinecraftServer"); } catch (Throwable ignored) {}
+        CountDownLatch go = new CountDownLatch(1);
+        cfGo = go;
+        cfHolder = CompletableFuture.runAsync(() -> {
+            try {
+                go.await();
+                Class.forName("net.minecraft.server.MinecraftServer");
+            } catch (Throwable ignored) {}
         });
     }
-    public static void joinCommonPoolFuture() { cfHolder.join(); }
+    public static void joinCommonPoolFuture() {
+        cfGo.countDown();
+        cfHolder.join();
+    }
     public static void spawnVirtualThread() {
         try {
             Thread vt = Thread.startVirtualThread(() -> {});
@@ -24692,20 +24704,23 @@ public class B1V6 {
             ),
         ],
     );
-    let cfg = json!({"required": true, "package": "demo.mixin", "mixins": ["B1SrvMixin"]});
-    let classes = ["demo/B1V6", "demo/B1V6Fin", "demo/mixin/B1SrvMixin"];
-
-    // 1. Review B1 smallest input: main[0] starts Thread, main[1] reads flag, main[2] joins Thread
-    //    while Thread initializes MinecraftServer -> MUST roll back to 0 (NOT 2!).
+    // 1. Review B1 smallest input (zero Mixins, deterministic latch): main[0] starts Thread,
+    //    main[1] runs quietly while Thread parks on latch, main[2] releases latch and joins Thread
+    //    so Thread loads MinecraftServer during main[2] and mod_threads_quiet == true -> MUST roll
+    //    back to 0 (NOT 2!).
     let jar1 = rt.jar(
         "b1v6-thread.jar",
-        json!({"schemaVersion":1,"id":"b1v6a","version":"1","mixins":["boot.mixins.json"],
+        json!({"schemaVersion":1,"id":"b1v6a","version":"1",
                "entrypoints":{"main":["demo.B1V6::spawnThread","demo.B1V6::readFlag","demo.B1V6::joinThread"]}}),
-        &classes,
-        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        &["demo/B1V6"],
+        Vec::new(),
     );
     let r1 = rt.launch(&[&jar1], "preLaunch,main,server", true, "");
     assert_eq!(r1["failed"], json!([]), "B1 thread must not fail: {r1}");
+    assert_eq!(
+        r1["mod_threads_quiet"], true,
+        "B1 joined thread must be quiet so rollback is not merely unquiet-cap: {r1}"
+    );
     assert_eq!(
         r1["exact_returns"]["count"], 0,
         "B1 thread started in main[0] and joined in main[2] must roll back to 0: {r1}"
@@ -24715,8 +24730,9 @@ public class B1V6 {
         "B1 thread: {r1}"
     );
 
-    // 2. Unseen input #1: CompletableFuture continuation on common pool started in main[1],
-    //    main[2] reads flag, main[3] calls cf.join() -> main[0] exact, rolled back to 1 (NOT 3!).
+    // 2. Unseen input #1: CompletableFuture.runAsync on commonPool started in main[1],
+    //    main[2] runs quietly while worker parks, main[3] releases latch and calls cf.join()
+    //    so mod_threads_quiet == true -> main[0] exact, rolled back to 1 (NOT 3!).
     let jar2 = rt.jar(
         "b1v6-cf.jar",
         json!({"schemaVersion":1,"id":"b1v6b","version":"1",
@@ -24727,8 +24743,12 @@ public class B1V6 {
     let r2 = rt.launch(&[&jar2], "preLaunch,main,server", true, "");
     assert_eq!(r2["failed"], json!([]), "B1 CF must not fail: {r2}");
     assert_eq!(
+        r2["mod_threads_quiet"], true,
+        "B1 joined CF must be quiet: {r2}"
+    );
+    assert_eq!(
         r2["exact_returns"]["count"], 1,
-        "B1 CF commonPool continuation started in main[1] must roll back to 1: {r2}"
+        "B1 CF commonPool task started in main[1] must roll back to 1: {r2}"
     );
 
     // 3. Unseen input #2: Virtual thread started in main[1] -> counted & refused, ends exact_returns at 1.
