@@ -96,6 +96,8 @@ struct Signs {
     late: Option<String>,
     quiet: BTreeSet<String>,
     watched: BTreeSet<String>,
+    /// Nothing waits any more, so none is kept from here on.
+    ended: bool,
 }
 
 impl Signs {
@@ -106,6 +108,7 @@ impl Signs {
             late: None,
             quiet: BTreeSet::new(),
             watched: BTreeSet::new(),
+            ended: false,
         }
     }
 
@@ -129,6 +132,9 @@ fn signs() -> std::sync::MutexGuard<'static, Signs> {
 /// `RealLoads.sign`. A kind that is not known here is the strongest.
 pub(crate) fn real_launch_sign(kind: i32, what: String) {
     let mut signs = signs();
+    if signs.ended {
+        return;
+    }
     let first = match kind {
         k if k == Sign::Load as i32 => &mut signs.load,
         k if k == Sign::Late as i32 => &mut signs.late,
@@ -400,6 +406,12 @@ impl Backend {
         }
     }
 
+    /// `preLaunch` is over, or the launch stopped in it: [`Self::release_bootstrap_effects`].
+    pub(crate) fn end_bootstrap_hold(&mut self, why: &str) {
+        self.release_bootstrap_effects(why);
+        signs().ended = true;
+    }
+
     fn apply_bootstrap_effects(&mut self) {
         let Some(session) = self.session.as_mut() else {
             return;
@@ -669,6 +681,13 @@ mod tests {
         assert_eq!(
             state.backend.bootstrap_hold_report()["signs"],
             json!({"load": null, "differs": "what", "late": "Mixins#registerErrorHandlerClass"})
+        );
+        // The game loads its classes after `preLaunch`, and the report is not about those.
+        state.backend.end_bootstrap_hold("the end");
+        LOAD(&mut state);
+        assert_eq!(
+            state.backend.bootstrap_hold_report()["signs"]["load"],
+            Value::Null
         );
     }
 

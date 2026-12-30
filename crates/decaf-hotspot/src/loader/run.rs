@@ -805,7 +805,7 @@ pub(crate) fn run<'vm>(
             }
         }
         // Also after a `break`, and for a launch that never booted.
-        use_the_game("the end of the entrypoints")?;
+        end_bootstrap_hold("the end of the entrypoints")?;
         if booted && fabric.is_some() {
             for kind in fabric::stages(&args.kind).1 {
                 // A stage no mod declares has no place in the loop above.
@@ -1141,6 +1141,11 @@ fn use_the_game(why: &str) -> Result<(), String> {
     bridge::try_with(|s| s.backend.release_bootstrap_effects(why)).map_err(|e| format!("{e:?}"))
 }
 
+/// The same, for good.
+fn end_bootstrap_hold(why: &str) -> Result<(), String> {
+    bridge::try_with(|s| s.backend.end_bootstrap_hold(why)).map_err(|e| format!("{e:?}"))
+}
+
 /// The game folder's files for the report: length and digest, or null where unknown.
 fn game_files() -> serde_json::Value {
     use sha2::{Digest, Sha256};
@@ -1182,7 +1187,7 @@ fn run_launch_main(
 ) -> Result<Option<String>, String> {
     game_init_trace::close(env, game_files);
     // The launch class starts the game's own bootstrap.
-    use_the_game("the end of preLaunch")?;
+    end_bootstrap_hold("the end of preLaunch")?;
     let hooks = report.insert(fabric::launch_main_hooks(env)?);
     if !hooks.ready() {
         return Ok(None);
