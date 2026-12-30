@@ -2369,32 +2369,48 @@ and of the application class loader (`getSystemResource*`), on a Fabric launch
 name no mod jar held, so a mod that asked for a JDK, library or game class took a branch real
 Fabric never takes, with nothing counted.
 
-**What Knot does** (Loader 0.20.1, read with `javap` and seen in a run with the 26.3 server).
+**What Knot does** (Loader 0.20.1, read with `javap` and seen in runs with the 26.3 server).
 `KnotClassLoader` asks a `URLClassLoader` over its own class path first: the libraries Loader
-makes visible before the mods (Log4j, SLF4J, Mojang logging, authlib, Gson), the mods, the
-server game jar, the other libraries. Only when that has nothing does it ask the application
-class loader: the JDK's modules, then the launcher's jars (Loader, ASM, Mixin). `getResources`
-lists its own copies, or else the parent's. A class under a Mixin still answers with the jar's
-entry, not the transformed bytes. A directory entry of a jar gives a URL and an empty stream.
+makes visible before the mods (Log4j, SLF4J, Mojang logging, authlib, Gson; their order among
+themselves changes from run to run), the mods, the server game jar, the other libraries. Only when
+that has nothing does it ask the application class loader: the JDK's modules, then the launcher's
+jars (Loader, ASM, Mixin). `getResources` lists its own copies, or else the parent's. A class under
+a Mixin still answers with the jar's entry, not the transformed bytes. A directory entry of a jar
+gives a URL and an empty stream.
 
-**What Decaf has** is the mods' jars and the same JDK. It has the names, never the bytes, of the
-other jars: `data/launch-26.3-classpath.txt`, written by `tools/launch_classpath.py` from jars
-whose digests the server bundle and the client manifest pin, and read by
-`loader/launch_classpath.rs`. The game's own entries are kept exactly, the libraries' by
-directory, so the index can only say "maybe" too often, never "no" wrongly.
+The mods are every selected one, nested ones too, sorted by mod id, with the
+`fabric.debug.loadLate` ids moved to the end. Loader's own nested MixinExtras is one of them, at
+the place of the id `mixinextras`. A nested jar sorts by its own id, not beside its parent.
+
+**What Decaf has** is the other mods' jars and the same JDK. It has the names, never the bytes, of
+everything else: `data/launch-26.3-classpath.txt`, written by `tools/launch_classpath.py` from
+jars whose digests the server bundle and the client manifest pin, and from Loader's nested jar,
+and read by `loader/launch_classpath.rs`. The game's own entries and MixinExtras's are kept
+exactly, the libraries' by directory, so the index says "maybe" too often rather than "no"
+wrongly. The client's part lists Linux libraries, so on another system a client's names are all
+"maybe". The JDK is asked for every name the other jars do not decide, also outside the packages
+of its modules.
 
 | The name is | Answer |
 |---|---|
 | maybe in a library that is before the mods | counted |
-| in a mod's jar | that jar's entry, the first mod's if two have it; `getResources` also needs that no jar Decaf lacks may have it |
-| in the server game jar, and no mod's | surely there: a placeholder that refuses every use (a URL has none, so `getResource` refuses) |
+| in a mod's jar | that jar's entry, from the first mod in the order above; `getResources` lists all, and also needs that no jar Decaf lacks may have it |
+| in MixinExtras, and in no mod's jar before its place | surely there: a placeholder that refuses every use (a URL has none, so `getResource` refuses) |
+| in two mods' jars, where one selected jar's `Class-Path` names another | the order is not the ids': surely there, and `getResources` counted |
+| in the server game jar, and no mod's | surely there |
 | maybe in another library, the client's jars or the launcher's | counted |
 | a JDK module's | the JDK's own URL and stream |
 | in no jar of the launch | null, or an empty enumeration |
 
-A class file or directory in a mod's jar opens with the JDK's own jar stream, as Knot's does;
-other files keep the host's stream, which the audited library readers accept. No game, library or
-launcher byte is ever supplied, even where Decaf holds an identical jar.
+The module set is this JVM's. Where `JDK_JAVA_OPTIONS`, which `java` reads and an embedded JVM
+does not, names a module option or an argument file, a JDK answer is counted instead. A `Class` of
+a JDK module asks that module, under its encapsulation rules, and `Class#getResource(null)` throws
+the JDK's own exception.
+
+A stream over a mod's entry is the JDK's own jar stream, as Knot's is, so `markSupported`, `reset`
+and a read after `close` behave as there. The audited library readers and `Files.copy` know the
+stream of a file that is not a class. No game, library or launcher byte is ever supplied, even
+where Decaf holds an identical jar.
 
 Inside a Mixin config plugin window a request that would be counted is counted there and
 answered with the host's copy or null, as a game class was before: a window's count makes that
@@ -2405,8 +2421,9 @@ Counted still: `ClassLoader#resources` (a placeholder), reflective and method-ha
 these methods, `URL#openStream`,
 `openConnection` and `equals` on an answered URL, a receiver that is not a Fabric mod loader, and
 the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and other launches keep
-the old host answer, null for what the host was not given.
-`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) covers each row.
+the old host answer, null for what the host was not given. A `Class-Path` link to an unselected
+file in the game folder is not followed.
+`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) covers the table.
 
 ## Scope and remaining gaps
 
