@@ -50,7 +50,7 @@ import zipfile
 from collections import defaultdict
 from pathlib import Path
 
-CAP = 600
+CAP = 1600
 # A slot with more overrides than this is asked about each, one call deep.
 MANY = 8
 JDK = ("java/", "javax/", "jdk/", "sun/")
@@ -292,6 +292,8 @@ class World:
         self.holds: dict[str, bool] = {}
         self.edges: dict = {}
         self.sites = defaultdict(set)
+        # The call of the constructor above, of each constructor that makes no such object.
+        self.above: dict = {}
         self.writers = defaultdict(set)
         self.changers = defaultdict(set)
         # Whether each store of a field by a method is of that method's own argument.
@@ -356,7 +358,7 @@ class World:
             if name == "Signature":
                 types |= named(c.cp[struct.unpack_from(">H", c.data, start)[0]])
         read_fields = set()
-        stores = False
+        stores = made_above = False
         changes = set()
         arguments = self.arguments(c, key, code)
         for at, (_pc, op, arg) in enumerate(code):
@@ -390,6 +392,8 @@ class World:
                 edge = self.edge_of(ref, special)
                 if edge:
                     edges.add(edge)
+                    if op == 183 and key[0] == ref[1] == "<init>" and ref[0] == c.super:
+                        self.above.setdefault(me, set()).add(edge)
             elif op == 186:
                 boot, nat = c.cp[arg][1:]
                 factory, args = c.bootstraps[boot]
@@ -415,6 +419,8 @@ class World:
             elif op in (192, 193, 187, 189):
                 name = c.cls(arg)
                 types |= {name} if game(name) else named(name)
+                if op == 187 and name == c.super:
+                    made_above = True
             elif 79 <= op <= 86:
                 stores = True
             elif op in (18, 19):
@@ -427,6 +433,8 @@ class World:
         for node in read_fields:
             if node[3] in changes or (stores and node[3][0] == "["):
                 self.changers[node].add(me)
+        if made_above:
+            self.above.pop(me, None)
         if key[0] == "<clinit>":
             self.slice(c, code, branches)
 
@@ -649,21 +657,23 @@ class World:
         )
 
     def plain_object(self, e) -> bool:
-        """Whether an edge constructs an object that keeps no code: every argument is a number, a
-        text, or of a class of the game that is no interface and no codec. What the constructor
-        does is then a question about the object's members, which have their own rows. It cannot
-        change which object it is."""
+        """Whether an edge constructs an object that is asked by rows of the game alone: no argument
+        is an array or a codec, and one of an interface or of a library type goes to a class that
+        is itself of no library type. What the constructor does is then a question about the
+        object's members, which have their own rows. It cannot change which object it is."""
         if e[0] != "m" or e[2] != "<init>":
             return False
-        for t in self.ups(e[1]):
-            if any("Codec" in u for c in self.classes[t] for u in [t, c.super, *c.interfaces]):
-                return False
+        ups = self.ups(e[1])
+        supers = {u for t in ups for c in self.classes[t] for u in [c.super, *c.interfaces] if u}
+        if any("Codec" in u for u in supers | set(ups)):
+            return False
+        own = all(game(u) or u in ("java/lang/Object", "java/lang/Record", "java/lang/Enum") for u in supers)
         for t in params(e[3]):
-            if t[0] == "[":
+            if t[0] == "[" or "Codec" in t:
                 return False
-            if t[0] == "L" and t[1:-1] not in ("java/lang/String", "com/mojang/serialization/Lifecycle"):
+            if not own and t[0] == "L" and t[1:-1] not in ("java/lang/String", "com/mojang/serialization/Lifecycle"):
                 versions = self.classes.get(t[1:-1], ())
-                if not versions or "Codec" in t or any(c.flags & 0x200 for c in versions):
+                if not versions or any(c.flags & 0x200 for c in versions):
                     return False
         return True
 
@@ -739,7 +749,8 @@ class World:
         return set()
 
     def stored(self, node) -> set:
-        """What stores a field, or changes what it holds. A constructor is asked about in full.
+        """What stores a field, or changes what it holds. A constructor is asked about in full, but
+        for its call of the one above it.
         Any other method, an initializer included, may do a great deal besides: it is asked
         about itself, and so is each method it calls, and no more."""
         out = set()
@@ -747,7 +758,10 @@ class World:
             if w[2] == "<init>":
                 out.add(("a", *w[1:]))
                 if w in self.changers[node] or not self.hands_over[node, w]:
-                    out.add(w)
+                    # What the constructor above stored, the field's own value can only come from by
+                    # a field that has a row.
+                    out.add(("d", *w[1:]))
+                    out |= self.next(("m", *w[1:])) - self.above.get(w, set())
             elif w[2] == "<clinit>":
                 out.add(("i", *w[1:]))
             else:

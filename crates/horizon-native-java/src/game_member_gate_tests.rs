@@ -301,15 +301,19 @@ fn a_member_counts_when_a_mixin_may_change_its_answer_and_no_other_does() {
     let Some(classes) = compile(&sources) else {
         return;
     };
+    let mut wrong = Vec::new();
     for (name, target, _, changed, kept) in &rows {
         let host = launch(&classes, &[(name, &[*target])], &[], &[]);
-        for &m in *changed {
-            assert!(!host.admits_game_member(&member(m)), "{name}: {m:?}");
-        }
-        for &m in *kept {
-            assert!(host.admits_game_member(&member(m)), "{name}: {m:?}");
+        for (asked, admitted) in [(changed, false), (kept, true)] {
+            wrong.extend(
+                (asked
+                    .iter()
+                    .filter(|m| host.admits_game_member(&member(**m)) != admitted))
+                .map(|m| format!("{name}: {}.{} is admitted: {}", m.0, m.1, !admitted)),
+            );
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// B7: a class tweaker takes `final` off a field for every class of every mod.
@@ -484,6 +488,26 @@ fn every_member_of_the_table_counts_under_an_unread_mixin_on_its_class() {
 }
 
 /// The gate says yes where there is no Mixin to ask about, and no while that is not known.
+/// The text of a key asks the text of what it holds, and not of every class its method names. The
+/// constructor above the one that stores a field is no part of the field.
+#[test]
+fn a_text_and_a_field_ask_only_what_makes_them() {
+    let source = "@Mixin(targets = \"net.minecraft.core.MappedRegistry\") public abstract class Init { @Inject(method = \"<init>\", at = @At(\"RETURN\")) private void i(CallbackInfo ci) { demo.N.n = 1; System.gc(); } @Inject(method = \"toString\", at = @At(\"HEAD\"), cancellable = true) private void t(CallbackInfoReturnable<String> ci) { ci.setReturnValue(\"\"); } }";
+    let Some(classes) = compile(&[("Init", source)]) else {
+        return;
+    };
+    let host = launch(&classes, &[("Init", &[MAPPED_REGISTRY])], &[], &[]);
+    let asked = |owner: &str, name: &str, descriptor: &str| {
+        host.admits_game_member(&member((owner, name, descriptor)))
+    };
+    assert!(!asked(MAPPED_REGISTRY, "toString", TEXT));
+    assert!(asked("net/minecraft/tags/TagKey", "toString", TEXT));
+    assert!(asked(RESOURCE_KEY, "toString", TEXT));
+    const DEFAULTED: &str = "net/minecraft/core/DefaultedMappedRegistry";
+    let key = "()Lnet/minecraft/resources/Identifier;";
+    assert!(asked(DEFAULTED, "getDefaultKey", key));
+}
+
 #[test]
 fn a_launch_without_a_selection_answers_and_a_pending_one_counts() {
     let mut host = StdHost::new();
