@@ -15,17 +15,8 @@ public final class RealLoads {
     /** A reach of the loader's fields, which holds the transformer of every later class. */
     private static final int REACHED = 2;
 
-    /**
-     * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
-     * finds the class, and the mod goes on with it.
-     */
-    private static final String[] SERVER_LIBRARIES = {
-        "com/sun/jna/", "oshi/", "joptsimple/", "net/jpountz/", "com/azure/json/",
-        "com/microsoft/aad/msal4j/", "org/jspecify/", "com/mojang/authlib/", "com/mojang/util/",
-        "com/mojang/jtracy/", "io/netty/",
-        // The Loader's own classes without a shim.
-        "net/fabricmc/loader/",
-    };
+    /** Whether the declared launch has a name. */
+    private enum Declared { YES, NO, MAYBE }
 
     /**
      * A mod asked for {@code internal}, which Decaf's own loader answered from a shim. Knot defines
@@ -49,10 +40,15 @@ public final class RealLoads {
         return internal.equals("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate$ClassLoaderAccess");
     }
 
-    /** A mod asked for {@code internal}, which nothing here supplies. */
-    public static void absent(String internal, boolean client) {
-        // The client's list of libraries is not known.
-        if (client || serverLibrary(internal)) sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
+    /**
+     * The mod loader found no {@code internal}. Unless the declared launch provably lacks it too,
+     * the mod goes another way there. {@code ModClassLoader.missingLoads} counts the load;
+     * launcher classes are always counted and signed.
+     */
+    public static void absent(decaf.rt.ModClassLoader mods, String internal) {
+        if (declared(mods, internal) != Declared.NO || launcher(internal)) {
+            sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
+        }
         if (launcher(internal)) Boundary.countInert(internal, "<load>", "()V");
     }
 
@@ -67,9 +63,26 @@ public final class RealLoads {
         sign(DIFFERS, owner + "#" + name + " diverges from real Knot");
     }
 
-    static boolean serverLibrary(String internal) {
-        for (String prefix : SERVER_LIBRARIES) if (internal.startsWith(prefix)) return true;
-        return false;
+    /**
+     * The declared launch's answer for the class {@code internal}, from {@link
+     * ClassResources#holders}: the one judge of which of its sources hold a name.
+     */
+    private static Declared declared(decaf.rt.ModClassLoader mods, String internal) {
+        // Knot strips these by side, as this loader does.
+        if (mods.isAbsentOnSide(internal.replace('/', '.'))) return Declared.NO;
+        ClassResources.Holders held;
+        try {
+            held = ClassResources.holders(mods, internal + ".class");
+        } catch (UnsatisfiedLinkError alone) {
+            // A probe of the loader without the bridge, as in sign().
+            return Declared.MAYBE;
+        }
+        // A jar surely holds it: a mod's, a server library's, the JDK's, the game's or MixinExtras.
+        if (!held.copies().isEmpty() || held.jdk() != null && !held.jdk().isEmpty()
+                || held.server() && held.has(ClassResources.GAME) || held.has(ClassResources.LOADER_MOD)) {
+            return Declared.YES;
+        }
+        return held.nowhere() ? Declared.NO : Declared.MAYBE;
     }
 
     /**
@@ -79,11 +92,87 @@ public final class RealLoads {
     static void named(Class<?> caller, String name) {
         if (name == null || !(caller.getClassLoader() instanceof decaf.rt.ModClassLoader mods)) return;
         String internal = DecafNames.element(name).replace('.', '/');
-        boolean client = mods.client();
         if (mods.isShim(internal)) shim(mods, internal);
-        else if ((client || serverLibrary(internal)) && mods.getResource(internal + ".class") == null) {
-            absent(internal, client);
+        else if (mods.getResource(internal + ".class") == null) absent(mods, internal);
+    }
+
+    /**
+     * A lookup of {@code caller}'s found no class. Whichever loader it asked, Knot holds the mods,
+     * the game and its libraries, so any class that is not proven absent is signed and counted once
+     * (mod loader misses are already counted via {@code ModClassLoader.missingLoads}).
+     */
+    static void failed(Class<?> caller, String name, long missesBefore) {
+        if (name == null || !(caller.getClassLoader() instanceof decaf.rt.ModClassLoader mods)) return;
+        // NoClassDefFoundError's and some loaders' messages say more than the name.
+        int end = 0;
+        while (end < name.length() && " :(;".indexOf(name.charAt(end)) < 0) end++;
+        String internal = DecafNames.element(name.substring(0, end)).replace('.', '/');
+        if (internal.isEmpty()) return;
+        Declared there = declared(mods, internal);
+        if (there == Declared.NO) return;
+        sign(DIFFERS, "a lookup of " + internal + ", which Decaf lacks");
+        if (!mods.recordedMissingLoad(missesBefore, internal)) {
+            Boundary.countInert(internal, "<load>", "()V");
         }
+    }
+
+    /**
+     * Whether a lookup through a non-mod loader ({@code requested}, not under {@code caller}'s
+     * {@link decaf.rt.ModClassLoader}) resolved {@code answer} from Decaf's application class path
+     * where the reference launch's application class loader does not hold it.
+     */
+    static boolean foreignAppClass(ClassLoader caller, ClassLoader requested, Class<?> answer) {
+        if (requested == null || answer == null
+                || !(caller instanceof decaf.rt.ModClassLoader mods) || mods.fabricSources() == null
+                || underModLoader(requested, mods)) {
+            return false;
+        }
+        // Without a proven side, Decaf does not know whether the application loader is a server's
+        // or a client's; a mod's own ClassLoader subclass is still checked, while direct lookups
+        // through the parent loader are left to RealLoads.named.
+        if (requested == Boundary.class.getClassLoader()
+                && mods.referenceSide() == decaf.rt.ModClassLoader.ReferenceSide.UNKNOWN) {
+            return false;
+        }
+        Class<?> element = DecafNames.element(answer);
+        if (element.isPrimitive() || element.getClassLoader() != Boundary.class.getClassLoader()) {
+            return false;
+        }
+        String internal = element.getName().replace('.', '/');
+        if (ClassResources.onAppClassLoader(mods, internal + ".class")) return false;
+        sign(DIFFERS, "a lookup of " + internal + " on a non-mod class loader");
+        return true;
+    }
+
+    private static boolean underModLoader(ClassLoader loader, decaf.rt.ModClassLoader mods) {
+        for (ClassLoader cur = loader; cur != null; cur = cur.getParent()) {
+            if (cur == mods) return true;
+        }
+        return false;
+    }
+
+    /**
+     * A resource lookup was answered by the host's model, not by {@link ClassResources}: a plugin
+     * window's request without an exact answer. The mod may go another way than in the real
+     * launch. The call is counted where it is answered.
+     */
+    static void unexact(String path) {
+        sign(DIFFERS, "a lookup of the resource " + path + ", answered by the host");
+    }
+
+    /**
+     * {@code mods} is not a Fabric launch's loader, so nothing here knows its class path. A null,
+     * an empty or a listed answer, or a system loader's, is counted.
+     */
+    static void unknownClassPath(ClassLoader loader, String owner, String name, String desc, String path,
+            Object answer, int size) {
+        if (path == null || !(loader instanceof decaf.rt.ModClassLoader)) return;
+        if (answer != null && size != 0 && !name.equals("getResources")
+                && !name.startsWith("getSystemResource")) {
+            return;
+        }
+        sign(DIFFERS, "a lookup of the resource " + path + ", on a class path that is not known");
+        Boundary.countInert(owner, name, desc);
     }
 
     /** {@link #named} for each class a method or field descriptor names. */

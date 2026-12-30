@@ -1314,8 +1314,20 @@ registers is seen. Decaf has no real game class, so for a game target it does no
 
 Knot hands every class it defines to its transformer, and a mod can replace that one: it reads
 Knot's loader by reflection. Decaf's loader has other members, so such a read is counted and ends the
-wait like a use of the game ("The mod loader's class", above). So does a lookup of a class that
-the server's own libraries have and Decaf's class path lacks: the mod goes on another way there.
+wait like a use of the game ("The mod loader's class", above).
+
+So does a lookup that finds no class, unless the declared launch provably lacks it too: the mod
+goes on another way there. `RealLoads.java` asks `ClassResources.holders`, the one judge of which
+sources of the launch may hold a name
+([sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for)). A name that a jar surely has
+(a mod's, a server library's, the JDK's, the game's) is counted too. One that only may be there
+ends the wait; a miss of the mod loader is counted by the loader as every miss is. Without the
+proof that section describes, every name the mods and the JDK lack is one that may be there. A
+`getMessage` of a mod's own `ClassNotFoundException` subclass is its own code and is not called to
+read the name: the lookup is treated as unread.
+
+A resource request is judged by the same method where it is answered. It ends the wait when it is
+refused or left to the host.
 
 ### The end of the game's bootstrap
 

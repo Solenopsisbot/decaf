@@ -3517,7 +3517,9 @@ public class Side {
     let changed = launch(&changed, "server", &[without_filter]);
     assert_eq!(changed["verdict"], "ran-clean", "{changed}");
 
-    // Side filtering only applies when no mod jar carries the class.
+    // Real Fabric's dedicated server has no `net/minecraft/client/Minecraft`, so it defines the
+    // mod's own class. Decaf's parent-first loader would define the combined client shim from
+    // `shims.jar` instead, so `refuse_shadowed_mods` refuses the launch at resolve.
     let supplied = work.0.join("supplied.jar");
     let app = "net/minecraft/client/Minecraft.class";
     fs::write(
@@ -3529,7 +3531,14 @@ public class Side {
     )
     .unwrap();
     let supplied = launch(&inputs, "server", &[supplied]);
-    assert_eq!(supplied["verdict"], "ran-clean", "{supplied}");
+    assert_eq!(supplied["verdict"], "refused", "{supplied}");
+    assert_eq!(supplied["stage"], "resolve", "{supplied}");
+    assert!(
+        supplied["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("both hold net/minecraft/client/Minecraft")),
+        "{supplied}"
+    );
 }
 
 /// Compile against just the 5.0.4 declarations. The game libraries are absent

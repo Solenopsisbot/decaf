@@ -351,6 +351,39 @@ fn verify_tmpdir(
     Ok(())
 }
 
+/// The JVM's class path: what `--cp` gave, then the declared launch's parent-first libraries.
+fn class_path_entries(args: &Args) -> Vec<PathBuf> {
+    let libraries = args.fabric_config.server_libraries.iter();
+    std::env::split_paths(&args.cp)
+        .chain(libraries.flat_map(|l| l.class_path().map(std::path::Path::to_owned)))
+        .collect()
+}
+
+/// Refuse a launch whose class path would answer otherwise than the real one: a mod's own copy of
+/// a class it defines, or a server jar whose game is not the one the shims were made from.
+fn check_class_path(
+    args: &Args,
+    mods: &[String],
+    game_jar: Option<&str>,
+    facts: &Result<facts::Facts, String>,
+) -> Result<(), String> {
+    // A facts file that cannot be read fails the launch below, with its own reason.
+    let Ok(facts) = facts else {
+        return Ok(());
+    };
+    if let (Some(libraries), Some(pinned)) = (&args.fabric_config.server_libraries, game_jar)
+        && libraries.game_sha256 != pinned
+    {
+        return Err(format!(
+            "--fabric-server-jar: its game jar is {}, and the shim surface was made from {pinned}",
+            libraries.game_sha256
+        ));
+    }
+    crate::server_libraries::refuse_shadowed_mods(&class_path_entries(args), mods, |name| {
+        facts.contains_class(name)
+    })
+}
+
 pub(crate) fn run<'vm>(
     args: &Args,
     owner: &'vm mut Option<Vm>,
@@ -390,9 +423,13 @@ pub(crate) fn run<'vm>(
         (selection, None)
     } else {
         let rss_before_vm = rss();
+        let class_path = std::env::join_paths(class_path_entries(args))
+            .ok()
+            .and_then(|cp| cp.into_string().ok())
+            .ok_or("the launch's class path cannot be written")?;
         let (vm, create_ms) = super::create_fabric_vm(
             owner,
-            &args.cp,
+            &class_path,
             game_overlay,
             args.fabric_config.declared_tmpdir,
         )?;
@@ -464,6 +501,8 @@ pub(crate) fn run<'vm>(
                 )
             })
             .and_then(|(jar, host, plan)| {
+                check_class_path(args, &plan.paths, game_jar, &facts)
+                    .map_err(|e| fabric::Refusal::at("resolve", e))?;
                 let bootstrap = if args.facts_json {
                     Some(fabric::refuse_changed_jar(|| {
                         Ok(json!({"stage": "bootstrap_mixins", "failures": plan.bootstrap_failures,

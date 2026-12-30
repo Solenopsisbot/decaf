@@ -85,6 +85,12 @@ pub struct Plan {
     /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
+    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the SHA-256 of
+    /// the server jar they came from. None without `--fabric-server-jar`.
+    server_libraries: Option<(Vec<String>, String)>,
+    /// How many of `source_paths`' pairs come before Loader's own nested MixinExtras in Knot's
+    /// order, which sorts it among the mods by its id (`FabricSources.loaderModAt`).
+    loader_mod_at: i32,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -266,6 +272,8 @@ impl Plan {
             paths: self.paths.to_vec(),
             jar_owner_mods: self.jar_owner_mods.to_vec(),
             source_paths: self.source_paths.to_vec(),
+            server_libraries: self.server_libraries.clone(),
+            loader_mod_at: self.loader_mod_at,
             entries: self
                 .entries
                 .iter()
@@ -437,6 +445,29 @@ impl Plan {
             ),
             None => JObject::null(),
         };
+        let libraries = match &self.server_libraries {
+            Some((jars, _)) => JObject::from(crate::jstrings(env, jars)?),
+            None => JObject::null(),
+        };
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "serverLibraries",
+            "([Ljava/lang/String;)V",
+            &[JValue::Object(&libraries)],
+        )
+        .map_err(|_| crate::java_error(env))?;
+        // Whether the names Decaf keeps of the reference launch are those of this launch's jars.
+        let proven = crate::loader::launch_classpath::proves(
+            self.server_libraries.as_ref().map(|(_, sha)| sha.as_str()),
+            &jvm_class_path(env)?,
+        );
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "launchNamesProven",
+            "(Z)V",
+            &[JValue::Bool(u8::from(proven))],
+        )
+        .map_err(|_| crate::java_error(env))?;
         let (launch, view) = match &self.install_view {
             Some((launch, view)) => (
                 JObject::from(crate::jstrings(env, launch)?),
@@ -447,6 +478,13 @@ impl Plan {
             ),
             None => (JObject::null(), JObject::null()),
         };
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "loaderModAt",
+            "(I)V",
+            &[JValue::Int(self.loader_mod_at)],
+        )
+        .map_err(|_| crate::java_error(env))?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
@@ -1128,6 +1166,26 @@ pub fn side(kind: &str) -> &'static str {
     if stages(kind).0 { "CLIENT" } else { "SERVER" }
 }
 
+/// The class path the running JVM loads from: the one `--cp` gave it.
+fn jvm_class_path(env: &mut JNIEnv<'_>) -> Result<String, String> {
+    let name = env
+        .new_string("java.class.path")
+        .map_err(|_| crate::java_error(env))?;
+    let value = env
+        .call_static_method(
+            "java/lang/System",
+            "getProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&name)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    let value = jni::objects::JString::from(value);
+    env.get_string(&value)
+        .map(String::from)
+        .map_err(|_| crate::java_error(env))
+}
+
 /// Prepare one launch of `paths` from the real loader's `selection` of them
 /// (`loader::real::select_in_vm` or `select_in_process`, for the same paths and [`side`]).
 ///
@@ -1287,6 +1345,18 @@ fn fabric_semantic_friendly(text: &str) -> Option<String> {
         friendly.push_str(build);
     }
     Some(friendly)
+}
+
+/// How many of the mods `ids` come before Loader's own nested MixinExtras in Knot's order:
+/// `ModResolver` sorts every selected mod by its id, nested ones and that one alike, and
+/// `fabric.debug.loadLate` (`late`) then moves its ids to the end in its own order.
+fn mods_before_loader_mod<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    late: Option<&BTreeMap<&str, usize>>,
+) -> i32 {
+    let rank = |id: &str| late.and_then(|late| late.get(id).copied());
+    let loader_mod = (rank("mixinextras"), "mixinextras");
+    ids.filter(|id| (rank(id), *id) < loader_mod).count() as i32
 }
 
 /// Fabric Loader 0.20.1's built-in mods: their metadata is `BuiltinModMetadata` (in a
@@ -1680,6 +1750,12 @@ fn resolve(
             }
         }
     }
+    let loader_mod_at = mods_before_loader_mod(
+        providers
+            .iter()
+            .map(|jar| jar.fabric_id.as_deref().unwrap_or_default()),
+        late.as_ref(),
+    );
     config.configure_plugins(providers.iter_mut());
     let primary = &providers[0];
     let nodes = providers
@@ -1705,6 +1781,18 @@ fn resolve(
             ]
         })
         .collect();
+    let server_libraries = match &config.server_libraries {
+        Some(libraries) => Some((
+            libraries
+                .mod_jars()
+                .map_err(|e| Refusal::at("resolve", e))?
+                .into_iter()
+                .flat_map(|(jar, shown)| [jar, shown])
+                .collect(),
+            libraries.server_sha256.clone(),
+        )),
+        None => None,
+    };
     // The plan orders the load decisions (dependencies first). Fabric has already checked the
     // set's dependencies, so only an id or alias two selected mods share is an error here.
     let graph = dependencies::plan(
@@ -1851,6 +1939,11 @@ fn resolve(
     let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
+    // The bundled server unpacks its libraries and its game jar there, and the model holds
+    // neither.
+    if config.server_libraries.is_some() {
+        host.mark_presented_paths_unknown(["/horizon/game/libraries", "/horizon/game/versions"]);
+    }
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The default language of the same game, unless a mod's jar may change what it was read from.
     if client_game_names && let Some(input) = &config.client_version {
@@ -2105,6 +2198,8 @@ fn resolve(
             paths: urls,
             jar_owner_mods,
             source_paths,
+            server_libraries,
+            loader_mod_at,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),
@@ -3427,6 +3522,29 @@ mod tests {
     /// with Fabric's own message when it does not. Each answer below is the real loader's
     /// (checked with `RealResolver` on 2026-12-09); where Fabric accepts a range Decaf's weave
     /// check cannot read exactly (`["x", ">=0.5.0"]`), Decaf refuses at resolve.
+    /// Seen in runs of Loader 0.20.1: `mmm_top` comes after `mixinextras`, `bbb_inner` before,
+    /// and `loadLate` moves either, `mixinextras` itself included.
+    #[test]
+    fn the_loaders_nested_mod_takes_its_place_by_id() {
+        let ids = [
+            "bbb_inner",
+            "ccc_outer",
+            "mmm_top",
+            "yyy_inner",
+            "zzz_outer",
+        ];
+        let before = |late: Option<&str>| {
+            let late = late.map(horizon_native_java::fabric_load_late_rank);
+            mods_before_loader_mod(ids.into_iter(), late.as_ref())
+        };
+        assert_eq!(before(None), 2);
+        assert_eq!(before(Some("mixinextras")), 5);
+        assert_eq!(before(Some("bbb_inner")), 1);
+        assert_eq!(before(Some("mmm_top,bbb_inner")), 1);
+        assert_eq!(before(Some("mmm_top,mixinextras")), 5);
+        assert_eq!(before(Some("mixinextras,mmm_top")), 4);
+    }
+
     #[test]
     fn the_loaders_nested_mixinextras_answers_a_dependency_it_satisfies() {
         let dir = Archives::new().unwrap();

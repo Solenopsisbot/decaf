@@ -1117,6 +1117,18 @@ public class FabricClassLoader extends ModClassLoader {
         return transferClass(name) ? TransferApi.guard(owner, method, next) : next;
     }
 
+    private boolean namesProven;
+
+    void launchNamesProven(boolean proven) {
+        namesProven = proven;
+    }
+
+    @Override
+    public ReferenceSide referenceSide() {
+        if (!namesProven) return ReferenceSide.UNKNOWN;
+        return serverMaps ? ReferenceSide.SERVER : clientMods ? ReferenceSide.CLIENT : ReferenceSide.UNKNOWN;
+    }
+
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
     @Override
     public java.util.Enumeration<URL> getResources(String name) throws IOException {
@@ -1190,7 +1202,7 @@ public class FabricClassLoader extends ModClassLoader {
         try {
             type = select(name, resolve);
         } catch (ClassNotFoundException absent) {
-            decaf.rt.sandbox.RealLoads.absent(name.replace('.', '/'), client);
+            decaf.rt.sandbox.RealLoads.absent(this, name.replace('.', '/'));
             throw absent;
         }
         if (type.getClassLoader() != this && isShim(name.replace('.', '/'))) {

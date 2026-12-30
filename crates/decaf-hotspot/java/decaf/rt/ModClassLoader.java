@@ -400,6 +400,14 @@ public class ModClassLoader extends net.fabricmc.loader.impl.mrj.AbstractSecureC
 
     public final FabricSources fabricSources() { return fabricSources; }
 
+    /**
+     * Which reference launch's class path Decaf keeps the names of ({@code launch_classpath.rs}):
+     * the pinned Fabric surface's server or client, with its jars, or neither.
+     */
+    public enum ReferenceSide { SERVER, CLIENT, UNKNOWN }
+
+    public ReferenceSide referenceSide() { return ReferenceSide.UNKNOWN; }
+
     static URL[] urls(String[] jars) throws IOException {
         URL[] out = new URL[jars.length];
         for (int i = 0; i < jars.length; i++) out[i] = Path.of(jars[i]).toUri().toURL();
@@ -433,6 +441,29 @@ public class ModClassLoader extends net.fabricmc.loader.impl.mrj.AbstractSecureC
     /** Binary names this loader was asked for and no path supplies, in lookup order. */
     private final List<String> missing = new ArrayList<>();
 
+    private static final class ThreadMiss {
+        long count;
+        String last;
+    }
+
+    /** Per-thread count and last internal name recorded by {@link #loadClass} on a miss. */
+    private final ThreadLocal<ThreadMiss> threadMiss = ThreadLocal.withInitial(ThreadMiss::new);
+
+    public long threadMissingLoads() {
+        return threadMiss.get().count;
+    }
+
+    public boolean recordedMissingLoad(long before, String internal) {
+        ThreadMiss miss = threadMiss.get();
+        return miss.count != before && internal.equals(miss.last);
+    }
+
+    private void recordThreadMiss(String binaryName) {
+        ThreadMiss miss = threadMiss.get();
+        miss.count++;
+        miss.last = binaryName.replace('.', '/');
+    }
+
     /**
      * Every lookup this loader fails: a mod class, the JVM resolving a reference or
      * reflective code asking, for a name this loader's URLs or its parent would supply.
@@ -456,11 +487,17 @@ public class ModClassLoader extends net.fabricmc.loader.impl.mrj.AbstractSecureC
             // the window immediately so Decisions.window taints the plugin before Counted.decided.
             if (!absentOnSide(name) && decaf.rt.sandbox.PluginCalls.inWindow()
                     && decaf.rt.sandbox.Boundary.countMissingPluginLoad(name)) {
+                recordThreadMiss(name);
                 throw e;
             }
+            boolean recorded = false;
             synchronized (missing) {
-                if (missing.size() < 65_536) missing.add(name);
+                if (missing.size() < 65_536) {
+                    missing.add(name);
+                    recorded = true;
+                }
             }
+            if (recorded) recordThreadMiss(name);
             throw e;
         } finally {
             Scale.end(phase);

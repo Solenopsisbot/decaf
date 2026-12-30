@@ -12,7 +12,7 @@ or its nested jars. It uses the same `StdHost` count table and virtual filesyste
 | URLs, connections and DNS | `host_url.rs` models `URI.toURL` and basic URL observations. Opening a URL is counted. DNS and socket operations fall back to unknown calls. | `URI.toURL` uses the host's URL model and a handler with no network access. Connection operations and DNS count, including calls naming an inherited `URLConnection` member through a mod subclass, except in a process without a network (below). The no-arg `Socket` constructor can create an unbound object. In a process without a network `new ServerSocket(0)` binds a real port (see "Ephemeral ports"). Other constructors that can connect or bind are refused. A `jar:` connection over a selected mod archive answers its manifest (fabric.md). |
 | HTTP | `http_client.rs` models request and client builders and client options. Requests and transfers such as `send` and `sendAsync` are separate. Transfer calls and unmodelled body factories count. | Request builders run on the JDK. The client builder makes an inert client with the modeled defaults and options. Transfers count without starting a selector thread. |
 | Files | `invoke_io`, `host_path.rs`, `file_attributes.rs`, `files_copy.rs`, `files_move.rs` and `open_options.rs` model a persistent virtual filesystem. Relative paths use `/horizon/game`, and the config directory is `/horizon/game/config`. An outside path never names a real host file. Some outside observations count, such as reading an unseeded absolute path outside `/horizon`. | The interpreter answers whole-file text, line and byte reads, whole-file writes, common UTF-8 buffered readers and writers, directory listing, basic stats, creation and deletion, absolute and real paths, and common `File` methods. Byte and option arrays for writers are built in the interpreter so its open-option validation and VFS bounds apply. The bridge materializes loader config paths as Java `Path` values. `FileOutputStream`, `FileInputStream`, `FileWriter`, `FileReader`, `Files.newOutputStream` and `Files.newInputStream` are answered by the session's own stream model (see "File streams"). Unsupported file operations count or are refused before a provider is called. |
-| Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | Resource lookups source their names and bytes from `StdHost`, except a class file: `getResourceAsStream` opens a mod's own as its jar has it (`FabricSources.bytes`). Resource URLs use an inert handler. Direct reads of `System.out` and `System.err` reach the host console sink. |
+| Resources and console | `StdHost` exposes explicitly seeded resources and byte streams. The host captures console writes in memory. | On a Fabric launch a mod's `getResource`, `getResourceAsStream` and `getResources` answer as Knot does or are counted ("Resources a mod asks its loader for"). Elsewhere resource lookups source their names and bytes from `StdHost`. Direct reads of `System.out` and `System.err` reach the host console sink. |
 | Processes | `ProcessBuilder.start` is counted. `Runtime.exec` ends with `MissingMethod` before starting a process. | An inert `ProcessBuilder` can be constructed. Starting a process counts and answers null. Direct `Runtime.exec` is refused. |
 | Exit, halt and runtime queries | `System.exit` counts and returns void. `Runtime.halt` ends with `MissingMethod`. The `Runtime` host model treats shutdown-hook registration as a no-op, answers `availableProcessors`, and counts `freeMemory`/`totalMemory`/`maxMemory` (no Java heap). | Exit counts and returns, halt is refused, and shutdown-hook and other modeled `Runtime` calls use `StdHost`. `Runtime.maxMemory()` answers the recorded heap limit on a declared launch and is counted on any other; `freeMemory()` and `totalMemory()` remain counted (GC timing and Decaf's own allocations). |
 | Environment and properties | `System.getenv` exposes the seeded environment, with an immutable map for the no-arg call. Properties come from the host or the live modeled `Properties` object. | Both environment accessors and property lookups use a per-launch overlay seeded from `StdHost` (see "System properties"). Mod-owned writes via `System.setProperty`, `System.clearProperty`, `System.setProperties(null)` (when untainted), and the live `System.getProperties()` object are visible to `System.getProperty`, `Boolean.getBoolean`, `Integer.getInteger`, and `Long.getLong` within the same launch without touching Decaf's own `java.lang.System.props`. Writes to reserved JDK/library/game/Decaf keys and non-null `System.setProperties(custom)` stay counted and taint affected reads. |
@@ -1695,6 +1695,11 @@ fastutil has file IO in `it.unimi.dsi.fastutil.io` and parallel sorts on the For
 absolute-address `*FromAddress` methods (refused). Guava's `cache` takes executors (`CacheLoader.asyncReloading`,
 `RemovalListeners.asynchronous`), and `collect` has Java-serialization members.
 
+The server's libraries with other than parent-first names (`oshi`, JNA, jopt-simple, lz4) are not
+on the parent class path. `--fabric-server-jar` puts them on the mod loader
+([fabric.md](fabric.md#the-servers-libraries)), where the rules for mod code apply to them, not the
+families above.
+
 A name is only a library while the parent defines it. A mod that bundles its own copy of a non-parent-first package
 (night-config or Jackson on Fabric) runs that copy as rewritten mod code: `ModClassLoader` registers
 `definesItself` through `Rewrite.localClasses`. Only one mod loader per JVM is supported, which is all Decaf runs.
@@ -2013,7 +2018,7 @@ Decaf models a **stock Fabric 0.20.1 dedicated-server launch**: `java -jar fabri
 1. **"Unset" means unset at the moment mods run**, not at JVM start: anything the launcher, Knot, MC, or libraries set before or lazily during mod init (`fabric.gameJarPath*`, `user.timezone`, `jna.loaded`, `jnidispatch.path`, `jna.platform.library.path`, `org.apache.logging.log4j.assignedSequences`) stays counted.
 2. **Fixed-value keys answer their value or stay counted; they never answer `null`:** `user.dir` (`"/horizon/game"`), `file.encoding` (`"UTF-8"`) and `log4j2.formatMsgNoLookups` (`"true"`) answer their exact fixed value on direct reads; `mixin.service`, `mixin.bootstrapService` (which name Knot classes Decaf does not run), `jdk.debug`, `sun.java.launcher`, and `java.awt.headless` stay counted.
 3. **Host-dependent JVM keys never flip to `null` as a group:** `(b2)` uses an explicit allow-list (`fabric.*` minus `fabric.gameJarPath*`, `fabric-api.*`, `fabricloader.*`, `mixin.*` minus `mixin.service`/`mixin.bootstrapService`, `org.spongepowered.*`, `max.bg.threads`, `bundlerMainClass`), never broad JDK/host/third-party library prefixes (`java.*`, `jdk.*`, `sun.*`, `user.*`, `minecraft.*`, etc.).
-4. **Per-side scoping:** the `(b1)`/`(b2)` tables are a **Fabric dedicated server's**. `Entrypoints.open` selects them only for a `SERVER` launch (`SystemProperties.useLaunchModel("fabric-server")`); a Fabric client launch (`--kind fabric-client`, `main-client`) and a NeoForge launch (`loader/neoforge.rs` after `Driver.open`) count every unspecified `(b1)`/`(b2)` key, because their launchers pass their own `-D`s (the vanilla launcher's Fabric profile sets `FabricMcEmu`; the working directory is the launcher's) and FML is not Fabric's launcher. A production or play client may declare that directory with `--fabric-client-game-cwd`. Only a direct `System.getProperty("user.dir")` then answers `"/horizon/game"`, while the key stays launch-counted for writes, `getProperties()` and library reads (`fabric.md`). `reset()` restores the default, the server model, which plain-jar `Driver.open` runs keep. On a NeoForge launch the keys FML's server args file passes (`libraryDirectory`, `ignoreList`, `mergeModules`, `legacyClassPath`, `legacyClassPath.file`, and `fml.*`, `neoforge.*`, `forge.*`, `cpw.*`) count too (`NEOFORGE_COUNTED_EXACT`/`_PREFIXES`); before calls-r4 they fell to `(c)` and answered a clean `null` that a real FML server never gives. Keys that differ between client and server on every launch (`java.awt.headless`, `minecraft.launcher.*`, `jna.tmpdir`, `org.lwjgl.*`, `io.netty.native.workdir`, `log4j.configurationFile`) are `(b3)` on both sides. The optional `--fabric-production-client` input for `run --kind fabric-client` specifies that `fabric.development` and `fabric.client.gametest` are absent. Both follow the protected unset rules, including taint after a counted write. The report lists these keys in `fabric_client_unset`.
+4. **Per-side scoping:** the `(b1)`/`(b2)` tables are a **Fabric dedicated server's**. `Entrypoints.open` selects them only for a `SERVER` launch (`SystemProperties.useLaunchModel("fabric-server")`); a Fabric client launch (`--kind fabric-client`, `main-client`) and a NeoForge launch (`loader/neoforge.rs` after `Driver.open`) count every unspecified `(b1)`/`(b2)` key, because their launchers pass their own `-D`s (the vanilla launcher's Fabric profile sets `FabricMcEmu`; the working directory is the launcher's) and FML is not Fabric's launcher. A production or play client may declare that directory with `--fabric-client-game-cwd`. Only a direct `System.getProperty("user.dir")` then answers `"/horizon/game"`, while the key stays launch-counted for writes, `getProperties()` and library reads (`fabric.md`). `reset()` restores the default, the server model, which plain-jar `Driver.open` runs keep. On a NeoForge launch the keys FML's server args file passes (`libraryDirectory`, `ignoreList`, `mergeModules`, `legacyClassPath`, `legacyClassPath.file`, and `fml.*`, `neoforge.*`, `forge.*`, `cpw.*`) count too (`NEOFORGE_COUNTED_EXACT`/`_PREFIXES`); before calls-r4 they fell to `(c)` and answered a clean `null` that a real FML server never gives. Keys that differ between client and server on every launch (`java.awt.headless`, `minecraft.launcher.*`, `jna.tmpdir`, `org.lwjgl.*`, `io.netty.native.workdir`, `log4j.configurationFile`) are `(b3)` on both sides. The optional `--fabric-production-client` input for `run --kind fabric-client` specifies that `fabric.development` and `fabric.client.gametest` are absent. Both follow the protected unset rules, including taint after a counted write. The report lists these keys in `fabric_client_unset`. The play client (`--fabric-play-client`) also launches without `max.bg.threads` (`Util#getMaxThreads` reads it, and the version's JVM arguments do not set it). A mod may write it, so there it is an ordinary table entry: the first read answers `null`, a write is applied, and a later read answers what was written. The report lists it in `fabric_client_unset`.
 5. **`null` comes strictly from the model, never from Decaf's host JVM properties:** direct reads and `overlay_property` never consult Decaf's host `System.props` for `(b2)` or uninitialized `(c)` keys, and `canLibraryRead` counts any `(c)` key that already existed on Decaf's host JVM before this launch wrote it.
 
 Every system property key in `decaf.rt.sandbox.SystemProperties` is classified from bytecode audits of stock HotSpot JDK 25, `fabric-loader-0.20.1.jar` (770 classes), `sponge-mixin-0.17.5+mixin.0.8.7.jar` (1,034 classes), `server-26.3.jar` (7,762 classes), `fabric-api-0.168.0+26.3.jar` (47 nested jars), and all 39 MC 26.3 dedicated-server library jars:
@@ -2360,6 +2365,119 @@ Biomes O' Plenty reads `config/biomesoplenty/biome_toggles.json` with it. The wh
 - **Unknown file, a directory, or a file another stream holds:** counted as the `Files` read it is, and refused, since a `String` has no placeholder. A read changes nothing, so other declared files stay known.
 
 Still counted under its own name: a `File` subclass, a null, a path the model can't hold, a commons-io that isn't the pinned jar, a mod's own copy, and every other `FileUtils` member, `write` and the charset overloads included. Reflection counts as `Method#invoke` (`commons_io_reads_a_known_file_from_the_model`, tests/mixin.rs).
+
+## Resources a mod asks its loader for
+
+`getResource`, `getResourceAsStream` and `getResources`, of a mod's class loader, of a `Class`
+and of the application class loader (`getSystemResource*`), on a Fabric launch
+(`sandbox/ClassResources.java`). These once answered null, or an empty enumeration, for every
+name no mod jar held, so a mod that asked for a JDK, library or game class took a branch real
+Fabric never takes, with nothing counted.
+
+**What Knot does** (Loader 0.20.1, read with `javap` and seen in runs with the 26.3 server).
+`KnotClassLoader` asks a `URLClassLoader` over its own class path first: the libraries Loader
+makes visible before the mods (Log4j, SLF4J, Mojang logging, authlib, Gson; their order among
+themselves changes from run to run), the mods, the server game jar, the other libraries. Only when
+that has nothing does it ask the application class loader: the JDK's modules, then the launcher's
+jars (Loader, ASM, Mixin). `getResources` lists its own copies, or else the parent's. A class under
+a Mixin still answers with the jar's entry, not the transformed bytes. A directory entry of a jar
+gives a URL and an empty stream.
+
+The mods are every selected one, nested ones too, sorted by mod id, with the
+`fabric.debug.loadLate` ids moved to the end. Loader's own nested MixinExtras is one of them, at
+the place of the id `mixinextras`. A nested jar sorts by its own id, not beside its parent.
+
+**What Decaf has** is the other mods' jars and the same JDK. It has the names, never the bytes, of
+everything else: `data/launch-26.3-classpath.txt`, written by `tools/launch_classpath.py` from
+jars whose digests the server bundle and the client manifest pin, and from Loader's nested jar,
+and read by `loader/launch_classpath.rs`. The game's own entries and MixinExtras's are kept
+exactly, the libraries' by directory, so the index says "maybe" too often rather than "no"
+wrongly. The client's part lists Linux libraries, so on another system a client's names are all
+"maybe". The JDK is asked for every name the other jars do not decide, also outside the packages
+of its modules.
+
+**One judge.** `ClassResources.holders` says which sources of the declared launch may hold a
+name: the mod loader's copies (the mods', and with `--fabric-server-jar` the server libraries'),
+the JDK's, and the jars Decaf lacks, from the index. Every rule that asks goes through it: these
+resource methods, and `RealLoads`' class lookups, whose answer decides what ends the file hold.
+
+**The rule.** A name is absent, answered null, an empty enumeration or `ClassNotFoundException`
+with nothing counted, only where a proof covering the whole declared class path says so. A name
+that a source Decaf has holds, and that Knot's order gives to it, is answered. Anything else is
+counted.
+
+The proof is the index, and it covers this launch only where:
+
+- the shim surface is the pinned one (its server or client game jar is the index's);
+- the first jar of the JVM's class path that holds Mixin has the digest the index header gives
+  (`app sponge-mixin`). Loader and ASM are pinned at resolve (`DECAF_FABRIC_RESOLVER_CP`); the
+  copies of them on the JVM's class path are not read again;
+- a server jar given with `--fabric-server-jar` has the header's `server.jar` digest, which pins
+  its libraries.
+
+Otherwise (another shim surface, another Mixin, another server jar) nothing is absent: a mod's own
+entry is still served, unless a jar of the indexed launches may come before it, and every other
+request is counted, `getResources` too, since another jar may hold a copy.
+
+| The name is | Answer |
+|---|---|
+| maybe in a library that is before the mods | counted |
+| in a mod's jar | that jar's entry, from the first mod in the order above; `getResources` lists all, and also needs that no jar Decaf lacks may have it |
+| in MixinExtras, and in no mod's jar before its place | surely there: a placeholder that refuses every use (a URL has none, so `getResource` refuses) |
+| in two mods' jars, where one selected jar's `Class-Path` names another | the order is not the ids': surely there, and `getResources` counted |
+| in the server game jar, and no mod's (a server library's copy loses to it) | surely there |
+| maybe in another library, the client's jars or the launcher's | counted |
+| in a server library Decaf has (with `--fabric-server-jar`), and in no mod's jar | that library's entry |
+| a JDK module's | the JDK's own URL and stream |
+| in no jar of the launch, proven | null, or an empty enumeration |
+
+The module set is this JVM's. Where `JDK_JAVA_OPTIONS`, which `java` reads and an embedded JVM
+does not, names a module option, `-Xbootclasspath`, or an argument file, or where
+`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `DECAF_JVM_OPTS` names `-Xbootclasspath`, a JDK answer is
+counted instead. A `Class` of a JDK module asks that module, under its encapsulation rules, and
+`Class#getResource(null)` throws the JDK's own exception.
+
+A stream over a mod's entry is the JDK's own jar stream, as Knot's is, so `markSupported`, `reset`
+and a read after `close` behave as there. A file that is not a class is read through the host
+first, so a jar changed on disk since resolve is still refused at the open. The audited library readers and `Files.copy` know the
+stream of a file that is not a class. No game, library or launcher byte is ever supplied, even
+where Decaf holds an identical jar.
+
+`getSystemResource*` asks the application class loader, which sees the JDK and the launch's
+`-cp`: on a server only Loader, ASM and Mixin, on a client also every library and the client jar.
+So a client's system lookup of a game or library name is counted, never null.
+
+Inside a Mixin config plugin window a request that would be counted is counted there and
+answered with the host's copy or null, as a game class was before: a window's count makes that
+plugin's decisions unknown and selection goes on. So a plugin, unlike other mod code, can still
+see a null that Fabric would not give; its decisions are not trusted. The request also ends the
+file hold.
+
+A lookup of a class that finds nothing asks `holders` too: any miss that is not proven absent
+(whether a jar surely has it or only may have it) ends the file hold and is counted once (mod
+loader misses via `ModClassLoader.missingLoads`, misses on any other loader via
+`RealLoads.failed`), and only a proven absence leaves the hold and counts nothing. The one
+exception is `Class.forName(name, initialize, null)` when `JDK_JAVA_OPTIONS` is unset: the
+bootstrap loader is the same here as in the real launch, so its `ClassNotFoundException` is
+neither signed nor counted. Conversely, a lookup through a non-mod `ClassLoader` (not inheriting
+from the mod loader, or `findSystemClass`) that resolves a class from Decaf's application class
+path is counted and refused when the reference launch's application class loader does not hold
+that class (such as server libraries on a dedicated server).
+
+`ServiceLoader.load` on a mod-defined service also asks `holders` for `META-INF/services/<service>`
+and counts when the launch is unproven or a jar Decaf lacks may hold a provider file (pinned
+`client.jar` has no `META-INF/services/` entries, verified against the jar).
+
+Counted still: `ClassLoader#resources` (a placeholder), reflective and method-handle calls of
+these methods, `URL#openStream`,
+`openConnection` and `equals` on an answered URL, a receiver that is not a Fabric mod loader, and
+the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and other launches keep
+the old host answer, but a null or empty one, a `getResources` list and a system lookup of theirs
+are counted and end the hold: nothing says what their class path holds. A `Class-Path` link to an unselected
+file in the game folder is not followed.
+`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) and
+`non_mod_loader_class_miss_counts_once_without_double_counting_mod_loader` (`tests/mixin.rs`) cover
+the table, the proof's conditions, `ServiceLoader`, non-mod loaders and the class lookups.
 
 ## Scope and remaining gaps
 

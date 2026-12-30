@@ -244,6 +244,8 @@ pub(crate) struct FabricConfig {
     pub client_game_cwd: bool,
     pub client_version: Option<ClientVersion>,
     pub install_view: Option<InstallView>,
+    /// `--fabric-server-jar`: the libraries the declared server launch has.
+    pub server_libraries: Option<crate::hotspot::server_libraries::ServerLibraries>,
 }
 
 impl FabricConfig {
@@ -256,6 +258,7 @@ impl FabricConfig {
             "fabric-api.datagen.output-dir",
             "fabric.client.gametest.testModResourcesPath",
             "fabric.client.gametest.disableJoinAsyncStackTraces",
+            "max.bg.threads",
         ];
         if !self.production_client {
             &[]
@@ -369,6 +372,7 @@ impl FabricConfig {
             && !self.client_game_cwd
             && self.client_version.is_none()
             && self.install_view.is_none()
+            && self.server_libraries.is_none()
     }
 
     /// Install once, before the first plugin. Normal snapshot and restore then
@@ -422,6 +426,9 @@ impl FabricConfig {
         if let Some(view) = &self.install_view {
             report["fabric_install_view"] =
                 json!({"sha256": format!("{:x}", Sha256::digest(view.bytes()))});
+        }
+        if let Some(libraries) = &self.server_libraries {
+            report["fabric_server_libraries"] = libraries.report();
         }
         if self.use_server_arguments {
             report["fabric_argument_policy"] = json!("resolver");
@@ -490,6 +497,10 @@ impl FabricConfig {
             // its one answer, or not. Its text changes with every log file in the game folder.
             if self.install_view.is_some() {
                 manifest = json!({"install_view": true, "config": manifest});
+            }
+            // What the mod loader and the class path hold besides the mods.
+            if let Some(libraries) = &self.server_libraries {
+                manifest = json!({"server_libraries_v1": libraries.key(), "config": manifest});
             }
             let manifest = if self.declared_tmpdir {
                 json!({"fabric_tmpdir": Self::tmpdir_inputs(), "config": manifest,

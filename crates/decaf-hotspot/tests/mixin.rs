@@ -51,6 +51,58 @@ fn jar(metadata: Value, files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+/// A bundled server jar as `--fabric-server-jar` reads it: `library`'s sources as its one library,
+/// and a game jar with an empty entry of each name in `game`.
+fn server_bundle(work: &Path, library: &[(&str, &str)], game: &[&str]) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let zipped = |files: &[(String, Vec<u8>)]| {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(name.as_str(), SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let (source, classes) = (work.join("library-src"), work.join("library"));
+    let sources: Vec<PathBuf> = library
+        .iter()
+        .map(|(name, text)| write(&source.join(name), text))
+        .collect();
+    javac(&[], &sources, &classes);
+    let compiled: Vec<(String, Vec<u8>)> = library
+        .iter()
+        .map(|(name, _)| {
+            let class = name.replace(".java", ".class");
+            let bytes = fs::read(classes.join(&class)).unwrap();
+            (class, bytes)
+        })
+        .collect();
+    let library = zipped(&compiled);
+    let game = zipped(
+        &game
+            .iter()
+            .map(|name| (name.to_string(), Vec::new()))
+            .collect::<Vec<_>>(),
+    );
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let server = zipped(&[
+        (
+            "META-INF/libraries.list".into(),
+            format!("{}\tt:stand-in:1\tt/stand-in.jar\n", sha(&library)).into_bytes(),
+        ),
+        ("META-INF/libraries/t/stand-in.jar".into(), library),
+        (
+            "META-INF/versions.list".into(),
+            format!("{}\t26.3\tg/game.jar\n", sha(&game)).into_bytes(),
+        ),
+        ("META-INF/versions/g/game.jar".into(), game),
+    ]);
+    let file = work.join("server.jar");
+    fs::write(&file, server).unwrap();
+    file
+}
+
 fn write(path: &Path, text: &str) -> PathBuf {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -6231,7 +6283,8 @@ public class Main {
                     "fabric-api.datagen",
                     "fabric-api.datagen.output-dir",
                     "fabric.client.gametest.testModResourcesPath",
-                    "fabric.client.gametest.disableJoinAsyncStackTraces"
+                    "fabric.client.gametest.disableJoinAsyncStackTraces",
+                    "max.bg.threads"
                 ])
             );
             assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
@@ -6275,6 +6328,87 @@ public class Main {
         output.contains("requires fabric-api.datagen to be absent"),
         "{output}"
     );
+}
+
+/// A config plugin that sizes the game's worker pool: it reads `max.bg.threads`, which a play
+/// client launches without, then writes it. The play client answers both, so selection counts
+/// nothing and the files are still known. The other client profile does not specify the key, and
+/// a write of a key the launch specifies is still refused.
+#[test]
+fn play_client_worker_pool_size_is_read_and_written() {
+    let work = work("play-threads");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for (flag, key, refused) in [
+        ("--fabric-play-client", "max.bg.threads", None),
+        (
+            "--fabric-play-client",
+            "fabric-api.datagen.output-dir",
+            Some("setProperty"),
+        ),
+        (
+            "--fabric-production-client",
+            "max.bg.threads",
+            Some("getProperty"),
+        ),
+    ] {
+        rt.compile(&[
+            (
+                "demo/Main.java",
+                r#"package demo;
+public class Main {
+    static boolean selected;
+    public static void run() {
+        if (!selected || !"3".equals(System.getProperty("max.bg.threads")))
+            throw new AssertionError("plugin did not set the pool size");
+    }
+}"#,
+            ),
+            (
+                "demo/Plug.java",
+                &plugin(
+                    &format!(
+                        r#"if (System.getProperty("max.bg.threads") != null)
+                    throw new AssertionError("max.bg.threads");
+                if (System.setProperty("{key}", "3") != null)
+                    throw new AssertionError("previous value");
+                Main.selected = true;"#
+                    ),
+                    "return true;",
+                ),
+            ),
+        ]);
+        let jar = rt.jar(
+            "threads.jar",
+            json!({"schemaVersion":1,"id":"threadprobe","version":"1","environment":"client",
+                "entrypoints":{"main":["demo.Main::run"]},
+                "mixins":[{"environment":"client","config":"probe.json"}]}),
+            &["demo/Main", "demo/Plug"],
+            vec![(
+                "probe.json",
+                br#"{"required":true,"package":"probe.mixin","plugin":"demo.Plug","mixins":[]}"#
+                    .to_vec(),
+            )],
+        );
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &[flag]);
+        assert_eq!(r["booted"], refused.is_none(), "{r}");
+        if let Some(call) = refused {
+            assert!(
+                r["fabric_boot"]["selection_failure"]
+                    .to_string()
+                    .contains(call),
+                "{r}"
+            );
+        } else {
+            assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+            assert_eq!(r["fabric_boot"]["after_open"]["root_unknown"], false, "{r}");
+        }
+    }
 }
 
 /// ClientGameTestMixinConfigPlugin tests presence, while Formations
@@ -15367,24 +15501,38 @@ fn the_real_graph_mixins_are_proven_until_another_jar_interferes() {
             with("class.jar", json!({}), vec![(TABLE, changed)]),
             "is another version",
         ),
-        (
-            "a library class the pinned code uses",
-            with(
-                "library.jar",
-                json!({}),
-                vec![(
-                    "com/google/common/collect/ImmutableMap.class",
-                    neutral.clone(),
-                )],
-            ),
-            "a mod supplies its own copy of a library class",
-        ),
     ];
     for (what, beside, why) in &cases {
         let (proven, lines) = gate(&[beside, &ferrite, &modernfix]);
         assert!(proven < alone, "{what}: {lines}");
         assert!(lines.contains(why), "{what}: {lines}");
     }
+    // A mod supplying its own copy of a non-logging library class (Guava) that sits on Decaf's
+    // parent class path: real Fabric's Knot adds Guava after mods (`unlockClassPath`), so real
+    // Fabric defines the mod's copy while Decaf's parent-first loader would define Guava's.
+    // `refuse_shadowed_mods` refuses the launch at resolve instead of running with the wrong class.
+    let library = with(
+        "library.jar",
+        json!({}),
+        vec![(
+            "com/google/common/collect/ImmutableMap.class",
+            neutral.clone(),
+        )],
+    );
+    let (refused, _, _) = rt.launch_output(
+        &cwd,
+        &[&library, &ferrite, &modernfix, &idle],
+        "idle",
+        &extra,
+    );
+    assert_eq!(refused["verdict"], "refused", "{refused}");
+    assert_eq!(refused["stage"], "resolve", "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("both hold com/google/common/collect/ImmutableMap")),
+        "{refused}"
+    );
     // A jar a manifest's `Class-Path` adds, which no list of the launch's jars has.
     let hidden = with("hidden.jar", json!({}), vec![]);
     let names_it = with(
@@ -15524,14 +15672,24 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
         ] {
             run(&mods, &extra, counted, false);
         }
-        // Same mod bytes. A different parent-first definition makes the
-        // proof ambiguous. Check both directions and reuse each settled row.
+        // Same mod bytes. Putting a conflicting copy of a mod-held `net/fabricmc/fabric/*` class
+        // (not a Fabric API stand-in) on the parent class path is refused at resolve: real Fabric's
+        // Knot searches mods before parent jars, whereas Decaf delegates `net.fabricmc.fabric.*`
+        // parent-first. The refusal must leave the warm cache entry for `&extra` intact.
         let changed = [extra[0].clone(), earlier];
-        for parent in [&extra[..], &changed[..], &extra[..]] {
-            for hit in [false, true] {
-                run(&[jar], parent, parent.len() == 2, hit);
-            }
+        for hit in [false, true] {
+            run(&[jar], &extra, false, hit);
         }
+        let (refused, _, _) = rt.launch_output(&cwd, &[jar], "main", &changed);
+        assert_eq!(refused["verdict"], "refused", "{refused}");
+        assert_eq!(refused["stage"], "resolve", "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(&format!("both hold {name}"))),
+            "{refused}"
+        );
+        run(&[jar], &extra, false, true);
     }
     // A parent-only ancestor is usable if the JVM can prove it safe.
     // This exercises P -> P with different bytes as well as absence.
@@ -15561,6 +15719,31 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
             // expected cache miss proves we followed the soft edge.
             run(&[&soft], parent, true, hit);
         }
+    }
+    // A Fabric API stand-in (`facts.txt`) is permitted by `refuse_shadowed_mods`, so a mod
+    // carrying its own (different, `<clinit>`-free) copy of one still exercises `Service.supplied`'s
+    // `"a mod supplies its own copy of a library class"` ambiguity check on a non-refused launch.
+    const SHIM_IFACE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentTarget";
+    rt.compile_with(
+        &[
+            (
+                "net/fabricmc/fabric/mixin/Probe.java",
+                r#"package net.fabricmc.fabric.mixin;
+                @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.level.block.Block.class)
+                public abstract class Probe implements net.fabricmc.fabric.api.attachment.v1.AttachmentTarget {}"#,
+            ),
+            (
+                "net/fabricmc/fabric/api/attachment/v1/AttachmentTarget.java",
+                "package net.fabricmc.fabric.api.attachment.v1; public interface AttachmentTarget { int MARKER = 1; }",
+            ),
+        ],
+        &extra,
+    );
+    let shim_mod = child("shim-iface.jar", rt.class(PROBE).1);
+    let shim_copy = copy("mod_shim", SHIM_IFACE, &rt.class(SHIM_IFACE).1, false);
+    for hit in [false, true] {
+        run(&[&shim_mod], &extra, false, hit);
+        run(&[&shim_mod, &shim_copy], &extra, true, hit);
     }
 }
 
@@ -21719,6 +21902,433 @@ public class Main {
 /// `postApply` runs at the load in real Fabric, whatever it does, so then neither is answered.
 /// The same holds from any other point on where the real launch runs code that this one cannot.
 /// `fabric_game_initialization` places the initializer between the two and changes nothing.
+/// A server library on the mod loader is held to the sandbox as a mod's code is: it reads no
+/// host file, starts no process and runs no native code, and a mod that asks gets a count or a
+/// refusal, never an answer of this process.
+#[test]
+fn a_server_library_reaches_nothing_a_mod_cannot() {
+    let work = work("server-library");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let server = server_bundle(
+        &work.0,
+        &[
+            (
+                "oshi/SystemInfo.java",
+                r#"package oshi;
+public class SystemInfo {
+    public static String cpu() throws Exception {
+        return java.nio.file.Files.readString(java.nio.file.Path.of("/proc/cpuinfo"));
+    }
+    public static long spawn() throws Exception { return new ProcessBuilder("true").start().pid(); }
+    public static void load() { System.loadLibrary("jnidispatch"); }
+}"#,
+            ),
+            (
+                "com/sun/jna/Native.java",
+                "package com.sun.jna; public class Native { public static native int sizeof(); }",
+            ),
+        ],
+        &[],
+    );
+    rt.compile_with(
+        &[(
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    interface Call { void run() throws Throwable; }
+    static void probe(Call call) {
+        try { call.run(); } catch (Throwable refused) {}
+    }
+    public static void run() {
+        // Each use of an answer.
+        probe(() -> oshi.SystemInfo.cpu().length());
+        probe(() -> oshi.SystemInfo.spawn());
+        probe(() -> oshi.SystemInfo.load());
+        probe(() -> com.sun.jna.Native.sizeof());
+    }
+}"#,
+        )],
+        &[work.0.join("library")],
+    );
+    let jar = rt.jar(
+        "library.jar",
+        json!({"schemaVersion":1,"id":"library","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "demo/Main$Call"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let (report, _, _) = rt.run_output_with(
+        &rt.work,
+        &[&jar],
+        "main",
+        &parent,
+        "",
+        &["--fabric-server-jar", server.to_str().unwrap()],
+        &[("DECAF_CACHE_DIR", &cache)],
+    );
+    let refusals = report["bridge_refusals"].to_string();
+    for refused in [
+        "java/nio/file/Files#readString",
+        "java/lang/ProcessBuilder#start",
+        "java/lang/System#loadLibrary",
+        "com/sun/jna/Native#native member",
+    ] {
+        assert!(refusals.contains(refused), "{refused}: {report}");
+    }
+    let counts = report["unknown_host_calls"].to_string();
+    for counted in [
+        "java/nio/file/Files#readString",
+        "java/lang/ProcessBuilder#start",
+    ] {
+        assert!(counts.contains(counted), "{report}");
+    }
+}
+
+/// A mod's loader throws its own subclass of `ClassNotFoundException`. The launch must not call
+/// the subclass's `getMessage`: Java 25 (Temurin 25.0.4.1+1) makes no such call for
+/// `Class.forName`, and Knot's launch has no code that would.
+#[test]
+fn a_mods_own_class_not_found_message_is_not_read() {
+    let work = work("own-not-found");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+public class Main {
+    static int calls;
+    static final class Counting extends ClassNotFoundException {
+        Counting(String name) { super(name); }
+        @Override public String getMessage() { calls++; return super.getMessage(); }
+    }
+    static final class Throwing extends ClassNotFoundException {
+        Throwing(String name) { super(name); }
+        @Override public String getMessage() { calls++; throw new IllegalStateException("mod code"); }
+    }
+    static final class Own extends ClassLoader {
+        Own() { super(Main.class.getClassLoader()); }
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (name.equals("probe.Counting")) throw new Counting(name);
+            if (name.equals("probe.Throwing")) throw new Throwing(name);
+            return super.loadClass(name, resolve);
+        }
+    }
+    static void load(String name, Class<?> thrown) {
+        try {
+            Class.forName(name, false, new Own());
+            throw new AssertionError("loaded " + name);
+        } catch (ClassNotFoundException expected) {
+            if (expected.getClass() != thrown) throw new AssertionError(expected.getClass().getName());
+        }
+    }
+    public static void run() {
+        load("probe.Counting", Counting.class);
+        load("probe.Throwing", Throwing.class);
+        if (calls != 0) throw new AssertionError("getMessage calls " + calls);
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "own.jar",
+        json!({"schemaVersion":1,"id":"own","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &[
+            "demo/Main",
+            "demo/Main$Counting",
+            "demo/Main$Throwing",
+            "demo/Main$Own",
+        ],
+        vec![],
+    );
+    let report = rt.launch(&[&jar], "main", true, "");
+    assert_eq!(
+        report["entrypoint_results"][0]["returned"], true,
+        "{report}"
+    );
+    assert_eq!(report["failed"], json!([]), "{report}");
+}
+
+/// Real Fabric's Knot adds every mod's jar before the server's libraries (all but the logging
+/// ones: `MinecraftGameProvider.unlockClassPath` comes after `FabricLoaderImpl.freeze`), so a
+/// mod's copy of a library class is the one defined. Decaf has a parent-first library on the JVM
+/// class path, which would win, so it refuses the launch instead.
+#[test]
+fn a_mods_copy_of_a_library_class_refuses_the_launch() {
+    let work = work("library-shadow");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let which = |value: &str| {
+        format!(
+            "package io.netty.handler.probe; public class Which {{ public static String V = \"{value}\"; }}"
+        )
+    };
+    let library = which("library");
+    let server = server_bundle(
+        &work.0,
+        &[("io/netty/handler/probe/Which.java", &library)],
+        &[],
+    );
+    rt.compile_with(
+        &[
+            ("io/netty/handler/probe/Which.java", &which("mod")),
+            (
+                "demo/Main.java",
+                r#"package demo;
+public class Main {
+    public static void run() {
+        if (!io.netty.handler.probe.Which.V.equals("mod"))
+            throw new AssertionError(io.netty.handler.probe.Which.V);
+    }
+}"#,
+            ),
+        ],
+        &[],
+    );
+    let jar = rt.jar(
+        "shadow.jar",
+        json!({"schemaVersion":1,"id":"shadow","version":"1",
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "io/netty/handler/probe/Which"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let (report, _, _) = rt.run_output_with(
+        &rt.work,
+        &[&jar],
+        "main",
+        &parent,
+        "",
+        &["--fabric-server-jar", server.to_str().unwrap()],
+        &[("DECAF_CACHE_DIR", &cache)],
+    );
+    assert_eq!(report["status"], "error", "{report}");
+    assert_eq!(report["stage"], "resolve", "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("both hold io/netty/handler/probe/Which"),
+        "{report}"
+    );
+}
+
+/// What a mod's resource lookups count on a launch nothing proves. A stand-in server jar is not
+/// the one the launch index was made from (`loader/launch_classpath.rs`), and these facts are not
+/// the pinned surface's, so no name is absent: the server jar gives its libraries and no proof,
+/// with it or without. Every name the mods lack and every list is counted. The proven launch,
+/// which answers null and short lists exactly, is `resource_requests_answer_as_knot_or_count`
+/// (`tests/fabric_roots.rs`). Until the index was the one source, the stand-in jar's own list
+/// proved names absent here; it cannot tell what the real launch's jar holds.
+#[test]
+fn lookups_the_declared_launch_answers_are_counted() {
+    let work = work("resource-counts");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let server = server_bundle(
+        &work.0,
+        &[(
+            "oshi/SystemInfo.java",
+            "package oshi; public class SystemInfo {}",
+        )],
+        &[
+            "shared.txt",
+            "META-INF/versions/21/net/minecraft/world/Versioned.class",
+        ],
+    );
+    // A refusal cannot be caught, so each lookup is an entrypoint of its own.
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.util.Collections;
+public class Main {
+    static final ClassLoader LOADER = Main.class.getClassLoader();
+    // The launcher's Mixin jar, a JDK module of the application loader, a multi-release copy in
+    // the game, and a name no jar has.
+    public static void mixin() { LOADER.getResource("org/spongepowered/asm/mixin/Mixin.class"); }
+    public static void javac() { LOADER.getResource("com/sun/tools/javac/Main.class"); }
+    public static void versioned() { LOADER.getResource("net/minecraft/world/Versioned.class"); }
+    public static void nobody() { LOADER.getResource("nobody/at/all.txt"); }
+    // A mod and the game hold it, only the mod does, and nobody does.
+    public static void shared() throws Exception { Collections.list(LOADER.getResources("shared.txt")); }
+    public static void own() throws Exception { Collections.list(LOADER.getResources("own.txt")); }
+    public static void none() throws Exception { Collections.list(LOADER.getResources("nobody/at/all.txt")); }
+    public static void system() { ClassLoader.getSystemResource("own.txt"); }
+    public static void stream() { LOADER.getResourceAsStream("nobody/at/all.txt"); }
+    public static void classStream() { Main.class.getResourceAsStream("/nobody/at/all.txt"); }
+    public static void resources() { LOADER.resources("nobody/at/all.txt"); }
+    // A mod's one copy is still served.
+    public static void served() throws Exception {
+        try (var in = LOADER.getResourceAsStream("own.txt")) {
+            if (!new String(in.readAllBytes()).equals("mod")) throw new AssertionError();
+        }
+    }
+}"#,
+    )]);
+    let methods = [
+        "mixin",
+        "javac",
+        "versioned",
+        "nobody",
+        "shared",
+        "own",
+        "none",
+        "system",
+        "stream",
+        "classStream",
+        "resources",
+        "served",
+    ];
+    let jar = rt.jar(
+        "resources.jar",
+        json!({"schemaVersion":1,"id":"resources","version":"1",
+               "entrypoints":{"main": methods.map(|m| format!("demo.Main::{m}"))}}),
+        &["demo/Main"],
+        vec![
+            ("shared.txt", b"mod".to_vec()),
+            ("own.txt", b"mod".to_vec()),
+        ],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let launch = |args: &[&str]| {
+        rt.run_output_with(
+            &rt.work,
+            &[&jar],
+            "main",
+            &parent,
+            "",
+            args,
+            &[("DECAF_CACHE_DIR", &cache)],
+        )
+        .0
+    };
+    let loader = "java/lang/ClassLoader#";
+    let url = "(Ljava/lang/String;)Ljava/net/URL;";
+    let list = "(Ljava/lang/String;)Ljava/util/Enumeration;";
+    let stream = "(Ljava/lang/String;)Ljava/io/InputStream;";
+    for args in [
+        &["--fabric-server-jar", server.to_str().unwrap()][..],
+        &[][..],
+    ] {
+        let report = launch(args);
+        let count = |member: String| {
+            report["unknown_host_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row[0] == member)
+                .map_or(0, |row| row[1].as_u64().unwrap())
+        };
+        assert_eq!(count(format!("{loader}getResource{url}")), 4, "{report}");
+        assert_eq!(count(format!("{loader}getResources{list}")), 3, "{report}");
+        assert_eq!(
+            count(format!("{loader}getSystemResource{url}")),
+            1,
+            "{report}"
+        );
+        for owner in ["java/lang/ClassLoader", "java/lang/Class"] {
+            let member = format!("{owner}#getResourceAsStream{stream}");
+            assert_eq!(count(member), 1, "{owner}: {report}");
+        }
+        let resources =
+            "java/lang/ClassLoader#resources(Ljava/lang/String;)Ljava/util/stream/Stream;";
+        assert_eq!(count(resources.into()), 1, "{report}");
+        // Only the placeholder that is not used and the mod's own file let an entrypoint return.
+        let returned: Vec<bool> = report["entrypoint_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["returned"].as_bool().unwrap())
+            .collect();
+        let expected: Vec<bool> = methods
+            .iter()
+            .map(|m| matches!(*m, "resources" | "served"))
+            .collect();
+        assert_eq!(returned, expected, "{report}");
+    }
+}
+
+/// B2 & NB4 without shims (runs in the sandbox): a class miss through a parent library's class
+/// loader for a name that only MAY exist (`Declared.MAYBE`) is counted once, a mod loader miss is
+/// still counted once (not double-counted), and `ServiceLoader.load` on an unproven launch counts.
+#[test]
+fn non_mod_loader_class_miss_counts_once_without_double_counting_mod_loader() {
+    let work = work("non-mod-class-miss");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/LocalSvc.java",
+            "package demo; public interface LocalSvc {}",
+        ),
+        (
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    public static void libMiss() {
+        try {
+            org.spongepowered.asm.mixin.Mixins.class.getClassLoader().loadClass("oshi.SystemInfo");
+            throw new AssertionError("unexpected oshi.SystemInfo");
+        } catch (ClassNotFoundException expected) {}
+    }
+    public static void modMiss() {
+        try {
+            Class.forName("oshi.SystemInfo");
+            throw new AssertionError("unexpected oshi.SystemInfo");
+        } catch (ClassNotFoundException expected) {}
+    }
+    public static void serviceUnproven() {
+        java.util.ServiceLoader.load(LocalSvc.class);
+    }
+}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "probe.jar",
+        json!({"schemaVersion":1,"id":"probe","version":"1",
+        "entrypoints":{
+            "lib":["demo.Main::libMiss"],
+            "mod":["demo.Main::modMiss"],
+            "svc":["demo.Main::serviceUnproven"]
+        }}),
+        &["demo/Main", "demo/LocalSvc"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    for stage in ["lib", "mod"] {
+        let (report, _, _) = rt.run_output(&rt.work, &[&jar], stage, &parent, "", &[]);
+        assert_eq!(report["failed"], json!([]), "{stage}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([["oshi/SystemInfo#<load>()V", 1]]),
+            "{stage}: {report}"
+        );
+    }
+    let (report, _, _) = rt.run_output(&rt.work, &[&jar], "svc", &parent, "", &[]);
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "java/util/ServiceLoader#load(Ljava/lang/Class;)Ljava/util/ServiceLoader;",
+            1
+        ]]),
+        "{report}"
+    );
+}
+
 #[test]
 fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
     let work = work("prelaunch-status");
@@ -21797,6 +22407,10 @@ import org.spongepowered.asm.mixin.*;
 public class Exported {}"#,
             ),
             (
+                "net/fabricmc/fabric/api/demo/Extra.java",
+                "package net.fabricmc.fabric.api.demo; public class Extra {}",
+            ),
+            (
                 "demo/Main.java",
                 r#"package demo;
 import java.nio.file.*;
@@ -21807,16 +22421,17 @@ public class Main {
     }
     public static void run() {
         HOOK = () -> open("hook.toml");
-        try {
-            Class.forName("net.minecraft.world.Absent", false,
-                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
-            throw new AssertionError();
-        } catch (ClassNotFoundException expected) {}
         // A class literal loads the class and does not initialize it.
         if (net.minecraft.world.Difficulty.class == null) throw new AssertionError();
         open("before.toml");
         if (net.minecraft.world.Difficulty.EASY == null) throw new AssertionError();
         open("after.toml");
+        // Last: nothing proves a name absent on this stand-in launch, so this would end the hold.
+        try {
+            Class.forName("net.minecraft.world.Absent", false,
+                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
+            throw new AssertionError();
+        } catch (ClassNotFoundException expected) {}
     }
     // Each has one write before and one after what it does.
     public static void parent() throws Exception {
@@ -21825,7 +22440,59 @@ public class Main {
                 net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
         open("after.toml");
     }
-    public static void library() {
+    // The server's own library, on the mod loader as Knot has it.
+    public static void library() throws Exception {
+        open("before.toml");
+        if (Class.forName("oshi.SystemInfo").getClassLoader() != Main.class.getClassLoader())
+            throw new AssertionError();
+        open("after.toml");
+    }
+    // A class the game has and nothing here supplies.
+    public static void lacking() {
+        open("before.toml");
+        try { Class.forName("net.minecraft.world.Unsupplied"); throw new AssertionError(); }
+        catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    // A Fabric API class no shim stands for is a mod's, and loads from its jar as it does there.
+    public static void api() throws Exception {
+        open("before.toml");
+        if (Class.forName("net.fabricmc.fabric.api.demo.Extra").getClassLoader()
+                != Main.class.getClassLoader()) throw new AssertionError();
+        open("after.toml");
+    }
+    // A mod's class through a loader that does not hold it: which loader Knot has there is
+    // not told here.
+    public static void elsewhere() {
+        open("before.toml");
+        try {
+            Class.forName("demo.Plug", false,
+                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
+            throw new AssertionError();
+        } catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    // A resource of the game, which Decaf does not have, and one nobody has.
+    public static void resource() {
+        open("before.toml");
+        if (Main.class.getClassLoader().getResource("data/minecraft/thing.json") != null)
+            throw new AssertionError();
+        open("after.toml");
+    }
+    public static void stream() {
+        open("before.toml");
+        if (Main.class.getResourceAsStream("/data/minecraft/thing.json") != null)
+            throw new AssertionError();
+        open("after.toml");
+    }
+    public static void noResource() {
+        open("before.toml");
+        if (Main.class.getClassLoader().getResource("data/minecraft/nobody.json") != null)
+            throw new AssertionError();
+        open("after.toml");
+    }
+    // The library, in a launch that names no server jar.
+    public static void missing() {
         open("before.toml");
         try { Class.forName("oshi.SystemInfo"); throw new AssertionError(); }
         catch (ClassNotFoundException expected) {}
@@ -21874,6 +22541,7 @@ public class Main {
                 "demo/mixin/Boot",
                 "demo/mixin/Pointed",
                 "demo/mixin/Exported",
+                "net/fabricmc/fabric/api/demo/Extra",
             ],
             vec![(
                 "boot.mixins.json",
@@ -21890,10 +22558,32 @@ public class Main {
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
-    let launch = |jar: &Path, args: &[&str]| {
-        rt.run_output(&rt.work, &[jar], "preLaunch,main,server", &parent, "", args)
-            .0
+    let server = server_bundle(
+        &work.0,
+        &[(
+            "oshi/SystemInfo.java",
+            "package oshi; public class SystemInfo {}",
+        )],
+        &[
+            "net/minecraft/world/Unsupplied.class",
+            "data/minecraft/thing.json",
+        ],
+    );
+    let cache = work.0.join("cache").to_str().unwrap().to_owned();
+    let declared = ["--fabric-server-jar", server.to_str().unwrap()];
+    let launch_in = |jar: &Path, args: &[&str]| {
+        rt.run_output_with(
+            &rt.work,
+            &[jar],
+            "preLaunch,main,server",
+            &parent,
+            "",
+            args,
+            &[("DECAF_CACHE_DIR", &cache)],
+        )
+        .0
     };
+    let launch = |jar: &Path, args: &[&str]| launch_in(jar, &[&declared[..], args].concat());
     let (plain, with) = (launch(&jar, &[]), launch(&jar, &["--fabric-epoch-ladder"]));
     for field in [
         "status",
@@ -21953,13 +22643,29 @@ public class Main {
         ("parent", r#""server":["Pointed"],"#, load),
         ("parent", r#""server":["Exported"],"#, load),
         ("late", "", load),
-        // A library of the real server, and a class nobody has.
+        // A library of the server jar, a class of the game that Decaf lacks, and a class nothing
+        // has: this stand-in launch is no proof of what the real one lacks, so both may be there.
+        ("library", "", None),
         (
-            "library",
+            "lacking",
             "",
-            Some("a lookup of oshi/SystemInfo, which Decaf lacks"),
+            Some("a lookup of net/minecraft/world/Unsupplied, which Decaf lacks"),
         ),
-        ("unknown", plug, None),
+        (
+            "unknown",
+            plug,
+            Some("a lookup of some/other/Library, which Decaf lacks"),
+        ),
+        ("api", "", None),
+        (
+            "elsewhere",
+            "",
+            Some("a lookup of demo/Plug, which Decaf lacks"),
+        ),
+        // Nor what a resource request answers, so the call is refused.
+        ("resource", "", Some("an entrypoint that failed")),
+        ("stream", "", Some("an entrypoint that failed")),
+        ("noResource", "", Some("an entrypoint that failed")),
         ("look", "", Some("Class#getDeclaredField on the mod loader")),
         (
             "reflected",
@@ -21983,9 +22689,26 @@ public class Main {
             .iter()
             .map(|row| row["counted"].as_bool().unwrap())
             .collect();
-        let mut expected = vec![false; counted.len()];
+        // Every write was reached: the entrypoint did not fail part way, but for a refusal.
+        let mut expected = vec![false; if method == "late" { 3 } else { 2 }];
         *expected.last_mut().unwrap() = released_by.is_some();
+        if released_by == Some("an entrypoint that failed") {
+            expected = vec![false];
+        }
         assert_eq!(counted, expected, "{method}: {report}");
+        // What Decaf lacks of the real launch is counted, not only noted.
+        let counted_as = match method {
+            "lacking" => Some("\"net/minecraft/world/Unsupplied#<load>"),
+            "elsewhere" => Some("\"demo/Plug#<load>"),
+            "unknown" => Some("\"some/other/Library#<load>"),
+            "resource" | "noResource" => Some("\"java/lang/ClassLoader#getResource("),
+            "stream" => Some("\"java/lang/Class#getResourceAsStream("),
+            _ => None,
+        };
+        if let Some(row) = counted_as {
+            let counts = report["unknown_host_calls"].to_string();
+            assert!(counts.contains(row), "{row}: {report}");
+        }
         // Knot's loader has other members, so the answer is not exact either.
         if matches!(method, "look" | "reflected") {
             let counts = report["unknown_host_calls"].to_string();
@@ -21995,6 +22718,26 @@ public class Main {
             );
         }
     }
+
+    // Without the server jar, any class nothing here supplies may be a library's.
+    for (method, class) in [
+        ("missing", "oshi/SystemInfo"),
+        ("unknown", "some/other/Library"),
+    ] {
+        let jar = entry(&format!("undeclared-{method}.jar"), "", method);
+        let report = launch_in(&jar, &["--fabric-epoch-ladder"]);
+        assert_eq!(
+            report["fabric_bootstrap_hold"]["released_by"],
+            format!("a lookup of {class}, which Decaf lacks"),
+            "{report}"
+        );
+        assert!(report.get("fabric_server_libraries").is_none(), "{report}");
+    }
+    let libraries = &plain["fabric_server_libraries"];
+    assert_eq!(
+        libraries["libraries"][0]["placement"], "mod-loader",
+        "{plain}"
+    );
 
     assert!(plain.get("fabric_first_game_touch").is_none());
     let touch = &with["fabric_first_game_touch"];

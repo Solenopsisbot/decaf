@@ -418,6 +418,67 @@ options above, so its report does not say which ones its queue's class rests on.
 hook stays unknown, so every hooked-answer rule still applies. A failed check stops the launch. It
 never continues undeclared.
 
+## The server's libraries
+
+A real server launch of the bundled jar unpacks every library its `META-INF/libraries.list` names
+into `<game folder>/libraries/` and adds them to Knot, the loader that defines the mods. A mod
+finds `oshi`, JNA or lz4 there. `--fabric-server-jar <server.jar>` (`run` of a Fabric server
+only) gives the launch those libraries. The jar is the one on the user's machine; Decaf reads the
+lists and the libraries from it, verifies each SHA-256 against the jar's own list and unpacks the
+libraries under `DECAF_CACHE_DIR` (or `~/.cache/decaf/hotspot`) in `server-libraries/`. No library
+is named in Decaf but the logging ones `McLibrary` lists and the Mixin jar `fetch_mixin.sh` pins.
+
+- The jar's `versions.list` must name Minecraft 26.3. On a launch whose shim surface records the
+  game jar it was made from, the listed game jar must be that one. The library digests are
+  compared with the jar's own list; the whole jar's digest with `data/launch-26.3-classpath.txt`,
+  which decides whether that index proves what is absent (below).
+- A jar whose classes all have parent-first names goes on the JVM's class path, after `--cp`.
+  Any other goes on the mod loader after the mods, in the list's order. Its code is rewritten and
+  sandboxed as a mod's own: `oshi` reading `/proc` or starting a process is held to the same rules,
+  and a class with native methods (JNA's `Native`) is refused. A jar of natives alone is on the mod
+  loader, where its resources are found and nothing loads them. A jar with names of both kinds is
+  on both.
+- A jar already on `--cp` with the same digest is used as it is. Another version of one of its
+  classes on `--cp` refuses the launch, also when the library itself is there too.
+- The mod loader's copies are presented at `/horizon/game/libraries/<path>`. That folder and
+  `/horizon/game/versions` are unknown in the file model.
+
+The option does not give the launch every answer the real one gives. A resource of a library on
+the class path, and a resource list that another jar may add to, is counted
+([sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for)). The option also supplies no names:
+what the launch's class path holds is read from the index, whether the option is given or not.
+On the pinned 198-jar pack, launching with `--fabric-server-jar` is refused today during Mixin
+selection (when `System#getProperty` and then `File#listFiles(FileFilter)` are used after being
+counted).
+
+### Classes a mod holds too
+
+Knot has the mods before every library but the logging ones, and before the game. The JVM's class
+path is asked first for parent-first names. So a launch is refused, with or without the option,
+when a mod's jar (nested ones included, multi-release copies too) holds a parent-first class that a
+jar or folder of the class path holds too, unless:
+
+- that jar is the first to hold one of the entries `McLibrary` calls a logging library
+  (log4j, slf4j, Gson and the launcher's logging libraries), which the real launch has before the
+  mods; or
+- the class is a Fabric API name of the shim surface. A `net/minecraft/` or `com/mojang/` name is
+  refused even then, since the mod's copy is before the game.
+
+The same holds for a file outside `META-INF` that is not a class, in a jar that is not Loader, ASM
+or Mixin and has no `fabric.mod.json`: the library would read the mod's copy. `META-INF` is left
+out because every jar has it, and so is a modular jar's `module-info.class`: a library that looked
+its own descriptor up by name would read the mod's in real Fabric and is not caught.
+
+### What the launch is known to lack
+
+One function, `ClassResources.holders`, says which sources of the declared launch may hold a name,
+and it proves a name absent only for the indexed launch: see
+[sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for). A server jar whose digest is not the
+index's leaves every name the mods and the JDK lack counted.
+
+The report's `fabric_server_libraries` records the jar digests and each library's place. They are
+part of the rewrite cache key.
+
 ## Game method file effects
 
 The optional analysis uses the local 26.3 server bundle or its inner server

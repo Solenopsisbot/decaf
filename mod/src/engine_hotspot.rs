@@ -3360,7 +3360,8 @@ mod tests {
                 "fabric-api.datagen",
                 "fabric-api.datagen.output-dir",
                 "fabric.client.gametest.testModResourcesPath",
-                "fabric.client.gametest.disableJoinAsyncStackTraces"
+                "fabric.client.gametest.disableJoinAsyncStackTraces",
+                "max.bg.threads"
             ]
         );
         assert!(config("0").unwrap().client_unset().is_empty());
