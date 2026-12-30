@@ -57,6 +57,7 @@ public class Saves {
 
 const MOD: &str = r#"package mod;
 import java.io.File;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
