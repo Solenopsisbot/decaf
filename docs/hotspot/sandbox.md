@@ -2432,9 +2432,10 @@ request is counted, `getResources` too, since another jar may hold a copy.
 | in no jar of the launch, proven | null, or an empty enumeration |
 
 The module set is this JVM's. Where `JDK_JAVA_OPTIONS`, which `java` reads and an embedded JVM
-does not, names a module option or an argument file, a JDK answer is counted instead. A `Class` of
-a JDK module asks that module, under its encapsulation rules, and `Class#getResource(null)` throws
-the JDK's own exception.
+does not, names a module option, `-Xbootclasspath`, or an argument file, or where
+`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `DECAF_JVM_OPTS` names `-Xbootclasspath`, a JDK answer is
+counted instead. A `Class` of a JDK module asks that module, under its encapsulation rules, and
+`Class#getResource(null)` throws the JDK's own exception.
 
 A stream over a mod's entry is the JDK's own jar stream, as Knot's is, so `markSupported`, `reset`
 and a read after `close` behave as there. A file that is not a class is read through the host
@@ -2452,9 +2453,20 @@ plugin's decisions unknown and selection goes on. So a plugin, unlike other mod 
 see a null that Fabric would not give; its decisions are not trusted. The request also ends the
 file hold.
 
-A lookup of a class that finds nothing asks `holders` too: a jar that surely has it (a mod's, a
-server library's, the JDK's, the game jar's or MixinExtras) has the load counted and ends the hold,
-a jar that may have it ends the hold, and only a proven absence leaves it.
+A lookup of a class that finds nothing asks `holders` too: any miss that is not proven absent
+(whether a jar surely has it or only may have it) ends the file hold and is counted once (mod
+loader misses via `ModClassLoader.missingLoads`, misses on any other loader via
+`RealLoads.failed`), and only a proven absence leaves the hold and counts nothing. The one
+exception is `Class.forName(name, initialize, null)` when `JDK_JAVA_OPTIONS` is unset: the
+bootstrap loader is the same here as in the real launch, so its `ClassNotFoundException` is
+neither signed nor counted. Conversely, a lookup through a non-mod `ClassLoader` (not inheriting
+from the mod loader, or `findSystemClass`) that resolves a class from Decaf's application class
+path is counted and refused when the reference launch's application class loader does not hold
+that class (such as server libraries on a dedicated server).
+
+`ServiceLoader.load` on a mod-defined service also asks `holders` for `META-INF/services/<service>`
+and counts when the launch is unproven or a jar Decaf lacks may hold a provider file (pinned
+`client.jar` has no `META-INF/services/` entries, verified against the jar).
 
 Counted still: `ClassLoader#resources` (a placeholder), reflective and method-handle calls of
 these methods, `URL#openStream`,
@@ -2463,8 +2475,9 @@ the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and othe
 the old host answer, but a null or empty one, a `getResources` list and a system lookup of theirs
 are counted and end the hold: nothing says what their class path holds. A `Class-Path` link to an unselected
 file in the game folder is not followed.
-`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) covers the table, the
-proof's conditions and the class lookups.
+`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) and
+`non_mod_loader_class_miss_counts_once_without_double_counting_mod_loader` (`tests/mixin.rs`) cover
+the table, the proof's conditions, `ServiceLoader`, non-mod loaders and the class lookups.
 
 ## Scope and remaining gaps
 

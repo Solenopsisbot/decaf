@@ -447,6 +447,9 @@ The option does not give the launch every answer the real one gives. A resource 
 the class path, and a resource list that another jar may add to, is counted
 ([sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for)). The option also supplies no names:
 what the launch's class path holds is read from the index, whether the option is given or not.
+On the pinned 198-jar pack, launching with `--fabric-server-jar` is refused today during Mixin
+selection (when `System#getProperty` and then `File#listFiles(FileFilter)` are used after being
+counted).
 
 ### Classes a mod holds too
 
