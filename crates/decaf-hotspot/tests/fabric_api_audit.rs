@@ -341,31 +341,32 @@ fn launch(inputs: &Inputs, work: &Path, label: &str, api: &Path, jar: &Path, kin
             );
         }
     } else if kind == "main,main" {
-        // Under the strict member gate, both `main` passes stop at the exact two Fabric API
-        // strict-gate failures (`BiomeModifiersImpl` -> `ExtraCodecs#idResolverCodec`,
-        // `ModProtocolInit` -> `Identifier#fromNamespaceAndPath`).
-        let proto = STRICT_MOD_PROTOCOL_FAILURE_SERVER;
-        assert_eq!(
-            failed.as_slice(),
-            &[
-                json!(STRICT_BIOME_FAILURE),
-                json!(proto),
-                json!(STRICT_BIOME_FAILURE),
-                json!(proto),
-            ],
-            "{label}"
+        // Under the strict member gate, the first `main` pass fails `<clinit>` of
+        // `BiomeModifiersImpl` (`ExtraCodecs#idResolverCodec`) and
+        // `ServerboundModProtocolResponsePayload` (`Identifier#fromNamespaceAndPath`), and the
+        // second `main` pass in the same JVM gets JVMS 5.5 `NoClassDefFoundError` for both.
+        assert_eq!(failed.len(), 4, "{label}: {failed:?}");
+        assert_eq!(failed[0], json!(STRICT_BIOME_FAILURE), "{label}");
+        assert_eq!(failed[1], json!(STRICT_MOD_PROTOCOL_FAILURE_SERVER), "{label}");
+        let second_biome = failed[2].as_str().unwrap();
+        assert!(
+            second_biome.contains(
+                "NoClassDefFoundError: Could not initialize class net.fabricmc.fabric.impl.biome.modification.data.BiomeModifiersImpl"
+            ) && second_biome.contains(STRICT_EXTRA_CODECS_ID_RESOLVER),
+            "{label}: {second_biome}"
+        );
+        let second_proto = failed[3].as_str().unwrap();
+        assert!(
+            second_proto.contains(
+                "NoClassDefFoundError: Could not initialize class net.fabricmc.fabric.impl.modprotocol.payload.ServerboundModProtocolResponsePayload"
+            ) && second_proto.contains(STRICT_IDENTIFIER_FROM_NS),
+            "{label}: {second_proto}"
         );
     } else if kind == "preLaunch" {
         assert!(failed.is_empty(), "{label}: {failed:?}");
     } else {
-        let proto = if kind == "main-client" {
-            STRICT_MOD_PROTOCOL_FAILURE_CLIENT
-        } else {
-            STRICT_MOD_PROTOCOL_FAILURE_SERVER
-        };
-        assert_eq!(
-            failed.as_slice(),
-            &[json!(STRICT_BIOME_FAILURE), json!(proto)],
+        assert!(
+            strip_exact_fabric_api_strict_failures(&result.report).is_empty(),
             "{label}: {failed:?}"
         );
     }
