@@ -1109,6 +1109,11 @@ final class FabricClassLoader extends ModClassLoader {
         return transferClass(name) ? TransferApi.guard(owner, method, next) : next;
     }
 
+    @Override
+    public ReferenceSide referenceSide() {
+        return serverMaps ? ReferenceSide.SERVER : clientMods ? ReferenceSide.CLIENT : ReferenceSide.UNKNOWN;
+    }
+
     // Classfile hierarchy queries must see the same bytes that loadClass defines.
     @Override
     public java.util.Enumeration<URL> getResources(String name) throws IOException {

@@ -67,6 +67,13 @@ use std::path::Path;
 /// The 26.3 server game jar's entry names (the file's header says how they were taken).
 const SERVER_26_3_ENTRIES: &str = include_str!("../../data/server-26.3-entries.txt");
 
+/// The 26.3 server game jar's entry names, directories with their trailing slash.
+pub(super) fn server_entries() -> impl Iterator<Item = &'static str> {
+    SERVER_26_3_ENTRIES
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+}
+
 /// Whether the 26.3 server's game jar holds the class `name` (`net/minecraft/...`). Its names are
 /// the launch's own only on the surface that [`server_game_jar`] knows.
 pub(crate) fn server_class(name: &str) -> bool {

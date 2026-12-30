@@ -681,28 +681,12 @@ final class Models {
                 }
             }
         }
-        if (name.equals("getResource")) {
-            Object receiver = type == null ? args[0] : type.getClassLoader();
-            if (receiver instanceof ModClassLoader mod && mod.fabricSources() != null) {
-                // A ClassLoader request already names an absolute resource.
-                if (type != null) path = absolute(type, path);
-                URL found = mod.fabricSources().resource(mod, path);
-                if (found != null) return found;
-                if (type != null && path.equals(type.getName().replace('.', '/') + ".class"))
-                    throw Bridge.refuse("no exact Fabric class resource for " + type.getName());
-            }
+        if (!name.equals("resources")) {
+            ModClassLoader fabric = fabricLoader(loader, args);
+            if (fabric != null) return ClassResources.answer(fabric, owner, name, desc, args);
         }
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
-            byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
-                    "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
-            if (bytes == null && name.equals("getResourceAsStream")) bytes = modClassFile(type, args[0], path);
-            if (bytes == null) return null;
-            // An absolute flat Class resource uses the host key verbatim after
-            // stripping '/'. Never infer a package-relative lookup for a copy.
-            boolean flat = loader instanceof ModClassLoader && args[0] instanceof Class<?> c
-                    && c.getClassLoader() == loader && path != null
-                    && path.startsWith("/") && path.length() > 1 && path.indexOf('/', 1) < 0;
-            return new ResourceStream(bytes, flat);
+            return hostStream(loader, type, path, path);
         }
         String marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
                 "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
@@ -718,23 +702,27 @@ final class Models {
         };
     }
 
-    /**
-     * The class file a mod's jar has at {@code path}, or null when none has it. The host's resources
-     * leave class files out, but Knot's loader opens one as any other entry. A config plugin that
-     * reads its own Mixins this way decides by them.
-     */
-    private static byte[] modClassFile(Class<?> type, Object receiver, String path) {
-        if (path == null || !path.endsWith(".class")) return null;
-        Object loader = type == null ? receiver : type.getClassLoader();
-        if (!(loader instanceof ModClassLoader mod) || mod.fabricSources() == null) return null;
-        return mod.fabricSources().bytes(mod, type == null ? path : absolute(type, path));
+    /** The Fabric launch's mod loader that {@code caller}, or the asked loader or class, belongs to. */
+    private static ModClassLoader fabricLoader(ClassLoader caller, Object[] args) {
+        if (caller instanceof ModClassLoader mod && mod.fabricSources() != null) return mod;
+        Object asked = args.length == 0 ? null
+                : args[0] instanceof Class<?> type ? type.getClassLoader() : args[0];
+        return asked instanceof ModClassLoader mod && mod.fabricSources() != null ? mod : null;
     }
 
-    /** {@code Class.resolveName}: strips one leading slash or prefixes the package. */
-    private static String absolute(Class<?> type, String path) {
-        if (path.startsWith("/")) return path.substring(1);
-        String base = DecafNames.element(type).getPackageName();
-        return base.isEmpty() ? path : base.replace('.', '/') + "/" + path;
+    /**
+     * The host's copy of the resource {@code path}, or null when it has none. {@code asked} is the
+     * name the caller gave a {@code type} of its loader, or a loader.
+     */
+    static java.io.InputStream hostStream(ClassLoader loader, Class<?> type, String asked, String path) {
+        byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
+                "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
+        if (bytes == null) return null;
+        // An absolute flat Class resource uses the host key verbatim after
+        // stripping '/'. Never infer a package-relative lookup for a copy.
+        boolean flat = loader instanceof ModClassLoader && type != null && type.getClassLoader() == loader
+                && asked != null && asked.startsWith("/") && asked.length() > 1 && asked.indexOf('/', 1) < 0;
+        return new ResourceStream(bytes, flat);
     }
 
     private static URL url(URI uri, String marker) {

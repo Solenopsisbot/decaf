@@ -379,6 +379,14 @@ public class ModClassLoader extends URLClassLoader {
 
     public final FabricSources fabricSources() { return fabricSources; }
 
+    /**
+     * Which reference launch's class path Decaf keeps the names of ({@code launch_classpath.rs}):
+     * the pinned Fabric surface's server or client, or neither.
+     */
+    public enum ReferenceSide { SERVER, CLIENT, UNKNOWN }
+
+    public ReferenceSide referenceSide() { return ReferenceSide.UNKNOWN; }
+
     static URL[] urls(String[] jars) throws IOException {
         URL[] out = new URL[jars.length];
         for (int i = 0; i < jars.length; i++) out[i] = Path.of(jars[i]).toUri().toURL();

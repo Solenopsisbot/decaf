@@ -3778,6 +3778,12 @@ public final class Boundary {
     static native void initializedByName(String internal);
 
     /**
+     * Where the reference launch's class path, apart from the mods' jars, may hold the resource
+     * {@code name}: the bits {@link ClassResources} reads ({@code loader/launch_classpath.rs}).
+     */
+    static native int launchSources(String name);
+
+    /**
      * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in
      * Minecraft's or Fabric API's jar rather than in a mod jar. Excludes Fabric Loader API
      * ({@code net/fabricmc/api/}, {@code net/fabricmc/loader/}), which Decaf serves verbatim.
