@@ -1028,6 +1028,32 @@ calls SELECT sites. A mod class extending an extendable library class (`MixinSer
 concrete methods unchecked when called through a mod interface, because `GatedMembers` covers only the JDK; the
 library classes with dangerous members have private constructors.
 
+### The mod loader's class
+
+Mods run in `net.fabricmc.loader.impl.launch.knot.KnotClassLoader`, a subclass of `FabricClassLoader` that has
+nothing of its own (source: `java/decaf/rt/fabric/KnotClassLoader.java`). It is a second class of Decaf's under a name
+of Fabric Loader's, for the same reason as the service's. Decaf's runtime must come before every shim jar.
+
+**The same as Knot's, and not counted:**
+- the class's name, modifiers and class loader; `getName()` "knot"; `toString`; the JVM's messages about mod classes;
+- type tests and casts to JDK classes: a `SecureClassLoader`, neither a `URLClassLoader` nor `Closeable`;
+- `Class#getClassLoader`, `getModule` and `getPackage` of the game's and the libraries' classes. Here the parent loader
+  defines them, there Knot does, so `RealLoads.knotAnswer` answers for Knot. The Loader, Mixin and ASM stay with the
+  parent there too. Knot defines a package without any attribute.
+
+**Counted, and the end of the wait for the game's first use** (`bridge/bootstrap_hold.rs`), in any pack:
+- every other read of the loader's class, or of a class above it: superclass, interfaces, fields, methods,
+  constructors, annotations, package, jar and resources beside it (`RealLoads.loaderShape`);
+- what the loader or its parent has defined so far, and the assertion settings (`Policy.loaderState`). A mod's own
+  loader keeps its own answers;
+- a load of Knot's superclass or interface, which a cast or type test needs;
+- a library's reflection that is handed the loader or its class, directly or in an array.
+
+`getParent` and a method handle on a counted member are refused, as before. A refusal ends the wait too.
+
+**Not covered:** a library's stack frames and the JVM's messages about a library's class say loader `'app'`, where
+the real launch says `'knot'`. A loader inside another object that a library's reflection gets is not seen.
+
 ## Target classes
 
 Corpus census of the 60 corpus jars (40 Fabric and 20 NeoForge, nested jars included). The tool is
@@ -1285,8 +1311,8 @@ registers is seen. Decaf has no real game class, so for a game target it does no
   shim may have been loaded before by Decaf itself.
 
 Knot hands every class it defines to its transformer, and a mod can replace that one: it reads
-Knot's loader by reflection. Decaf's loader has other members, so `Class.getDeclaredField` and its
-kind are counted on it, and end the wait like a use of the game. So does a lookup of a class that
+Knot's loader by reflection. Decaf's loader has other members, so such a read is counted and ends the
+wait like a use of the game ("The mod loader's class", above). So does a lookup of a class that
 the server's own libraries have and Decaf's class path lacks: the mod goes on another way there.
 
 ### The end of the game's bootstrap
