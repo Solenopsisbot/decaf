@@ -85,6 +85,11 @@ pub struct Plan {
     /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
+    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the jars whose
+    /// entries the declared launch has besides the mods': its game, libraries and launcher
+    /// (Loader, ASM and Mixin), where Mixin's jar is known. None without `--fabric-server-jar`:
+    /// then any name nothing here supplies may be one.
+    server_libraries: Option<(Vec<String>, Option<Vec<String>>)>,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -266,6 +271,7 @@ impl Plan {
             paths: self.paths.to_vec(),
             jar_owner_mods: self.jar_owner_mods.to_vec(),
             source_paths: self.source_paths.to_vec(),
+            server_libraries: self.server_libraries.clone(),
             entries: self
                 .entries
                 .iter()
@@ -437,6 +443,23 @@ impl Plan {
             ),
             None => JObject::null(),
         };
+        let (libraries, launch_jars) = match &self.server_libraries {
+            Some((jars, inputs)) => (
+                JObject::from(crate::hotspot::jstrings(env, jars)?),
+                match inputs {
+                    Some(inputs) => JObject::from(crate::hotspot::jstrings(env, inputs)?),
+                    None => JObject::null(),
+                },
+            ),
+            None => (JObject::null(), JObject::null()),
+        };
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "serverLibraries",
+            "([Ljava/lang/String;[Ljava/lang/String;)V",
+            &[JValue::Object(&libraries), JValue::Object(&launch_jars)],
+        )
+        .map_err(|_| crate::hotspot::java_error(env))?;
         let (launch, view) = match &self.install_view {
             Some((launch, view)) => (
                 JObject::from(crate::hotspot::jstrings(env, launch)?),
@@ -1705,6 +1728,34 @@ fn resolve(
             ]
         })
         .collect();
+    let server_libraries = match &config.server_libraries {
+        Some(libraries) => Some((
+            libraries
+                .mod_jars()
+                .map_err(|e| Refusal::at("resolve", e))?
+                .into_iter()
+                .flat_map(|(jar, shown)| [jar, shown])
+                .collect(),
+            match &libraries.mixin {
+                // The real launch also has its Loader, ASM and Mixin.
+                Some(mixin) => {
+                    let loader =
+                        super::real::class_path_value().map_err(|e| Refusal::at("resolve", e))?;
+                    Some(
+                        libraries
+                            .declared()
+                            .map(Path::to_owned)
+                            .chain(std::env::split_paths(&loader))
+                            .chain([mixin.clone()])
+                            .map(|jar| jar.to_string_lossy().into_owned())
+                            .collect(),
+                    )
+                }
+                None => None,
+            },
+        )),
+        None => None,
+    };
     // The plan orders the load decisions (dependencies first). Fabric has already checked the
     // set's dependencies, so only an id or alias two selected mods share is an error here.
     let graph = dependencies::plan(
@@ -1851,6 +1902,11 @@ fn resolve(
     let launched: Vec<&str> = paths.iter().map(String::as_str).collect();
     let unknown = presented_unknown_paths(&launched);
     host.mark_presented_paths_unknown(unknown.iter().map(String::as_str));
+    // The bundled server unpacks its libraries and its game jar there, and the model holds
+    // neither.
+    if config.server_libraries.is_some() {
+        host.mark_presented_paths_unknown(["/horizon/game/libraries", "/horizon/game/versions"]);
+    }
     config.seed(&mut host).map_err(|e| Refusal::at("seed", e))?;
     // The default language of the same game, unless a mod's jar may change what it was read from.
     if client_game_names && let Some(input) = &config.client_version {
@@ -2105,6 +2161,7 @@ fn resolve(
             paths: urls,
             jar_owner_mods,
             source_paths,
+            server_libraries,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),

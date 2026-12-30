@@ -482,6 +482,7 @@ mod tests {
             "the end"
         );
 
+        #[allow(clippy::type_complexity)]
         let uses: [(&str, fn(&mut State)); 8] = [
             ("a game route", |s| enter(s, 0)),
             ("a Fabric API route", |s| enter(s, 1)),
