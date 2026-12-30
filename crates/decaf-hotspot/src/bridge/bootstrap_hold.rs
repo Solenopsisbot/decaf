@@ -412,12 +412,14 @@ impl Backend {
     /// The report's `fabric_bootstrap_hold`.
     pub(crate) fn bootstrap_hold_report(&self) -> Value {
         let hold = &self.hold;
+        let signs = signs();
         json!({
             "held": hold.not_held.is_none(),
             "not_held": hold.not_held,
             "released_by": hold.released_by,
             "counted_before_release": hold.counted,
-            "quiet_loads": signs().quiet,
+            "quiet_loads": signs.quiet,
+            "signs": {"load": signs.load, "differs": signs.differs, "late": signs.late},
             "application_code": hold.application.as_ref().map(|code| {
                 code.iter()
                     .map(|m| format!("{}#{}{}", m.owner, m.name, m.descriptor))
@@ -643,6 +645,10 @@ mod tests {
             state.backend.bootstrap_hold_report()["quiet_loads"],
             json!(["a/Named", "a/Quiet"])
         );
+        assert_eq!(
+            state.backend.bootstrap_hold_report()["signs"],
+            json!({"load": null, "differs": null, "late": null})
+        );
 
         // No mod had code to run, so the load ran none. The class may be linked after there is.
         let mut state = launch(|_| {}, LOAD, &[]);
@@ -660,6 +666,10 @@ mod tests {
         // A kind from a newer Java side counts as the strongest.
         real_launch_sign(99, "what".into());
         assert_eq!(watched(false), Err("what".to_owned()));
+        assert_eq!(
+            state.backend.bootstrap_hold_report()["signs"],
+            json!({"load": null, "differs": "what", "late": "Mixins#registerErrorHandlerClass"})
+        );
     }
 
     /// The hooks are unknown code of their own: a launch whose bootstrap pass left nothing to
