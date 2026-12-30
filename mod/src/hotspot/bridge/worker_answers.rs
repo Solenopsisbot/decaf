@@ -457,7 +457,12 @@ pub(super) extern "system" fn pinned_version(mut env: JNIEnv, _class: JClass) ->
             return 0;
         }
         let pinned = ask(|state| {
-            if !state.pinned_fabric_surface() || !state.backend.host().exact_version_query(None) {
+            if !state.pinned_fabric_surface()
+                || !state
+                    .backend
+                    .admits_members(crate::runtime::hotspot_api::VERSION_QUERY_BASE_MEMBERS)
+                || !state.backend.host().exact_version_query(None)
+            {
                 return Ok(None);
             }
             state.backend.host_calls += 2;

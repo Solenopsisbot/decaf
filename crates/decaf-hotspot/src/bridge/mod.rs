@@ -14926,7 +14926,15 @@ extern "system" fn exact_version_query<'l>(
             } else {
                 Some(s.decode_value(env, &current, "Ljava/lang/Object;")?)
             };
-            if !s.backend.host().exact_version_query(current.as_ref()) {
+            if !s
+                .backend
+                .admits_members(horizon_native_java::hotspot_api::VERSION_QUERY_BASE_MEMBERS)
+                || (current.is_some()
+                    && !s.backend.admits_members(
+                        horizon_native_java::hotspot_api::VERSION_QUERY_CURRENT_MEMBERS,
+                    ))
+                || !s.backend.host().exact_version_query(current.as_ref())
+            {
                 return Ok(0);
             }
             s.backend.host_calls += 2;

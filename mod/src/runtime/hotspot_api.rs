@@ -23,13 +23,73 @@ use super::*;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The game members that [`StdHost::exact_version_query(None)`] answers without running the game.
+pub const VERSION_QUERY_BASE_MEMBERS: &[(&str, &str, &str)] = &[
+    (
+        "net/minecraft/DetectedVersion",
+        "BUILT_IN",
+        "Lnet/minecraft/WorldVersion;",
+    ),
+    ("net/minecraft/WorldVersion", "name", "()Ljava/lang/String;"),
+    (
+        "net/minecraft/WorldVersion$Simple",
+        "name",
+        "()Ljava/lang/String;",
+    ),
+    ("net/minecraft/SharedConstants", "getProtocolVersion", "()I"),
+];
+
+/// Additional game members that [`StdHost::exact_version_query(Some(_))`] answers.
+pub const VERSION_QUERY_CURRENT_MEMBERS: &[(&str, &str, &str)] = &[
+    (
+        "net/minecraft/SharedConstants",
+        "CURRENT_VERSION",
+        "Lnet/minecraft/WorldVersion;",
+    ),
+    (
+        "net/minecraft/SharedConstants",
+        "getCurrentVersion",
+        "()Lnet/minecraft/WorldVersion;",
+    ),
+    ("net/minecraft/SharedConstants", "tryDetectVersion", "()V"),
+    (
+        "net/minecraft/SharedConstants",
+        "setVersion",
+        "(Lnet/minecraft/WorldVersion;)V",
+    ),
+    (
+        "net/minecraft/WorldVersion",
+        "dataVersion",
+        "()Lnet/minecraft/world/level/storage/DataVersion;",
+    ),
+    (
+        "net/minecraft/world/level/storage/DataVersion",
+        "version",
+        "()I",
+    ),
+];
+
 impl StdHost {
     /// A null argument denotes only the adjoining DetectedVersion.BUILT_IN.name() read.
     /// For dataVersion().version(), require the actual seeded current version. A fresh
     /// detection can read another resource and a textual handle has no live payload.
+    ///
+    /// B7: routed through [`StdHost::admits_game_member`] like every other game member;
+    /// no residual exemption outside the single gate.
     pub fn exact_version_query(&self, current: Option<&Value>) -> bool {
         const SHARED: &str = crate::runtime::graph_mixins::SHARED_CONSTANTS;
-        // Only these two answers may rest on the pinned proof (graph_mixins.rs, "Version Mixins").
+        let admits_all = |members: &[(&str, &str, &str)]| {
+            members.iter().all(|&(owner, name, descriptor)| {
+                self.admits_game_member(&MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                })
+            })
+        };
+        if !admits_all(VERSION_QUERY_BASE_MEMBERS) {
+            return false;
+        }
         let exact = |name: &str, descriptor: &str| {
             self.game_method_exact_beside(SHARED, name, descriptor, &|mixin| {
                 self.version_mixin_proven(mixin)
@@ -59,6 +119,8 @@ impl StdHost {
                 "net/minecraft/WorldVersion$Simple",
                 "net/minecraft/world/level/storage/DataVersion",
                 "net/minecraft/server/packs/metadata/pack/PackFormat",
+                "net/minecraft/util/GsonHelper",
+                "com/google/gson/Gson",
             ]
             .iter()
             .any(|owner| self.entity_owner_hooked(owner))
@@ -68,6 +130,7 @@ impl StdHost {
                     .any(|edit| !self.mixin_plugin_edits_harmless(&edit.summary.mixin))
             })
             || !exact("getProtocolVersion", "()I")
+            || !exact("<clinit>", "()V")
         {
             return false;
         }
@@ -79,6 +142,7 @@ impl StdHost {
             Some(Value::Host(handle)) => {
                 handle.kind() == HostKind::WorldVersion
                     && matches!(handle.held(), [Value::Ref(Some(name))] if name == "26.3")
+                    && admits_all(VERSION_QUERY_CURRENT_MEMBERS)
                     && !selection.stored(
                         SHARED,
                         "CURRENT_VERSION",
@@ -3103,16 +3167,18 @@ mod tests {
         let current = host_neoforge_loader::world_version("26.3");
         let fresh = host_neoforge_loader::world_version_fresh("26.3");
         let mut host = seeded("26.3", &[]);
-        assert!(host.exact_version_query(None));
-        assert!(host.exact_version_query(Some(&current)));
+        // B7: exact_version_query routes through admits_game_member (no residual exemption);
+        // DetectedVersion.BUILT_IN / SharedConstants.<clinit> are unproven in the 26.3 table.
+        assert!(!host.exact_version_query(None));
+        assert!(!host.exact_version_query(Some(&current)));
         assert!(!host.exact_version_query(Some(&fresh)));
         assert!(!host.exact_version_query(Some(&Value::Ref(None))));
         assert!(!host.exact_version_query(Some(&host_neoforge_loader::world_version("26.2"))));
         host.set_resource_key_pre_launch(true);
-        assert!(host.exact_version_query(None));
+        assert!(!host.exact_version_query(None));
         assert!(!host.exact_version_query(Some(&current)));
         host.set_resource_key_pre_launch(false);
-        assert!(host.exact_version_query(Some(&current)));
+        assert!(!host.exact_version_query(Some(&current)));
         host.note_late_selection();
         for h in [
             host,

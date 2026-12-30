@@ -926,12 +926,12 @@ fn bw8_version_query_inherited_member_mojang_text_and_client_item_maker() {
             "@Mixin(targets = \"com.mojang.math.Transformation\") public abstract class MojangMath { @Inject(method = \"toString\", at = @At(\"HEAD\"), cancellable = true) private void t(CallbackInfoReturnable<String> ci) { ci.setReturnValue(\"x\"); } @Inject(method = \"hashCode\", at = @At(\"HEAD\"), cancellable = true) private void h(CallbackInfoReturnable<Integer> ci) { ci.setReturnValue(7); } }",
         ),
     ]);
-    // 1) exact_version_query must consult FieldScan for SharedConstants.CURRENT_VERSION and DetectedVersion.BUILT_IN.
+    // 1) exact_version_query routes through admits_game_member (B7) and also consults FieldScan.
     let current = crate::runtime::host_neoforge_loader::world_version("26.3");
     let mut clean_ver = launch(&classes, &[], &[], &[]);
     clean_ver.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
-    assert!(clean_ver.exact_version_query(None));
-    assert!(clean_ver.exact_version_query(Some(&current)));
+    assert!(!clean_ver.exact_version_query(None));
+    assert!(!clean_ver.exact_version_query(Some(&current)));
 
     let mut host = launch_stores(
         &classes,
@@ -1164,4 +1164,76 @@ fn b1_absent_gate_state_counts_game_members_inherited_calls_and_bootstrap_inject
         "B1: bootstrap injector answered Identifier.fromNamespaceAndPath uncounted under GameMixins::Absent: {:?}",
         boot_host.unknown_host_calls()
     );
+}
+
+#[test]
+fn b7_exact_version_query_routes_through_single_gate_and_rejects_uncertain_and_clinit() {
+    const SHARED: &str = "net/minecraft/SharedConstants";
+    const GSON_HELPER: &str = "net/minecraft/util/GsonHelper";
+    let classes = compile(&[
+        (
+            "UncertainVer",
+            "@Mixin(targets = \"net.minecraft.SharedConstants\") public abstract class UncertainVer {}",
+        ),
+        (
+            "ClinitVer",
+            "@Mixin(targets = \"net.minecraft.SharedConstants\") public abstract class ClinitVer { static { demo.N.n++; } }",
+        ),
+        (
+            "GsonHelperHook",
+            "@Mixin(targets = \"net.minecraft.util.GsonHelper\") public abstract class GsonHelperHook {}",
+        ),
+    ]);
+    let current = crate::runtime::host_neoforge_loader::world_version("26.3");
+
+    // Clean launch: no residual exemption outside admits_game_member.
+    let mut clean = launch(&classes, &[], &[], &[]);
+    clean.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
+    assert!(
+        !clean.exact_version_query(None),
+        "B7: exact_version_query(None) answered without admits_game_member approval"
+    );
+    assert!(
+        !clean.exact_version_query(Some(&current)),
+        "B7: exact_version_query(Some) answered without admits_game_member approval"
+    );
+
+    // Reviewer smallest input 1: uncertain Mixin on SharedConstants must be rejected by
+    // game_method_exact_beside even if proven() returns true, and by exact_version_query.
+    let parsed: BTreeMap<&str, ClassFile> = classes
+        .iter()
+        .map(|(n, b)| (n.as_str(), ClassFile::parse(b).unwrap()))
+        .collect();
+    let selected = BTreeMap::from([(
+        "demo/UncertainVer".to_owned(),
+        BTreeSet::from([SHARED.to_owned()]),
+    )]);
+    let mut sel = Selection::build(&selected, Vec::new(), &|n| parsed.get(n));
+    sel.store_fields(Some(FieldStores::default()));
+    sel.mark_uncertain(&|_, _| false);
+    let mut uncertain_host = StdHost::new()
+        .with_environment_type("SERVER")
+        .with_game_version("26.3")
+        .with_game_jar_sha256(runs().server_jar);
+    uncertain_host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
+    uncertain_host.install_game_mixins(GameMixins::Selected(Arc::new(sel)));
+    assert!(
+        !uncertain_host.game_method_exact_beside(SHARED, "getProtocolVersion", "()I", &|_| true),
+        "B7: game_method_exact_beside admitted uncertain Mixin on SharedConstants"
+    );
+    assert!(!uncertain_host.exact_version_query(None));
+    assert!(!uncertain_host.exact_version_query(Some(&current)));
+
+    // Reviewer smallest input 2: Role::StaticInitializer on SharedConstants.
+    let mut clinit_host = launch(&classes, &[("ClinitVer", &[SHARED])], &[], &[]);
+    clinit_host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
+    assert!(!clinit_host.game_method_exact_beside(SHARED, "<clinit>", "()V", &|_| false));
+    assert!(!clinit_host.exact_version_query(None));
+    assert!(!clinit_host.exact_version_query(Some(&current)));
+
+    // Further input of the same class: Mixin on GsonHelper (called by DetectedVersion.tryDetectVersion).
+    let mut gson_host = launch(&classes, &[("GsonHelperHook", &[GSON_HELPER])], &[], &[]);
+    gson_host.set_launch_mixin_decisions(crate::runtime::LaunchMixinDecisions::parse(&[]).unwrap());
+    assert!(!gson_host.exact_version_query(None));
+    assert!(!gson_host.exact_version_query(Some(&current)));
 }

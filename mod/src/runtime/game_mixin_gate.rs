@@ -2828,7 +2828,13 @@ fn member_leaves(
         Role::Overwrite => !selects,
         // Field initializers run in every constructor, so in every receiver.
         Role::Initializer => initializer_safe(s, member),
-        Role::StaticInitializer => bounded(member).is_some(),
+        Role::StaticInitializer => {
+            if name == "<clinit>" {
+                initializer_safe(s, member)
+            } else {
+                bounded(member).is_some()
+            }
+        }
         Role::Injector(kind) => {
             !selects
                 || (plain_inject(member, kind)
@@ -4197,6 +4203,9 @@ impl StdHost {
                     return false;
                 }
                 let blocker = selection.on(owner).iter().find_map(|m| {
+                    if selection.is_uncertain(owner, &m.summary.mixin) {
+                        return Some((&m.summary.mixin, "selection is uncertain".to_owned()));
+                    }
                     if proven(&m.summary.mixin) {
                         return None;
                     }

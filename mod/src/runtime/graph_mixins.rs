@@ -2406,14 +2406,16 @@ mod tests {
             (selection.graph_proven(), selection.shapes_proven()),
             (0, 0)
         );
-        assert_eq!(version_answers(&good.version_host()), [true, true]);
+        // B7: exact_version_query routes through admits_game_member with no residual exemption,
+        // so unproven DetectedVersion / SharedConstants initializers count even with pinned Mixins.
+        assert_eq!(version_answers(&good.version_host()), [false, false]);
         // A config that maps nothing needs no refmap pin, and a plain class may use the logger.
         let plain = good.with(|l| {
             l.configs = vec![config("demo", None, None)];
             l.refmaps.clear();
             l.files.insert("demo/Plain".into(), compiled("demo/Plain"));
         });
-        assert_eq!(version_answers(&plain.version_host()), [true, true]);
+        assert_eq!(version_answers(&plain.version_host()), [false, false]);
 
         let mut late = good.version_host();
         late.note_late_selection();

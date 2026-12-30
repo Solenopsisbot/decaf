@@ -86,10 +86,12 @@ const ANSWERS: &[(&str, &str)] = &[
     ("blockDrops", "bridge/default_drops.rs"),
     ("craftingRemainder", "bridge/item_templates.rs"),
     ("dispenserBrushBehavior", "bridge/dispenser.rs"),
+    ("exactVersionQuery", "bridge/mod.rs"),
     ("ingredientKeys", "bridge/root_stream.rs"),
     ("ingredientOfKeys", "bridge/root_stream.rs"),
     ("noteEnumRead", "bridge/mod.rs"),
     ("packComponent", "bridge/mod.rs"),
+    ("pinnedVersion", "bridge/worker_answers.rs"),
     ("readValidBeaconEffects", "bridge/beacon_effects.rs"),
     ("readVillagerGifts", "bridge/villager_gifts.rs"),
     ("recordPoiStates", "bridge/poi_types.rs"),
@@ -190,18 +192,13 @@ const OTHERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "Fabric's loader (and `pinnedVersion` asks `exact_version_query`)",
+        "Fabric's loader",
         &[
             "modContainer",
             "modLoaded",
-            "pinnedVersion",
             "queryFabricLaunchArguments",
             "readyLoader",
         ],
-    ),
-    (
-        "`StdHost::exact_version_query` checks `FieldScan`, jar digest, and `game_method_exact`",
-        &["exactVersionQuery"],
     ),
     ("a benchmark's empty call", &["hot", "nop"]),
 ];
@@ -272,7 +269,12 @@ fn every_native_is_known() {
     }
     for (native, rel) in ANSWERS {
         let text = files[*rel].as_str();
-        let asks = ["answers_for(", ".admits(", "admit_route("];
+        let asks = [
+            "answers_for(",
+            "admits_members(",
+            ".admits(",
+            "admit_route(",
+        ];
         assert!(
             asks.iter().any(|ask| text.contains(ask)),
             "{native} in {rel}"
