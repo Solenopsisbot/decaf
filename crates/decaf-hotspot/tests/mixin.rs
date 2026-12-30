@@ -20868,15 +20868,28 @@ fn launch_main_hooks_keep_mixins_order_and_stop_at_an_unmodelled_one() {
         assert_eq!(launch_hooks(&report), hooks, "{case}: {report}");
         match plugin {
             // The plugin asks for the methods list to clear it. The JVM still
-            // counts that unsupported access when the hook itself is skipped.
-            Some("demo.Edits") => assert_eq!(
-                report["unknown_host_calls"],
-                json!([[
-                    "org/objectweb/asm/tree/ClassNode#methodsLjava/util/List;",
-                    1
-                ]]),
-                "{case}: {report}"
-            ),
+            // counts that unsupported access when the hook itself is skipped. Its two hooks
+            // are counted because they never ran for main's class.
+            Some("demo.Edits") => {
+                let hook = |name: &str| {
+                    format!(
+                        "demo/Edits#{name}(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;\
+                         Ljava/lang/String;Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V"
+                    )
+                };
+                assert_eq!(
+                    report["unknown_host_calls"],
+                    json!([
+                        [hook("postApply"), 1],
+                        [hook("preApply"), 1],
+                        [
+                            "org/objectweb/asm/tree/ClassNode#methodsLjava/util/List;",
+                            1
+                        ]
+                    ]),
+                    "{case}: {report}"
+                )
+            }
             Some("demo.Uncertain") => {}
             _ => assert_eq!(report["unknown_host_calls"], json!([]), "{case}: {report}"),
         }

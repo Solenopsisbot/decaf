@@ -95,6 +95,11 @@ public final class RealLoads {
     }
 
     private static void sign(int kind, String what) {
-        Boundary.realLaunchSign(kind, what);
+        try {
+            Boundary.realLaunchSign(kind, what);
+        } catch (UnsatisfiedLinkError alone) {
+            // A probe of the loader without the bridge, which has no files. A launch binds the
+            // sandbox's natives or fails.
+        }
     }
 }
