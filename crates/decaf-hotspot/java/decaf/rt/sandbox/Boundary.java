@@ -3269,7 +3269,7 @@ public final class Boundary {
             }
             MethodHandle guarded = invocation.withVarargs(handle.isVarargsCollector());
             RealLoads.boundaryHandle(guarded, internal(target), member);
-            return guarded;
+            return RealLoads.wrapLookupHandle(caller, name, args, guarded);
         }
 
         private static Object checkedMessage(Object receiver) {
