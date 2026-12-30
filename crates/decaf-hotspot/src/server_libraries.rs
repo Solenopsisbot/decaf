@@ -327,11 +327,11 @@ fn classes(jar: &[u8], what: &str) -> Result<(Classes, bool), String> {
     let mut natives = false;
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i).map_err(|e| format!("{what}: {e}"))?;
-        let name = entry.name();
+        let name = entry.name().map_err(|e| format!("{what}: {e}"))?;
         natives |= [".so", ".dll", ".dylib", ".jnilib", ".a"]
             .iter()
             .any(|suffix| name.ends_with(suffix));
-        if let Some(class) = class_name(name) {
+        if let Some(class) = class_name(&name) {
             classes.insert(class.to_owned(), (entry.crc32(), entry.size()));
         }
     }

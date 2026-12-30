@@ -21519,18 +21519,16 @@ public class SystemInfo {
             "demo/Main.java",
             r#"package demo;
 public class Main {
-    interface Call { Object call() throws Throwable; }
-    static void say(String name, Call call) {
-        String got;
-        try { got = "answered " + String.valueOf(call.call()).length(); }
-        catch (Throwable refused) { got = "threw"; }
-        System.out.println("PROBE " + name + " " + got);
+    interface Call { void run() throws Throwable; }
+    static void probe(Call call) {
+        try { call.run(); } catch (Throwable refused) {}
     }
     public static void run() {
-        say("cpu", () -> oshi.SystemInfo.cpu());
-        say("spawn", () -> oshi.SystemInfo.spawn());
-        say("load", () -> { oshi.SystemInfo.load(); return ""; });
-        say("native", () -> com.sun.jna.Native.sizeof());
+        // Each use of an answer.
+        probe(() -> oshi.SystemInfo.cpu().length());
+        probe(() -> oshi.SystemInfo.spawn());
+        probe(() -> oshi.SystemInfo.load());
+        probe(() -> com.sun.jna.Native.sizeof());
     }
 }"#,
         )],
@@ -21540,13 +21538,13 @@ public class Main {
         "library.jar",
         json!({"schemaVersion":1,"id":"library","version":"1",
                "entrypoints":{"main":["demo.Main::run"]}}),
-        &["demo/Main"],
+        &["demo/Main", "demo/Main$Call"],
         vec![],
     );
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
     let cache = work.0.join("cache").to_str().unwrap().to_owned();
-    let (report, out, _) = rt.run_output_with(
+    let (report, _, _) = rt.run_output_with(
         &rt.work,
         &[&jar],
         "main",
@@ -21555,15 +21553,14 @@ public class Main {
         &["--fabric-server-jar", server.to_str().unwrap()],
         &[("DECAF_CACHE_DIR", &cache)],
     );
-    for name in ["cpu", "spawn", "load", "native"] {
-        assert!(
-            out.contains(&format!("PROBE {name} threw")),
-            "{out}\n{report}"
-        );
-    }
     let refusals = report["bridge_refusals"].to_string();
-    for refused in ["com/sun/jna/Native", "loadLibrary"] {
-        assert!(refusals.contains(refused), "{report}");
+    for refused in [
+        "java/nio/file/Files#readString",
+        "java/lang/ProcessBuilder#start",
+        "java/lang/System#loadLibrary",
+        "com/sun/jna/Native#native member",
+    ] {
+        assert!(refusals.contains(refused), "{refused}: {report}");
     }
     let counts = report["unknown_host_calls"].to_string();
     for counted in [
