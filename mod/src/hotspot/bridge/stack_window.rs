@@ -19,17 +19,77 @@
 //! listener without a window ([`StdHost::admit_break_hand`](crate::runtime::StdHost)).
 //!
 //! **Only what was made for that listener.** A stack that already had an object when the listener
-//! started was handed to other code, which may hold it: it stays, and refuses as before. While the
-//! listener runs nothing else can be handed one: routed calls are admitted on the dispatch thread
-//! alone (`check_thread`), which is inside the listener, and what it calls is Decaf's own.
+//! started was handed to other code, which may hold it: it stays, and refuses as before.
+//!
+//! **Re-entry.** A nested [`mod_call`](super::mod_call) cancels release. So does handing a new
+//! or existing event stack to Java in a callback from a native method. In either case, code
+//! outside the proof could retain the stack. A panic or a poisoned session cancels release too.
+//!
+//! A shut window still belongs to its listener: no other opens before that one returns. It closes
+//! before the listener's exception is formatted, which runs the exception's own code.
+//!
+//! Direct Java calls inside the listener share its identity here. The proofs in `StackCallbacks`
+//! must cover those calls too.
 //!
 //! Were a released object to come back anyway, its handle has no value and the call refuses.
 
-use super::{State, try_with};
+use super::live_translations::{called_by, running_mod_call};
+use super::{State, check_thread, try_with, with_active_state_uncounted};
 use crate::runtime::Value;
 use crate::runtime::events::GameEvent;
 use jni::JNIEnv;
 use jni::objects::{JObject, JValue};
+use std::cell::Cell;
+
+/// The window of a [`StackWindow`] guard on this thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    None,
+    Open,
+    /// Something happened in it that the proof does not cover.
+    Shut,
+}
+
+thread_local! {
+    /// Read without the state: mod code is entered, and panics are caught, where it can't be had.
+    static WATCH: Cell<Watch> = const { Cell::new(Watch::None) };
+}
+
+/// The stacks made in a window ([`State::begin_stack_window`]).
+pub(super) struct Made {
+    /// The `mod_call` of the listener it was opened for.
+    owner: u64,
+    ids: Vec<i64>,
+    /// Release nothing, note nothing more.
+    shut: bool,
+}
+
+/// Mod code is about to be entered by a `mod_call`: an open window is not that code's.
+#[inline]
+pub(super) fn entering_mod_code() {
+    if WATCH.get() == Watch::Open {
+        shut_open_window();
+    }
+}
+
+#[cold]
+fn shut_open_window() {
+    WATCH.set(Watch::Shut);
+    // Counts nothing. Where the state can't be had, the mark above still stops the release.
+    if check_thread().is_ok() {
+        let _ = with_active_state_uncounted(|state| {
+            state.shut_stack_window();
+            Ok(())
+        });
+    }
+}
+
+/// A panic was caught at a native's boundary. Takes no lock: the state may be borrowed.
+pub(crate) fn panicked() {
+    if WATCH.get() == Watch::Open {
+        WATCH.set(Watch::Shut);
+    }
+}
 
 /// Open while a listener that keeps no stack runs; closes on every way out.
 pub(crate) struct StackWindow(());
@@ -41,6 +101,10 @@ pub(crate) fn open(
     event: GameEvent,
     callback: &JObject<'_>,
 ) -> Option<StackWindow> {
+    // Zero means no enclosing mod call. It cannot distinguish callbacks from direct calls.
+    if running_mod_call() == 0 {
+        return None;
+    }
     let proof = match event {
         GameEvent::AttackEntity => "keepsNoStack",
         GameEvent::BlockBreakBefore => "breakKeepsNoStack",
@@ -69,6 +133,7 @@ pub(super) fn begin_if_verified(keeps_none: bool) -> Option<StackWindow> {
     // Construct a guard only if this call opened the window. Dropping an
     // unused guard would close a window owned by an outer listener.
     if keeps_none && try_with(State::begin_stack_window).unwrap_or(false) {
+        WATCH.set(Watch::Open);
         Some(StackWindow(()))
     } else {
         None
@@ -85,8 +150,8 @@ impl StackWindow {
 impl Drop for StackWindow {
     fn drop(&mut self) {
         // A panic in Decaf may have come from anywhere: leave the stacks as they are.
-        let returned = !std::thread::panicking();
-        let _ = try_with(|state| state.end_stack_window(returned));
+        let proven = WATCH.replace(Watch::None) == Watch::Open && !std::thread::panicking();
+        let _ = try_with(|state| state.end_stack_window(proven));
     }
 }
 
@@ -95,12 +160,17 @@ impl State {
     pub(super) fn begin_stack_window(&mut self) -> bool {
         let free = self.stack_window.is_none();
         if free {
-            self.stack_window = Some(Vec::new());
+            self.stack_window = Some(Made {
+                owner: running_mod_call(),
+                ids: Vec::new(),
+                shut: false,
+            });
         }
         free
     }
 
-    /// End the window, releasing the handles of the stacks made in it when `release`.
+    /// End the window, releasing the handles of the stacks made in it when `release`, unless it
+    /// was shut or the session is poisoned.
     pub(super) fn end_stack_window(&mut self, release: bool) {
         let Some(made) = self.stack_window.take() else {
             return;
@@ -108,8 +178,33 @@ impl State {
         if self.backend.host_ref().is_some() {
             self.backend.host().admit_break_hand(false);
         }
-        if release {
-            self.release_server_handles(&made);
+        if release && !made.shut && self.poisoned.is_none() {
+            self.release_server_handles(&made.ids);
+        }
+    }
+
+    /// Keep every stack made in the open window, and take the main hand back. The window stays
+    /// its listener's until that returns.
+    fn shut_stack_window(&mut self) {
+        let Some(made) = &mut self.stack_window else {
+            return;
+        };
+        made.shut = true;
+        if self.backend.host_ref().is_some() {
+            self.backend.host().admit_break_hand(false);
+        }
+    }
+
+    /// `value` is about to cross to Java, as a new object or the one it has: shut the window when
+    /// it is an event stack and the listener's own code did not ask for it.
+    #[inline]
+    pub(super) fn stack_crosses(&mut self, value: &Value) {
+        if let Some(made) = &self.stack_window
+            && !made.shut
+            && matches!(value, Value::Host(h) if h.event_stack_item().is_some())
+            && !called_by(made.owner)
+        {
+            self.shut_stack_window();
         }
     }
 
@@ -122,8 +217,10 @@ impl State {
         {
             return;
         }
-        if let Some(made) = &mut self.stack_window {
-            made.push(id);
+        if let Some(made) = &mut self.stack_window
+            && !made.shut
+        {
+            made.ids.push(id);
         }
     }
 }

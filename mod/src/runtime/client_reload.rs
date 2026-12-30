@@ -274,6 +274,19 @@ pub(crate) fn static_field(owner: &str, name: &str, descriptor: &str) -> Option<
     {
         return Some(Value::Ref(Some(format!("enum/{owner}/{name}"))));
     }
+    // `ResourceReloaderKeys$Client.<clinit>` (fabric-resource-loader-v1 3.1.2) stores one
+    // `Identifier.withDefaultNamespace("models")` in `MODELS`. The deprecated class (v0 3.3.29)
+    // copies that reference into its own `MODELS` in its `<clinit>`, so both fields hold one
+    // object, and no other `Identifier` with the same text is that object.
+    if matches!(
+        owner,
+        "net/fabricmc/fabric/api/resource/ResourceReloadListenerKeys"
+            | "net/fabricmc/fabric/api/resource/v1/reloader/ResourceReloaderKeys$Client"
+    ) && name == "MODELS"
+        && descriptor == "Lnet/minecraft/resources/Identifier;"
+    {
+        return Some(crate::runtime::host_ids::static_identifier("minecraft:models"));
+    }
     let text = match owner {
         "net/fabricmc/fabric/api/resource/v1/reloader/ResourceReloaderKeys" => match name {
             "BEFORE_VANILLA" => "fabric:before_vanilla",
@@ -292,7 +305,6 @@ pub(crate) fn static_field(owner: &str, name: &str, descriptor: &str) -> Option<
             "GRASS_COLOR" => "minecraft:grass_color",
             "ATLAS" => "minecraft:atlas",
             "LANGUAGES" => "minecraft:languages",
-            "MODELS" => "minecraft:models",
             "PARTICLES" => "minecraft:particles",
             "SHADERS" => "minecraft:shaders",
             "SOUNDS" => "minecraft:sounds",
@@ -811,6 +823,42 @@ pub(crate) fn runtime_instance_call<H: Host>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_models_reload_key_is_one_object_under_both_of_its_names() {
+        const LEGACY: &str = "net/fabricmc/fabric/api/resource/ResourceReloadListenerKeys";
+        const CLIENT: &str =
+            "net/fabricmc/fabric/api/resource/v1/reloader/ResourceReloaderKeys$Client";
+        const ID: &str = "Lnet/minecraft/resources/Identifier;";
+        let field = |owner: &str, name: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: ID.into(),
+        };
+        let mut host = StdHost::with_counted_history();
+        for owner in [LEGACY, CLIENT] {
+            let value = host.get_static(&field(owner, "MODELS")).unwrap();
+            let Value::Host(handle) = &value else {
+                panic!("{owner}: {value:?}");
+            };
+            // One kind and one key, canonical: one object. A made Identifier is another kind.
+            assert!(handle.kind() == HostKind::FabricStaticIdentifier);
+            assert_eq!(handle.key(), "minecraft:models");
+            assert!(handle.canonical() && host.is_strongly_reachable_handle(handle));
+        }
+        assert!(host.unknown_host_calls().is_empty());
+
+        // The exact field only.
+        assert!(static_field(LEGACY, "MODELS", "Ljava/lang/Object;").is_none());
+        assert!(static_field(CLIENT, "MODELS", "Ljava/lang/Object;").is_none());
+        // The legacy class's other keys are not modelled, and each read still counts.
+        for name in ["SOUNDS", "FONTS", "LANGUAGES", "TEXTURES", "FUNCTIONS"] {
+            let _ = host.get_static(&field(LEGACY, name));
+            let counted = (format!("{LEGACY}#{name}{ID}"), 1);
+            assert!(host.unknown_host_calls().contains(&counted), "{name}");
+        }
+        assert_eq!(host.unknown_host_calls().len(), 5);
+    }
 
     #[test]
     fn a_helper_names_the_loader_of_its_own_pack_type() {

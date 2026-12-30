@@ -3756,6 +3756,41 @@ impl StdHost {
         })
     }
 
+    /// In 26.3 the single-key RegistryCodecs.holder calls RegistryFixedCodec.create,
+    /// which allocates and stores the key. A merged method or an added interface
+    /// could replace a Codec default, even without an injector on the factory.
+    pub fn fixed_holder_codec_exact(&self) -> bool {
+        [
+            "net/minecraft/core/registries/codec/RegistryCodecs",
+            "net/minecraft/core/registries/codec/RegistryFixedCodec",
+            // DFU 10.0.21. The parent byte pins exclude library drift, but cannot
+            // see edits that Fabric would apply. Check the default implementations,
+            // the wrappers they construct and the bases those constructors call.
+            "com/mojang/serialization/Codec",
+            "com/mojang/serialization/Encoder",
+            "com/mojang/serialization/Decoder",
+            "com/mojang/serialization/MapCodec",
+            "com/mojang/serialization/MapCodec$2",
+            "com/mojang/serialization/MapEncoder",
+            "com/mojang/serialization/MapDecoder",
+            "com/mojang/serialization/MapEncoder$Implementation",
+            "com/mojang/serialization/MapDecoder$Implementation",
+            "com/mojang/serialization/CompressorHolder",
+            "com/mojang/serialization/Compressable",
+            "com/mojang/serialization/Keyable",
+            "com/mojang/serialization/codecs/FieldEncoder",
+            "com/mojang/serialization/codecs/FieldDecoder",
+            "com/mojang/serialization/codecs/OptionalFieldCodec",
+            "com/mojang/serialization/codecs/ListCodec",
+            // CompressorHolder creates this initially empty cache.
+            "it/unimi/dsi/fastutil/objects/Object2ObjectArrayMap",
+            "it/unimi/dsi/fastutil/objects/AbstractObject2ObjectMap",
+            "it/unimi/dsi/fastutil/objects/AbstractObject2ObjectFunction",
+            "it/unimi/dsi/fastutil/objects/ObjectArrays",
+        ]
+        .into_iter()
+        .all(|class| self.game_class_untargeted(class))
+    }
     /// Whether no selected game Mixin has code in `ExtraCodecs.nonEmptyHolderSet(Codec)` or in the
     /// two lambdas its result keeps (javap of 26.3). The rest is `Codec.validate`. `Absent`: true;
     /// `Pending`: false.
@@ -9146,6 +9181,70 @@ mod tests {
         let mut pending = StdHost::new();
         pending.install_game_mixins(GameMixins::Pending);
         assert!(!pending.nonempty_holder_set_codec_exact());
+    }
+
+    #[test]
+    fn fixed_holder_checks_the_factory_and_inherited_defaults() {
+        const FIXED: &str = "net/minecraft/core/registries/codec/RegistryFixedCodec";
+        let cases = [
+            (
+                "net/minecraft/core/registries/codec/RegistryCodecs",
+                "holder",
+            ),
+            (FIXED, "create"),
+            (FIXED, "fieldOf"),
+            ("com/mojang/serialization/Codec", "listOf"),
+            ("com/mojang/serialization/Encoder", "fieldOf"),
+            ("com/mojang/serialization/Decoder", "fieldOf"),
+            ("com/mojang/serialization/MapCodec", "of"),
+            ("com/mojang/serialization/MapCodec$2", "<init>"),
+            (
+                "com/mojang/serialization/MapDecoder$Implementation",
+                "<init>",
+            ),
+            (
+                "com/mojang/serialization/MapEncoder$Implementation",
+                "<init>",
+            ),
+            ("com/mojang/serialization/CompressorHolder", "<init>"),
+            ("com/mojang/serialization/codecs/FieldEncoder", "<init>"),
+            ("com/mojang/serialization/codecs/FieldDecoder", "<init>"),
+            ("com/mojang/serialization/codecs/ListCodec", "<init>"),
+            (
+                "com/mojang/serialization/codecs/OptionalFieldCodec",
+                "<init>",
+            ),
+            (
+                "it/unimi/dsi/fastutil/objects/Object2ObjectArrayMap",
+                "<init>",
+            ),
+            ("net/minecraft/util/ExtraCodecs", "holder"),
+        ];
+        let sources: Vec<_> = cases.iter().enumerate().map(|(i, (target, method))| {
+            let name = format!("HolderHook{i}");
+            mixin(
+                &name,
+                &target.replace('/', "."),
+                &format!(
+                    "public class {name} {{ @Inject(method = \"{method}\", at = @At(\"TAIL\")) private static void hook(CallbackInfo ci) {{ demo.Absent.call(); }} }}"
+                ),
+            )
+        }).collect();
+        let Some(classes) = classes(&sources) else {
+            return;
+        };
+        for (i, (target, _)) in cases.into_iter().enumerate() {
+            let host = host(&classes, &[(&format!("demo/HolderHook{i}"), target)]);
+            assert_eq!(
+                host.fixed_holder_codec_exact(),
+                target == "net/minecraft/util/ExtraCodecs",
+                "{target}"
+            );
+        }
+        assert!(StdHost::new().fixed_holder_codec_exact());
+        let mut pending = StdHost::new();
+        pending.install_game_mixins(GameMixins::Pending);
+        assert!(!pending.fixed_holder_codec_exact());
     }
 
     /// Lithostitched's own accessor makes `PlacedFeature.feature` mutable, which does not reach

@@ -474,14 +474,15 @@ impl JvmCommands {
                 Ok(before) => before,
                 Err(why) => return Ok(not_run(why)),
             };
-            let returned = env
-                .call_method(
+            let returned = bridge::mod_call(|| {
+                env.call_method(
                     self.commands[call.command].as_obj(),
                     "run",
                     "(Lcom/mojang/brigadier/context/CommandContext;)I",
                     &[JValue::Object(&context)],
                 )
-                .and_then(|v| v.i());
+            })
+            .and_then(|v| v.i());
             let end = match returned {
                 Ok(result) => CommandEnd::Returned(result),
                 Err(error) => thrown(env, &error, before),

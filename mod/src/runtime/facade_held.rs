@@ -1,9 +1,9 @@
-//! What the clicking player holds, for a block click's listeners: `getMainHandItem()` and
-//! `getOffhandItem()` of a `UseBlock` firing.
+//! What the clicking player holds, for a block click's listeners: `getMainHandItem()`,
+//! `getOffhandItem()` and `getItemInHand(hand)` of a `UseBlock` firing.
 //!
 //! Carry On's `PickupHandler.canCarryGeneral` starts with both, and asks each stack `isEmpty()`.
 //!
-//! **What 26.3 does** (javap -c -p of the 26.3 game jar): `LivingEntity` alone declares both. Each is
+//! **What 26.3 does** (javap -c -p of the 26.3 game jar): `LivingEntity` declares all three. Each is
 //! `getItemBySlot(MAINHAND)` or `(OFFHAND)`, which is `equipment.get(slot)`; a player's `equipment`
 //! is the `PlayerEquipment` that `Player.createEquipment` makes.
 //!
@@ -26,7 +26,7 @@
 //!   a two-handed weapon, and otherwise changes nothing. Known by its SHA-256, it leaves the main
 //!   hand and an empty off hand as they are. Which weapons are two-handed is not known here, so
 //!   an off hand that holds something refuses beside it.
-//! - `getItemInHand` and `isCreative` still refuse at a block click, as before.
+//! - `isCreative` still refuses at a block click.
 //!
 //! **An attack** (`AttackEntity`) reads the main hand by the same rules, through
 //! `getItemInHand(MAIN_HAND)` too: `LivingEntity` declares it, as `getItemBySlot(MAINHAND)`. The
@@ -83,7 +83,7 @@ pub(crate) fn owns(event: GameEvent) -> bool {
 
 /// Whether `r` reads a hand here in a firing of `event`.
 pub(crate) fn reads(event: GameEvent, r: &MethodRef) -> bool {
-    owns(event) && (is_read(r) || event == GameEvent::AttackEntity && is_in_hand(r))
+    owns(event) && (is_read(r) || is_in_hand(r))
 }
 
 fn is_in_hand(r: &MethodRef) -> bool {
@@ -198,14 +198,17 @@ impl StdHost {
             return None;
         }
         let stack = self.clicked_hand(uuid, off)?;
-        self.hand_read_kept(r, off, stack.is_none()).then(|| {
-            let hand = if off { "off" } else { "main" };
-            let key = format!("{STACK}{uuid:032x}/click/{}/{hand}", firing.click);
-            match stack {
-                Some(stack) => Value::Host(crate::runtime::HostRef::event_stack(key, &stack.item)),
-                None => crate::runtime::game_object::server_value(key),
-            }
-        })
+        // Do not extend the legacy Better Combat digest allowlist to `UseBlock` `getItemInHand`.
+        let allow_better_combat = !(firing.event == GameEvent::UseBlock && is_in_hand(r));
+        self.hand_read_kept_inner(r, off, stack.is_none(), allow_better_combat)
+            .then(|| {
+                let hand = if off { "off" } else { "main" };
+                let key = format!("{STACK}{uuid:032x}/click/{}/{hand}", firing.click);
+                match stack {
+                    Some(stack) => Value::Host(crate::runtime::HostRef::event_stack(key, &stack.item)),
+                    None => crate::runtime::game_object::server_value(key),
+                }
+            })
     }
 
     /// A nonempty stack can cross as ItemStack only during the firing that read it.
@@ -252,8 +255,20 @@ impl StdHost {
     /// Whether no Mixin of the launch may change what `r`, the read of one hand, answers for a
     /// server player; `empty` is whether the hand holds nothing.
     pub(crate) fn hand_read_kept(&self, r: &MethodRef, off: bool, empty: bool) -> bool {
+        self.hand_read_kept_inner(r, off, empty, true)
+    }
+
+    fn hand_read_kept_inner(
+        &self,
+        r: &MethodRef,
+        off: bool,
+        empty: bool,
+        allow_better_combat: bool,
+    ) -> bool {
+        const GET_INVENTORY: &str = "()Lnet/minecraft/world/entity/player/Inventory;";
         let none = |_: &str| false;
-        let better_combat = |mixin: &str| (!off || empty) && self.better_combat_known(mixin);
+        let better_combat =
+            |mixin: &str| allow_better_combat && (!off || empty) && self.better_combat_known(mixin);
         RECEIVERS.iter().all(|owner| {
             let known: &dyn Fn(&str) -> bool = if *owner == LIVING {
                 &better_combat
@@ -274,7 +289,15 @@ impl StdHost {
         ]
         .iter()
         .all(|owner| self.game_method_untouched(owner, "get", BY_SLOT, &none))
-            && (off || self.game_method_untouched(INVENTORY, "getSelectedItem", READ, &none))
+            && (off
+                || ([
+                    "net/minecraft/server/level/ServerPlayer",
+                    "net/minecraft/world/entity/player/Player",
+                ]
+                .iter()
+                .all(|owner| {
+                    self.game_method_untouched(owner, "getInventory", GET_INVENTORY, &none)
+                }) && self.game_method_untouched(INVENTORY, "getSelectedItem", READ, &none)))
     }
 
     /// Whether no Mixin of the launch may change what `r` answers on a stack. `getCount`,
@@ -445,6 +468,18 @@ mod tests {
                 let mut host = host_with(firing);
                 let read = hand(&mut host, "2.1", name).unwrap();
                 assert_eq!(hand(&mut host, "2.1", name).as_ref(), Some(&read));
+                let which = if name == MAIN {
+                    "MAIN_HAND"
+                } else {
+                    "OFF_HAND"
+                };
+                for owner in RECEIVERS {
+                    let arg = Value::Ref(Some(format!("{HAND_ENUM}{which}")));
+                    let by_hand = host
+                        .invoke_instance(&method(owner, (IN_HAND, BY_HAND)), &player("2.1"), &[arg])
+                        .unwrap();
+                    assert_eq!(by_hand, read, "{owner}");
+                }
                 let empty = Value::Int(i32::from(held.is_none()));
                 let count = Value::Int(held.as_ref().map_or(0, |held| held.count));
                 assert_eq!(ask(&mut host, &read, ITEM_STACK, IS_EMPTY), Some(empty));
@@ -555,10 +590,9 @@ mod tests {
         host.set_game_event_firing(Some(attack(bread())));
         assert_ne!(in_hand(&mut host, "2.1", "MAIN_HAND").unwrap(), old);
         assert_eq!(is(&mut host, &old, item("minecraft:bread")), None);
-        // A block click still answers neither call.
+        // A block click can read the stack, but still cannot compare its type.
         let mut host = host_with(click(Some([bread(), None])));
-        assert_eq!(in_hand(&mut host, "2.1", "MAIN_HAND"), None);
-        let read = hand(&mut host, "2.1", MAIN).unwrap();
+        let read = in_hand(&mut host, "2.1", "MAIN_HAND").unwrap();
         assert_eq!(is(&mut host, &read, item("minecraft:bread")), None);
     }
 
@@ -608,6 +642,12 @@ mod tests {
                 .as_ref()
                 .and_then(|read| is(&mut host, read, item("minecraft:bread")));
             assert_eq!((read.is_some(), same == Some(true)), expected, "{class}");
+            host.set_game_event_firing(Some(click(Some([stack("minecraft:bread", 2), None]))));
+            assert_eq!(
+                in_hand(&mut host, "2.1", "MAIN_HAND").is_some(),
+                expected.0,
+                "{class}"
+            );
         }
     }
 
@@ -621,6 +661,12 @@ mod tests {
                 firing.context.off_hand = Some(clicked == OFF);
                 let mut host = host_with(firing);
                 assert_eq!(hand(&mut host, "2.1", other), None);
+                let unread = if other == OFF {
+                    "OFF_HAND"
+                } else {
+                    "MAIN_HAND"
+                };
+                assert_eq!(in_hand(&mut host, "2.1", unread), None);
                 let known = hand(&mut host, "2.1", clicked).unwrap();
                 let empty = Value::Int(i32::from(held.is_none()));
                 assert_eq!(ask(&mut host, &known, ITEM_STACK, IS_EMPTY), Some(empty));
@@ -659,6 +705,10 @@ mod tests {
         let mut unlisted = bread();
         unlisted.facade = EventFacade::default().into();
         for firing in [click(None), theirs, unlisted] {
+            assert_eq!(
+                in_hand(&mut host_with(firing.clone()), "2.1", "MAIN_HAND"),
+                None
+            );
             for name in [MAIN, OFF] {
                 let mut host = host_with(firing.clone());
                 assert_eq!(hand(&mut host, "2.1", name), None, "{name}");
@@ -668,6 +718,18 @@ mod tests {
         for life in ["2.0", "1.1", "2.2"] {
             let mut host = host_with(bread());
             assert_eq!(hand(&mut host, life, MAIN), None, "{life}");
+            assert_eq!(in_hand(&mut host, life, "MAIN_HAND"), None, "{life}");
+        }
+        for arg in [
+            Value::Ref(None),
+            Value::Ref(Some(format!("{HAND_ENUM}OTHER"))),
+        ] {
+            let mut host = host_with(bread());
+            let read = method(PLAYER, (IN_HAND, BY_HAND));
+            assert!(matches!(
+                host.invoke_instance(&read, &player("2.1"), &[arg]),
+                Err(NativeError::UnknownHostCall(_))
+            ));
         }
         // Outside a firing.
         assert_eq!(hand(&mut StdHost::new(), "2.1", MAIN), None);
@@ -786,6 +848,11 @@ mod tests {
             );
             assert_eq!(hand(&mut host, "2.1", MAIN).is_none(), ends, "{r:?}");
             assert_eq!(hand(&mut host, "2.1", OFF).is_none(), ends, "{r:?}");
+            assert_eq!(
+                in_hand(&mut host, "2.1", "MAIN_HAND").is_none(),
+                ends,
+                "{r:?}"
+            );
             listener.leave(call, &mut firing, &mut host);
         }
         // As a mod makes the call, and any refusal at all.
@@ -915,5 +982,87 @@ mod tests {
         assert_eq!(answers(select(&both, true), None), (false, false, false));
         // Before the launch says which Mixins it has.
         assert_eq!(answers(GameMixins::Pending, None), (false, false, false));
+    }
+
+    /// `UseBlock` `getItemInHand` does not accept the legacy Better Combat digest allowlist, and
+    /// main-hand reads also refuse a Mixin on `Player.getInventory()`.
+    #[test]
+    fn use_block_in_hand_rejects_better_combat_and_player_get_inventory() {
+        const HEAD: &str = "import org.spongepowered.asm.mixin.*; \
+             import org.spongepowered.asm.mixin.injection.*; \
+             import org.spongepowered.asm.mixin.injection.callback.*; ";
+        const PLAYER: &str = "net/minecraft/world/entity/player/Player";
+        let files = crate::runtime::facade_attributes::BETTER_COMBAT_FILES;
+        let better = files[0].0;
+        let mixins = [
+            (better, LIVING, "getItemBySlot"),
+            ("demo/GetInv", PLAYER, "getInventory"),
+        ];
+        let sources: Vec<(String, String)> = mixins
+            .iter()
+            .map(|(name, target, on)| {
+                let (package, class) = name.rsplit_once('/').unwrap();
+                (
+                    format!("{name}.java"),
+                    format!(
+                        "package {}; {HEAD}@Mixin(targets = \"{}\") public class {class} {{ \
+                         @Inject(method = \"{on}\", at = @At(\"HEAD\")) \
+                         private void h(CallbackInfo ci) {{}} }}",
+                        package.replace('/', "."),
+                        target.replace('/', "."),
+                    ),
+                )
+            })
+            .collect();
+        let sources: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        let Some(compiled) = javac("clicked-hands-strict", &sources) else {
+            return;
+        };
+        let classes: BTreeMap<String, ClassFile> = compiled
+            .into_iter()
+            .map(|(name, bytes)| (name, ClassFile::parse(&bytes).unwrap()))
+            .collect();
+        let select = |rows: &[(&str, &str)]| {
+            let rows: BTreeMap<String, BTreeSet<String>> = rows
+                .iter()
+                .map(|(mixin, target)| ((*mixin).to_owned(), [(*target).to_owned()].into()))
+                .collect();
+            let mut selection = Selection::build(&rows, vec![], &|name| classes.get(name));
+            let mut launch = LaunchClasses::default();
+            for (file, digest) in files {
+                let edges = MixinInterfaces {
+                    is_interface: false,
+                    accessor: false,
+                    declared: vec![],
+                    soft: vec![],
+                };
+                launch.mixins.insert(file.to_owned(), (digest, edges));
+            }
+            selection.launch_classes = Some(launch);
+            GameMixins::Selected(Arc::new(selection))
+        };
+        let torch = || stack("minecraft:torch", 1);
+        // Even with Better Combat's pinned digest, `UseBlock` `getItemInHand` refuses both hands.
+        let mut host = StdHost::new();
+        host.install_game_mixins(select(&[(better, LIVING)]));
+        host.set_game_event_firing(Some(click(Some([torch(), None]))));
+        assert_eq!(in_hand(&mut host, "2.1", "MAIN_HAND"), None);
+        let mut empty_off = click(Some([None, None]));
+        empty_off.context.off_hand = Some(true);
+        let mut host = host_with(empty_off);
+        host.install_game_mixins(select(&[(better, LIVING)]));
+        assert_eq!(in_hand(&mut host, "2.1", "OFF_HAND"), None);
+
+        // A Mixin on `Player.getInventory()` refuses main-hand reads while leaving off-hand reads.
+        let mut host = StdHost::new();
+        host.install_game_mixins(select(&[("demo/GetInv", PLAYER)]));
+        host.set_game_event_firing(Some(click(Some([torch(), torch()]))));
+        assert_eq!(hand(&mut host, "2.1", MAIN), None);
+        assert_eq!(in_hand(&mut host, "2.1", "MAIN_HAND"), None);
+        assert!(hand(&mut host, "2.1", OFF).is_some());
+        assert!(in_hand(&mut host, "2.1", "OFF_HAND").is_some());
     }
 }

@@ -43,6 +43,7 @@ mod handles;
 mod holder_references;
 mod item_values;
 mod lanes;
+mod live_translations;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -72,6 +73,8 @@ mod vec3_values;
 mod voxel_shapes;
 mod worker_files;
 pub use attachment_targets::player_cloned;
+pub(crate) use live_translations::running_mod_call;
+pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
 pub use server_views::{begin_failed_server_stopped, begin_server_stopped, set_server_levels};
@@ -262,7 +265,7 @@ pub struct State {
     server_stopped: bool,
     /// The event stacks made for the running listener, while one that keeps none runs
     /// (`stack_window`).
-    stack_window: Option<Vec<i64>>,
+    stack_window: Option<stack_window::Made>,
     level_view_owner: Option<jni::objects::WeakRef>,
     /// How many times [`State::start_server`] started a server in this session. Every start
     /// after the first, and a start after a stop, is a second server (re-review MA1: an
@@ -5091,6 +5094,7 @@ impl State {
     /// So does `ExtraCodecs.compactListCodec` for the live `StructureProcessorType.SINGLE_CODEC`
     /// placeholder. A codec that is no placeholder takes the exact DFU factory instead.
     /// So does `ExtraCodecs.nonEmptyHolderSet` for the live `PlacedFeature.LIST_CODEC` placeholder.
+    /// The one-key `RegistryCodecs.holder` only stores its key, including null.
     /// Any other operand takes the ordinary counted call.
     fn counted_weighted<'l>(
         &mut self,
@@ -5171,6 +5175,18 @@ impl State {
                         .z()?
                 {
                     return Ok(None);
+                }
+                arg
+            }
+            (RouteKind::Static, "holder", Some(arg)) => {
+                if !recv.is_null() || !self.backend.host().fixed_holder_codec_exact() {
+                    return Ok(None);
+                }
+                if !arg.is_null() {
+                    self.refuse_if_placeholder_jobject(env, &arg)?;
+                    if !self.is_instance_of(env, &arg, "net/minecraft/resources/ResourceKey")? {
+                        return Ok(None);
+                    }
                 }
                 arg
             }
@@ -5966,6 +5982,7 @@ impl State {
         // every use (docs/hotspot/bridge.md, "Placeholders"), or is refused here, at
         // its return, when its declared type cannot have one. This is the one choke
         // point for host values going out.
+        self.stack_crosses(&value);
         if placeholder_call(&value).is_some() {
             return self.encode_placeholder(env, value, ty, false);
         }
@@ -7343,6 +7360,7 @@ impl State {
                 | CLIMATE_LIST_CALL
                 | INCLUSIVE_RANGE_CALL
                 | COMPACT_LIST_CALL
+                | FIXED_HOLDER_CALL
                 | NONEMPTY_HOLDER_SET_CALL
         ) && let Some(id) = self.handles.id(&value)
         {
@@ -11118,6 +11136,7 @@ const CLIMATE_LIST_CALL: &str = "net/minecraft/world/level/biome/Climate$Paramet
 const INCLUSIVE_RANGE: &str = "net/minecraft/util/InclusiveRange";
 const INCLUSIVE_RANGE_CALL: &str = "net/minecraft/util/InclusiveRange#codec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const COMPACT_LIST_CALL: &str = "net/minecraft/util/ExtraCodecs#compactListCodec(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
+const FIXED_HOLDER_CALL: &str = "net/minecraft/core/registries/codec/RegistryCodecs#holder(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;";
 const NONEMPTY_HOLDER_SET_CALL: &str = "net/minecraft/util/ExtraCodecs#nonEmptyHolderSet(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
 const WEIGHTED_ELEMENTS_DESC: &str =
     "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;";
@@ -11145,6 +11164,11 @@ fn weighted_method(route: &Route) -> bool {
             "codec",
             "(Lcom/mojang/serialization/MapCodec;)Lcom/mojang/serialization/Codec;"
         ) | (INCLUSIVE_RANGE, "codec", WEIGHTED_ELEMENTS_DESC)
+            | (
+                "net/minecraft/core/registries/codec/RegistryCodecs",
+                "holder",
+                "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;"
+            )
             | (
                 "net/minecraft/util/ExtraCodecs",
                 "compactListCodec" | "nonEmptyHolderSet",
@@ -13674,12 +13698,14 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                env.call_method(
-                    &action,
-                    "accept",
-                    "(Ljava/lang/Object;)V",
-                    &[JValue::Object(&value)],
-                )?;
+                mod_call(|| {
+                    env.call_method(
+                        &action,
+                        "accept",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(&value)],
+                    )
+                })?;
                 env.delete_local_ref(action)?;
                 Ok(Some(value))
             } else {
@@ -13691,9 +13717,9 @@ fn util_make<'l>(env: &mut JNIEnv<'l>, args: &JObjectArray<'l>, consumer: bool) 
                     )?;
                     return Ok(None);
                 }
-                let made = env
-                    .call_method(&factory, "get", "()Ljava/lang/Object;", &[])?
-                    .l()?;
+                let made =
+                    mod_call(|| env.call_method(&factory, "get", "()Ljava/lang/Object;", &[]))?
+                        .l()?;
                 env.delete_local_ref(factory)?;
                 Ok(Some(made))
             }

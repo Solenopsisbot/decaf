@@ -1030,18 +1030,19 @@ pub fn run_client_tasks(env: &mut JNIEnv<'_>) -> Vec<ListenerOutcome> {
             outcomes.push(Err(count("Minecraft.submit task has no runner".into())));
             continue;
         };
-        let run = env
-            .call_static_method(
+        let run = bridge::mod_call(|| {
+            env.call_static_method(
                 "decaf/rt/neoforge/Lifecycle",
                 "runWork",
                 "(Ljava/lang/Runnable;Ljava/util/concurrent/CompletableFuture;)V",
                 &[pin.runner.as_obj().into(), pin.future.as_obj().into()],
             )
-            .map(|_| crate::runtime::events::ListenerRun {
-                ran: true,
-                stop: false,
-            })
-            .map_err(|_| crate::hotspot::java_error(env));
+        })
+        .map(|_| crate::runtime::events::ListenerRun {
+            ran: true,
+            stop: false,
+        })
+        .map_err(|_| crate::hotspot::java_error(env));
         outcomes.push(run);
     }
 }
@@ -1224,7 +1225,8 @@ fn run_one(
         firing: &mut *firing,
         call: Some(entered),
     };
-    let result = call(&leave.call.as_ref().expect("entered").arguments);
+    let arguments = &leave.call.as_ref().expect("entered").arguments;
+    let result = bridge::mod_call(|| call(arguments));
     drop(leave);
     // After `leave`, which puts back what the call did to the host's copy of the firing: the
     // interpreter decides after it too (`run_game_listener`).
@@ -1377,18 +1379,18 @@ fn call_listener(
         .map(|object| jni::objects::JValue::Object(object.as_obj()))
         .collect();
     let window = bridge::stack_window::open(env, listener.event, object.as_obj());
-    let answer = env
-        .call_method(object.as_obj(), name, descriptor, &args)
-        .map_err(|_| {
-            // The exception first, then the class whose listener threw it: the text alone
-            // doesn't say which mod's listener failed.
-            let error = crate::hotspot::java_error(env);
-            match callback_class(env, object.as_obj()) {
-                Some(class) => format!("{class}: {error}"),
-                None => error,
-            }
-        })?;
+    let answer = env.call_method(object.as_obj(), name, descriptor, &args);
+    // Before the exception is read: its `toString` may be any mod's code.
     drop(window);
+    let answer = answer.map_err(|_| {
+        // The exception first, then the class whose listener threw it: the text alone
+        // doesn't say which mod's listener failed.
+        let error = crate::hotspot::java_error(env);
+        match callback_class(env, object.as_obj()) {
+            Some(class) => format!("{class}: {error}"),
+            None => error,
+        }
+    })?;
     match answer_of(listener) {
         Some(Answer::Allow) => answer.z().map(Decided::Allow).map_err(|_| {
             count(format!(

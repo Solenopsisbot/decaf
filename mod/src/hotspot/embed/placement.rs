@@ -215,14 +215,15 @@ fn run_place(env: &mut JNIEnv<'_>, request: Request<'_>, block: Value, before: M
         Ok(context) => context,
         Err(why) => return unread(env, format!("no BlockPlaceContext to hand it: {why}")),
     };
-    let answer = env
-        .call_method(
+    let answer = bridge::mod_call(|| {
+        env.call_method(
             block.as_obj(),
             PLACE,
             PLACE_DESCRIPTOR,
             &[JValue::Object(context.as_obj())],
         )
-        .and_then(|answer| answer.l());
+    })
+    .and_then(|answer| answer.l());
     match answer {
         Ok(state) => read(env, &state),
         Err(error) => threw(env, PLACE, &error, before),
@@ -292,8 +293,8 @@ fn run_shape(env: &mut JNIEnv<'_>, request: ShapeRequest<'_>, block: Value, befo
     else {
         return End::Unread("its arguments did not all cross".into());
     };
-    let answer = env
-        .call_method(
+    let answer = bridge::mod_call(|| {
+        env.call_method(
             block.as_obj(),
             SHAPE,
             SHAPE_DESCRIPTOR,
@@ -309,7 +310,8 @@ fn run_shape(env: &mut JNIEnv<'_>, request: ShapeRequest<'_>, block: Value, befo
                 JValue::Object(random.as_obj()),
             ],
         )
-        .and_then(|answer| answer.l());
+    })
+    .and_then(|answer| answer.l());
     match answer {
         Ok(state) => read(env, &state),
         Err(error) => threw(env, SHAPE, &error, before),

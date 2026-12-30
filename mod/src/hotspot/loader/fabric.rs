@@ -2261,15 +2261,16 @@ fn read_hooks(env: &mut JNIEnv, method: &str) -> Result<Vec<LaunchHook>, String>
 
 /// Run hook `index` of `Entrypoints.<method>`; `Some` is why it failed.
 fn run_hook(env: &mut JNIEnv, method: &str, index: usize) -> Result<Option<String>, String> {
-    let thrown = env
-        .call_static_method(
+    let thrown = crate::hotspot::bridge::mod_call(|| {
+        env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             method,
             "(I)Ljava/lang/String;",
             &[JValue::Int(index as i32)],
         )
-        .and_then(|v| v.l())
-        .map_err(|_| crate::hotspot::java_error(env))?;
+    })
+    .and_then(|v| v.l())
+    .map_err(|_| crate::hotspot::java_error(env))?;
     if thrown.is_null() {
         return Ok(None);
     }
@@ -2472,8 +2473,8 @@ pub fn invoke<'l>(
         })
         .map_err(|e| format!("client entrypoint thread: {e:?}"))?;
     registration_phase(Some(kind))?;
-    let result = env
-        .call_static_method(
+    let result = crate::hotspot::bridge::mod_call(|| {
+        env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "invoke",
             "(Ljava/lang/String;Ljava/lang/String;IZ)Ljava/lang/String;",
@@ -2484,7 +2485,8 @@ pub fn invoke<'l>(
                 JValue::Bool(u8::from(render)),
             ],
         )
-        .map_err(|_| crate::hotspot::java_error(env));
+    })
+    .map_err(|_| crate::hotspot::java_error(env));
     registration_phase(None)?;
     result
 }

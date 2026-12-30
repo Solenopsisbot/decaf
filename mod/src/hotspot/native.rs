@@ -17,6 +17,7 @@ pub fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
 #[cold]
 #[inline(never)]
 fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
+    crate::hotspot::bridge::stack_window::panicked();
     // Even dropping a user-defined panic payload may unwind.
     if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         std::mem::forget(second);
@@ -33,7 +34,7 @@ pub fn boundary<'local, T: Copy>(
         return fallback;
     };
     let ladder = crate::runtime::epoch_ladder::enter();
-    let value = match catch(|| body(env)) {
+    let value = match catch(|| crate::hotspot::bridge::native_body(|| body(env))) {
         Some(value) => value,
         None => {
             throw_panic(env);
