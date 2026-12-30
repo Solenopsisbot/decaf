@@ -1816,10 +1816,21 @@ fn resolve(
         .collect();
     // The host answers the mod set Fabric selected and its builtins, and nothing else as
     // loaded: no Fabric API stand-in (`StdHost::with_real_fabric_selection`).
+    // B1: install the gate's state (`GameMixins::Pending`, game version, jar digest) BEFORE any
+    // mod code can run (`fabric_load_decisions`, `run_selected_bootstrap_injectors`,
+    // `check_fabric_entrypoint` / config plugins). Absent means unknown; pending ensures every
+    // game member counts until real Mixin selection settles on the JVM.
     let mut seed = StdHost::with_counted_history()
         .with_environment_type(side)
         .with_real_fabric_selection()
         .with_neoforge_game_classes(false);
+    seed.install_game_mixins(crate::runtime::GameMixins::Pending);
+    if let Some(version) = exact_builtins.get("minecraft") {
+        seed = seed.with_game_version(version);
+    }
+    if !client && let Some(digest) = game_jar {
+        seed = seed.with_game_jar_sha256(digest);
+    }
     if let Some(raw) = &config.load_late {
         seed.set_fabric_load_late(raw);
     }

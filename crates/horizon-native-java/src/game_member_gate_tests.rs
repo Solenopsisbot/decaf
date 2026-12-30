@@ -400,9 +400,11 @@ fn a_text_and_a_field_ask_only_what_makes_them() {
 }
 
 #[test]
-fn a_launch_without_a_selection_answers_and_a_pending_one_counts() {
+fn a_launch_without_a_selection_counts_and_a_pending_one_counts() {
     let mut host = StdHost::new();
-    assert!(host.admits_game_member(&member(RANGE)));
+    // B1: GameMixins::Absent means unknown (never "no Mixins"), so every game member counts.
+    assert!(!host.admits_game_member(&member(RANGE)));
+    assert!(host.admits_game_member(&member(("demo/Mod", "a", "()V"))));
     host.install_game_mixins(GameMixins::Pending);
     assert!(!host.admits_game_member(&member(RANGE)));
     assert!(host.admits_game_member(&member(("demo/Mod", "a", "()V"))));
@@ -950,5 +952,146 @@ fn bw8_version_query_inherited_member_mojang_text_and_client_item_maker() {
     assert!(
         !item_host.admits_game_call(&member((SOUND, "getRange", "(F)F")), Some(&client_item)),
         "B-W8(4): admits_maker skipped client/item/ handles"
+    );
+}
+
+#[test]
+fn b1_absent_gate_state_counts_game_members_inherited_calls_and_bootstrap_injectors() {
+    // Smallest input: a fresh StdHost (GameMixins::Absent, no version/jar) must count every
+    // game member, inherited game member, Object.toString on a game handle, and exact_identifier.
+    let host = StdHost::new();
+    assert!(
+        !host.admits_game_member(&member(RANGE)),
+        "B1: GameMixins::Absent admitted SoundEvent.getRange"
+    );
+    assert!(
+        !host.admits_game_member(&member(TRY_PARSE)),
+        "B1: GameMixins::Absent admitted Identifier.tryParse"
+    );
+    assert!(
+        !host.admits_inherited_member(
+            &[SOUND.to_owned()],
+            &member(("demo/Sub", "getRange", "(F)F"))
+        ),
+        "B1: GameMixins::Absent admitted inherited game member"
+    );
+    let id_handle = Value::Host(crate::HostRef::new(
+        crate::HostKind::JarObject,
+        "net/minecraft/resources/Identifier#1",
+    ));
+    assert!(
+        !host.admits_game_call(
+            &member(("java/lang/Object", "toString", TEXT)),
+            Some(&id_handle),
+        ),
+        "B1: GameMixins::Absent admitted Object.toString on game handle"
+    );
+    assert!(
+        host.exact_identifier(4, &["mod:a"]).is_none(),
+        "B1: GameMixins::Absent admitted exact_identifier"
+    );
+    // Further input of the same class: a bootstrap TAIL injector on DataComponents.<clinit>
+    // calling Identifier.fromNamespaceAndPath("m", "a") before Mixin selection must count.
+    let dir = std::env::temp_dir().join(format!("decaf-b1-bootstrap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src_dir = dir.join("src");
+    let cls_dir = dir.join("classes");
+    std::fs::create_dir_all(&cls_dir).unwrap();
+    let sources = [
+        (
+            "org/spongepowered/asm/mixin/Mixin.java",
+            "package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) public @interface Mixin { Class<?>[] value() default {}; String[] targets() default {}; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/At.java",
+            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target({}) public @interface At { String value(); }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/Inject.java",
+            "package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD) public @interface Inject { String[] method(); At[] at(); boolean cancellable() default false; }",
+        ),
+        (
+            "org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java",
+            "package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo {}",
+        ),
+        (
+            "net/minecraft/core/component/DataComponents.java",
+            "package net.minecraft.core.component; public final class DataComponents {}",
+        ),
+        (
+            "net/minecraft/resources/Identifier.java",
+            "package net.minecraft.resources; public final class Identifier { public static Identifier fromNamespaceAndPath(String ns, String p) { return null; } }",
+        ),
+        (
+            "demo/DataComponentsMixin.java",
+            "package demo; import net.minecraft.core.component.DataComponents; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.*; @Mixin(DataComponents.class) public abstract class DataComponentsMixin { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void init(CallbackInfo ci) { net.minecraft.resources.Identifier.fromNamespaceAndPath(\"m\", \"a\"); } }",
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (rel, body) in &sources {
+        let p = src_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        paths.push(p);
+    }
+    let javac_bin = std::env::var_os("JAVA_HOME")
+        .map(|h| std::path::PathBuf::from(h).join("bin/javac"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| "javac".into());
+    let status = Command::new(javac_bin)
+        .args(["--release", "17", "-d"])
+        .arg(&cls_dir)
+        .args(&paths)
+        .status()
+        .expect("javac required for B1 test");
+    assert!(status.success(), "javac failed for B1 bootstrap fixture");
+    let mixin_bytes = std::fs::read(cls_dir.join("demo/DataComponentsMixin.class")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let entries: Vec<(&str, &[u8])> = vec![
+        (
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"b1mod","version":"1.0.0","mixins":["b1mod.mixins.json"]}"#,
+        ),
+        (
+            "b1mod.mixins.json",
+            br#"{"required":true,"package":"demo","mixins":["DataComponentsMixin"]}"#,
+        ),
+        ("demo/DataComponentsMixin.class", &mixin_bytes),
+    ];
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in &entries {
+            writer.start_file(*name, opts).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let jar = crate::NativeJar::from_bytes(zip_buf.get_ref()).unwrap();
+    assert!(
+        !jar.mixin_plans_in_apply_order().is_empty(),
+        "B1 test fixture must produce a bootstrap TAIL plan"
+    );
+    let mut boot_host = StdHost::with_counted_history().with_environment_type("SERVER");
+    let mut units = [crate::BootstrapUnit {
+        runner: &jar,
+        host: &mut boot_host,
+        sources: vec![&jar],
+    }];
+    let failures =
+        crate::run_selected_bootstrap_injectors(&mut units, &crate::ExecutionBudget::UNBOUNDED);
+    assert!(
+        failures.is_empty(),
+        "unexpected bootstrap failures: {failures:?}"
+    );
+    assert!(
+        boot_host
+            .unknown_host_calls()
+            .iter()
+            .any(|(k, _)| k.contains("Identifier#fromNamespaceAndPath")),
+        "B1: bootstrap injector answered Identifier.fromNamespaceAndPath uncounted under GameMixins::Absent: {:?}",
+        boot_host.unknown_host_calls()
     );
 }

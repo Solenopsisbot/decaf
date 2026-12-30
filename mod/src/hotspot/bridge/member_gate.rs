@@ -68,10 +68,11 @@ pub(super) fn is_intrusive_holder_constructor(member: &MethodRef) -> bool {
 
 impl Backend {
     /// Whether a model may answer the member of `route` for `receiver` in this launch.
+    /// Fails closed when no session is open (`None`).
     pub(super) fn admits(&mut self, route: &Route, receiver: Option<&Value>) -> bool {
         self.session
             .as_mut()
-            .is_none_or(|session| session.host_mut().admits_game_call(&route.member, receiver))
+            .is_some_and(|session| session.host_mut().admits_game_call(&route.member, receiver))
     }
 
     /// For a native that answers `members` (`owner`, name, descriptor) without a route: whether it
@@ -87,9 +88,10 @@ impl Backend {
     }
 
     /// [`Self::answers_for`] for a native that notes its answer elsewhere, or changes nothing.
+    /// Fails closed when no session is open (`None`).
     #[must_use]
     pub(super) fn admits_members(&mut self, members: &[(&str, &str, &str)]) -> bool {
-        self.session.as_mut().is_none_or(|session| {
+        self.session.as_mut().is_some_and(|session| {
             let host = session.host_mut();
             members.iter().all(|(owner, name, descriptor)| {
                 host.admits_game_member(&MethodRef {

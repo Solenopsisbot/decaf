@@ -518,8 +518,8 @@ struct Verdict {
 
 impl StdHost {
     /// Whether a model may answer the game member `m` in this launch (module docs). True for a
-    /// member of no game class, and for every one where no selection applies (`Absent`) unless a
-    /// declared game jar digest disagrees with the table.
+    /// member of no game class. Any game member queried while `game_mixins` is `Absent` or
+    /// `Pending` counts (`Absent` means unknown, never "no Mixins").
     pub fn admits_game_member(&self, m: &MethodRef) -> bool {
         let m = self.inherited_members.get(m).unwrap_or(m);
         if !m.owner.starts_with("net/minecraft/") && !m.owner.starts_with("com/mojang/") {
@@ -532,8 +532,7 @@ impl StdHost {
             return false;
         }
         let selection = match self.game_mixins() {
-            GameMixins::Absent => return true,
-            GameMixins::Pending => return false,
+            GameMixins::Absent | GameMixins::Pending => return false,
             GameMixins::Selected(selection) => selection,
         };
         if self.game_version.as_deref() != Some(runs.version) {
@@ -568,7 +567,7 @@ impl StdHost {
         let Some(Value::Host(handle)) = receiver else {
             return true;
         };
-        if matches!(self.game_mixins(), GameMixins::Absent) || m.name.starts_with('<') {
+        if m.name.starts_with('<') {
             return true;
         }
         if !self.admits_maker(handle.key()) {
@@ -652,8 +651,7 @@ impl StdHost {
             return false;
         }
         match self.game_mixins() {
-            GameMixins::Absent => return true,
-            GameMixins::Pending => return false,
+            GameMixins::Absent | GameMixins::Pending => return false,
             GameMixins::Selected(_) => {}
         }
         if self.game_version.as_deref() != Some(runs().version) {

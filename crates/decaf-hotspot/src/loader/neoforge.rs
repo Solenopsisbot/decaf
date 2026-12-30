@@ -72,12 +72,13 @@ pub fn run(
     }
     // HotSpot runs the mod's bytecode. The host models get metadata, resources and service
     // providers only; linked classes stay off their class path.
-    let mut host = jar.try_seed_host(
-        StdHost::new()
-            .with_environment_type(side)
-            .with_metadata_only_classpath()
-            .with_neoforge_game_classes(true),
-    )?;
+    let mut seed = StdHost::new()
+        .with_environment_type(side)
+        .with_metadata_only_classpath()
+        .with_neoforge_game_classes(true);
+    // B1: never leave the gate in Absent where mod code can run.
+    seed.install_game_mixins(horizon_native_java::GameMixins::Pending);
+    let mut host = jar.try_seed_host(seed)?;
     let mut paths = ClassPath::new();
     paths.add(&jar, &path, side)?;
     for link in &args.links {

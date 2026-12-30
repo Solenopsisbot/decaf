@@ -312,3 +312,39 @@ fn bw5_unadmitted_constructor_returns_placeholder() {
     }));
     assert!(!super::is_intrusive_holder_constructor(&route.member));
 }
+
+#[test]
+fn b1_backend_admits_counts_when_session_is_none() {
+    use super::super::*;
+    let route = RouteSpec {
+        kind: RouteKind::Static,
+        member: MethodRef {
+            owner: "net/minecraft/resources/Identifier".into(),
+            name: "tryParse".into(),
+            descriptor: "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;".into(),
+        },
+    };
+    let mut state = State::try_new(
+        horizon_native_java::StdHost::new(),
+        crate::facts::Facts::default(),
+    )
+    .unwrap()
+    .with_routes([route])
+    .unwrap();
+    // Simulate no open HostSession (`session == None`): Backend::admits and admits_members
+    // must fail closed instead of answering `true`.
+    state.backend.session = None;
+    let route = Arc::clone(state.route(0).unwrap());
+    assert!(
+        !state.backend.admits(&route, None),
+        "B1: Backend::admits returned true when session is None"
+    );
+    assert!(
+        !state.backend.admits_members(&[(
+            "net/minecraft/resources/Identifier",
+            "tryParse",
+            "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;"
+        )]),
+        "B1: Backend::admits_members returned true when session is None"
+    );
+}

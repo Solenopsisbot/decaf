@@ -642,10 +642,10 @@ fn copies(args: &Args, owner: &mut Option<Vm>) -> Result<serde_json::Value, Stri
         if let Some(release) = facts.stale_release() {
             return Err(format!("refused: {}", facts::stale_surface_reason(release)));
         }
-        let _session = bridge::try_install(bridge::State::try_new(
-            StdHost::new().with_environment_type("SERVER"),
-            facts,
-        )?)?;
+        let mut host = StdHost::new().with_environment_type("SERVER");
+        // B1: never leave the gate in Absent where mod code can run.
+        host.install_game_mixins(crate::runtime::GameMixins::Pending);
+        let _session = bridge::try_install(bridge::State::try_new(host, facts)?)?;
         let rss0 = rss();
         let jars = jstrings(env, &args.jars)?;
         let facts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
