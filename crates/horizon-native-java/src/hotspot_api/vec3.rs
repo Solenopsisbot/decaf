@@ -81,13 +81,14 @@ impl StdHost {
     /// up, so a number the mod computes later may rest on it. A `boolean` is not one (a branch on
     /// it chooses between the mod's own numbers), nor is how much a `java.io` or `java.nio` call
     /// moved, nor a field of `Vec3`, whose counted read never returns. A value that may give a number
-    /// counts too ([`Self::note_counted_value`]). Nor is a `Math.random()`
-    /// that the calling method only compares ([`Self::note_compared_number`]).
+    /// counts too ([`Self::note_counted_value`]). A counted `Math.random()` returns the invented
+    /// `0.0`, so branching on a comparison of it still contaminates numeric provenance.
     pub fn counted_call_gave_a_number(&self) -> bool {
         self.counted_value_answered
-            || self.unknown_host_calls.iter().any(|(key, count)| {
-                gave_a_number(key) && !(key == RANDOM && *count <= self.unknown_host_calls.compared)
-            })
+            || self
+                .unknown_host_calls
+                .iter()
+                .any(|(key, _)| gave_a_number(key))
     }
 
     /// The call counted next answers a value the mod can use, not a placeholder, and the reference
@@ -99,9 +100,9 @@ impl StdHost {
         self.counted_numeric_answered = true;
     }
 
-    /// The next counted call is a `Math.random()` whose number its caller only compares, by a
-    /// proof over the caller's bytecode. It chooses between the mod's own numbers, as a `boolean`
-    /// does, and is part of none.
+    /// Record that the caller announced a compared `Math.random()` call. Kept for telemetry and
+    /// rewind symmetry; no longer exempts `Math.random()` from numeric provenance or thread counts,
+    /// because branching on the invented `0.0` can still choose a numeric result.
     pub fn note_compared_number(&mut self) {
         self.unknown_host_calls.compared += 1;
         if self.unknown_host_calls.on_thread {
@@ -109,8 +110,7 @@ impl StdHost {
         }
     }
 
-    /// How many calls [`Self::note_compared_number`] announced. Such a call has no operand, so it
-    /// cannot write an object of the mod's either.
+    /// How many calls [`Self::note_compared_number`] announced.
     pub fn compared_numbers(&self) -> usize {
         self.unknown_host_calls.compared
     }
@@ -126,19 +126,24 @@ impl StdHost {
         self.unknown_host_calls.thread.total
     }
 
-    /// [`Self::compared_numbers`] without those of mod threads.
+    /// Always `0`: compared `Math.random()` calls on dispatch are no longer exempted from numeric
+    /// provenance checks, so callers watching dispatch counts must observe them.
     pub fn compared_on_dispatch(&self) -> usize {
-        self.unknown_host_calls.compared - self.unknown_host_calls.thread.compared
+        0
     }
 
-    /// How many calls mod threads counted, those of [`Self::note_compared_number`] left out.
+    /// How many calls mod threads counted (without exempting compared `Math.random()` calls).
     pub fn thread_counts(&self) -> usize {
-        self.unknown_host_calls.thread.total - self.unknown_host_calls.thread.compared
+        self.unknown_host_calls.thread.total
     }
 
-    /// [`Self::thread_counts`] without the calls that could not write an object of a mod's.
+    /// [`Self::thread_counts`] without the calls proved inert ([`Self::note_thread_inert`]),
+    /// saturating at `0` so no host route can panic on subtraction underflow.
     pub fn thread_writers(&self) -> usize {
-        self.thread_counts() - self.unknown_host_calls.thread.inert
+        self.unknown_host_calls
+            .thread
+            .total
+            .saturating_sub(self.unknown_host_calls.thread.inert)
     }
 
     /// The last count was `call`, with operands of `tier`. When a mod thread made it, note whether
@@ -163,16 +168,12 @@ impl StdHost {
         let counts = &self.unknown_host_calls;
         self.counted_value_answered
             || counts.iter().any(|(key, count)| {
-                let count = count - counts.thread.calls.get(key).copied().unwrap_or(0);
-                count > 0
-                    && gave_a_number(key)
-                    && !(key == RANDOM && count <= self.compared_on_dispatch())
+                let count =
+                    count.saturating_sub(counts.thread.calls.get(key).copied().unwrap_or(0));
+                count > 0 && gave_a_number(key)
             })
     }
 }
-
-/// The one call [`StdHost::note_compared_number`] is about.
-const RANDOM: &str = "java/lang/Math#random()D";
 
 /// [`StdHost::counted_call_gave_a_number`] for one `owner#name` + descriptor key.
 fn gave_a_number(key: &str) -> bool {
@@ -233,40 +234,31 @@ mod tests {
         }
     }
 
+    const RANDOM: &str = "java/lang/Math#random()D";
+
     #[test]
-    fn a_number_that_is_only_compared_is_not_one_the_mod_computes_with() {
+    fn compared_math_random_still_contaminates_numeric_provenance_and_rewinds() {
         let mut host = StdHost::default();
         let random = crate::MethodRef {
             owner: "java/lang/Math".into(),
             name: "random".into(),
             descriptor: "()D".into(),
         };
-        host.note_compared_number();
-        host.unknown_operand_call(&random).unwrap();
-        assert!(!host.counted_call_gave_a_number());
         let mark = host.unknown_calls_mark();
-        // One that is not proved, then a proved one: a rewind takes both back.
-        host.unknown_operand_call(&random).unwrap();
         host.note_compared_number();
         host.unknown_operand_call(&random).unwrap();
         assert!(host.counted_call_gave_a_number());
+        assert_eq!(host.compared_numbers(), 1);
         host.rewind_unknown_calls(mark);
         assert!(!host.counted_call_gave_a_number());
-        assert_eq!(host.compared_numbers(), 1);
+        assert_eq!(host.compared_numbers(), 0);
         host.unknown_operand_call(&random).unwrap();
         assert!(host.counted_call_gave_a_number());
     }
 
     #[test]
-    fn a_counted_file_name_can_supply_numbers_even_after_only_comparisons() {
+    fn a_counted_file_name_can_supply_numbers() {
         let mut host = StdHost::default();
-        host.note_compared_number();
-        host.unknown_operand_call(&crate::MethodRef {
-            owner: "java/lang/Math".into(),
-            name: "random".into(),
-            descriptor: "()D".into(),
-        })
-        .unwrap();
         assert!(!host.counted_call_gave_a_number());
         assert!(!host.dispatch_call_gave_a_number());
         host.note_counted_value();
@@ -292,12 +284,9 @@ mod tests {
             descriptor: "()D".into(),
         };
         host.count_for_mod_thread(true);
-        host.note_compared_number();
-        let _ = host.unknown_operand_call(&random);
-        assert_eq!((host.thread_counts(), host.thread_writers()), (0, 0));
-        assert!(!host.counted_call_gave_a_number());
         let _ = host.unknown_operand_call(&random);
         assert_eq!((host.thread_counts(), host.thread_writers()), (1, 1));
+        assert!(host.counted_call_gave_a_number() && !host.dispatch_call_gave_a_number());
         // A string can name a class of the mod's, and an object can be its own.
         let bundle = crate::MethodRef {
             owner: "java/util/ResourceBundle".into(),
@@ -314,11 +303,54 @@ mod tests {
         assert!(host.counted_call_gave_a_number() && !host.dispatch_call_gave_a_number());
         host.count_for_mod_thread(false);
         host.note_thread_inert(&random, crate::OperandTier::Pure);
-        host.note_compared_number();
-        let _ = host.unknown_operand_call(&random);
-        assert!(!host.dispatch_call_gave_a_number());
         let _ = host.unknown_operand_call(&random);
         assert!(host.dispatch_call_gave_a_number());
         assert_eq!((host.thread_counts(), host.thread_writers()), (1, 0));
+    }
+
+    #[test]
+    fn b8_compared_random_does_not_underflow_and_marks_numeric_provenance() {
+        let random = crate::MethodRef {
+            owner: "java/lang/Math".into(),
+            name: "random".into(),
+            descriptor: "()D".into(),
+        };
+        let non_numeric = crate::MethodRef {
+            owner: "java/lang/Thread".into(),
+            name: "currentThread".into(),
+            descriptor: "()Ljava/lang/Thread;".into(),
+        };
+
+        // Negative twin: a non-numeric inert call on a mod thread does not panic, has 0 writers,
+        // and leaves numeric provenance clean.
+        let mut clean = StdHost::default();
+        clean.count_for_mod_thread(true);
+        let _ = clean.unknown_operand_call(&non_numeric);
+        clean.note_thread_inert(&non_numeric, crate::OperandTier::Pure);
+        assert_eq!(clean.thread_writers(), 0);
+        assert_eq!(clean.thread_counts(), 1);
+        assert!(!clean.counted_call_gave_a_number());
+        assert!(!clean.dispatch_call_gave_a_number());
+
+        // B8 bug 1: mod-thread Math.random() with both note_compared_number and note_thread_inert
+        // must not underflow/panic in thread_writers(), and must mark numeric provenance tainted.
+        let mut threaded = StdHost::default();
+        threaded.count_for_mod_thread(true);
+        threaded.note_compared_number();
+        let _ = threaded.unknown_operand_call(&random);
+        threaded.note_thread_inert(&random, crate::OperandTier::Pure);
+        assert_eq!(threaded.thread_writers(), 0);
+        assert_eq!(threaded.thread_counts(), 1);
+        assert!(threaded.counted_call_gave_a_number());
+        assert!(!threaded.dispatch_call_gave_a_number());
+
+        // B8 bug 2: dispatch Math.random() announced via note_compared_number still returned
+        // invented 0.0, so numeric provenance is tainted on both global and dispatch checks.
+        let mut dispatch = StdHost::default();
+        dispatch.note_compared_number();
+        let _ = dispatch.unknown_operand_call(&random);
+        assert!(dispatch.counted_call_gave_a_number());
+        assert!(dispatch.dispatch_call_gave_a_number());
+        assert_eq!(dispatch.compared_on_dispatch(), 0);
     }
 }
