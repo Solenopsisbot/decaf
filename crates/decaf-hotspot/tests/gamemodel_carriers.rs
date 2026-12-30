@@ -2575,6 +2575,7 @@ displayName="{mod_id}"
         &source,
         format!(
             r#"package probe;
+import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.concurrent.*;
@@ -2594,21 +2595,20 @@ public class NfMod {{
     static void check(boolean cond, String msg) {{
         if (!cond) throw new IllegalStateException("assertion failed: " + msg);
     }}
-    static void allocPressureUntilCollected(WeakReference<Object> control) {{
-        // Fill enough of the -Xmx64m heap to force real Young + Full GC cycles without System.gc().
+    // Java names no moment at which a WeakReference is cleared, and the collection of a
+    // fresh control object says nothing about an older object: a young collection clears the
+    // control and leaves a promoted object in place. Java does promise that soft references
+    // are cleared before OutOfMemoryError, so filling the heap forces a full collection,
+    // and HotSpot clears weak references to weakly reachable objects in it.
+    static void fullCollection() {{
+        SoftReference<Object> soft = new SoftReference<>(new Object());
         List<byte[]> junk = new ArrayList<>();
-        for (int round = 0; round < 12 && control.get() != null; round++) {{
+        try {{
+            while (true) junk.add(new byte[256 * 1024]);
+        }} catch (OutOfMemoryError full) {{
             junk.clear();
-            try {{
-                for (int i = 0; i < 220 && control.get() != null; i++) {{
-                    junk.add(new byte[256 * 1024]);
-                }}
-            }} catch (OutOfMemoryError ignored) {{
-                junk.clear();
-            }}
         }}
-        junk.clear();
-        check(control.get() == null, "allocation pressure must trigger real GC without System.gc()");
+        check(soft.get() == null, "allocation pressure must reach a full collection");
     }}
     {class_body}
 }}"#
@@ -2712,7 +2712,7 @@ fn r6_b1_pinned_singletons_keep_identity_under_allocation_pressure() {
         regItem = null;
         nfKey = null;
         loader = null;
-        allocPressureUntilCollected(new WeakReference<>(new byte[1024 * 1024]));
+        fullCollection();
 
         check(System.identityHashCode(ByteBufCodecs.VAR_INT) == codecHash, "VAR_INT identityHashCode survived GC");
         check("codec".equals(WEAK.get(ByteBufCodecs.VAR_INT)), "VAR_INT WeakHashMap entry survived GC");
@@ -2734,7 +2734,7 @@ fn r6_b1_pinned_singletons_keep_identity_under_allocation_pressure() {
         attHash = System.identityHashCode(att);
         WEAK.put(att, "att");
         att = null;
-        allocPressureUntilCollected(new WeakReference<>(new byte[1024 * 1024]));
+        fullCollection();
         check(System.identityHashCode(MY_ATT.get()) == attHash, "AttachmentType identity survived alloc pressure");
         check("att".equals(WEAK.get(MY_ATT.get())), "AttachmentType WeakHashMap entry survived alloc pressure");
     }
@@ -2789,7 +2789,7 @@ fn r6_b2_deferred_work_completable_future_matches_neoforge_oracle() {
     void onCommonSetup(FMLCommonSetupEvent event) {
         // Unsaved head future with a .thenRun chain: must stay strongly pinned until run_work.
         event.enqueueWork(() -> "chain-ok").thenRun(() -> CHAIN_RAN.set(true));
-        allocPressureUntilCollected(new WeakReference<>(new byte[1024 * 1024]));
+        fullCollection();
 
         // Saved stage-1 future that succeeds: must stay usable and linked in stage 2.
         SAVED_STAGE1 = event.enqueueWork(() -> "stage1-val");
@@ -4666,6 +4666,7 @@ public class Attributes {
         "fabric",
         "probe/T3Mod.java",
         r#"package probe;
+import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -4762,25 +4763,18 @@ public class T3Mod {
         intr1 = null;
         intr2 = null;
 
-        WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
+        // Java names no moment at which a WeakReference is cleared. It does clear soft
+        // references before OutOfMemoryError, so filling the heap forces a full collection, in
+        // which HotSpot clears every weak reference to a weakly reachable object. A young
+        // collection would leave the objects above, which are already promoted.
+        SoftReference<Object> soft = new SoftReference<>(new Object());
         List<byte[]> junk = new ArrayList<>();
-        for (int round = 0; round < 12
-                && (control.get() != null
-                    || dynSoundRef.get() != null
-                    || standaloneRef.get() != null
-                    || intrusiveRef.get() != null);
-                round++) {
+        try {
+            while (true) junk.add(new byte[256 * 1024]);
+        } catch (OutOfMemoryError full) {
             junk.clear();
-            try {
-                for (int i = 0; i < 220 && control.get() != null; i++) {
-                    junk.add(new byte[256 * 1024]);
-                }
-            } catch (OutOfMemoryError ignored) {
-                junk.clear();
-            }
         }
-        junk.clear();
-        check(control.get() == null, "allocation pressure must trigger real GC");
+        check(soft.get() == null, "allocation pressure must reach a full collection");
         check(dynSoundRef.get() == null, "dynamic SoundEvent must remain collectable");
         check(standaloneRef.get() == null, "standalone Holder$Reference must remain collectable");
         check(intrusiveRef.get() == null, "intrusive Holder$Reference must remain collectable");
@@ -5052,6 +5046,7 @@ public class ModConfigSpec implements IConfigSpec {
         "neoforge",
         "probe/T4Mod.java",
         r#"package probe;
+import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
@@ -5130,20 +5125,18 @@ public class T4Mod {
 
         // ModConfigSpec from build() is freshly allocated and NOT pinned across GC.
         WeakReference<Object> specRef = new WeakReference<>(new ModConfigSpec.Builder().build());
-        WeakReference<Object> control = new WeakReference<>(new byte[1024 * 1024]);
+        // Java names no moment at which a WeakReference is cleared. It does clear soft
+        // references before OutOfMemoryError, so filling the heap forces a full collection, in
+        // which HotSpot clears every weak reference to a weakly reachable object. A young
+        // collection would leave the spec if it was already promoted.
+        SoftReference<Object> soft = new SoftReference<>(new Object());
         List<byte[]> junk = new ArrayList<>();
-        for (int round = 0; round < 12 && (control.get() != null || specRef.get() != null); round++) {
+        try {
+            while (true) junk.add(new byte[256 * 1024]);
+        } catch (OutOfMemoryError full) {
             junk.clear();
-            try {
-                for (int i = 0; i < 220 && control.get() != null; i++) {
-                    junk.add(new byte[256 * 1024]);
-                }
-            } catch (OutOfMemoryError ignored) {
-                junk.clear();
-            }
         }
-        junk.clear();
-        check(control.get() == null, "allocation pressure must trigger real GC");
+        check(soft.get() == null, "allocation pressure must reach a full collection");
         check(specRef.get() == null, "unreferenced ModConfigSpec must remain collectable");
     }
 }"#,
@@ -19748,7 +19741,7 @@ fn a_named_dyes_id_reaches_custom_data_after_a_counted_number() {
         let report = launch(
             "dye_id_unpinned",
             &format!(
-                "{DYE_SHELL} Shell.number(); Shell.data(net.minecraft.world.item.DyeColor.BROWN); Shell.done();"
+                "{DYE_SHELL} Shell.data(net.minecraft.world.item.DyeColor.BROWN); Shell.done();"
             ),
             &altered,
         );
