@@ -25923,3 +25923,128 @@ public class F2V7 {
         );
     }
 }
+
+/// B1 (review-bootstrap-jvm-7): `RealLoads` must never call `Stream.peek` or consume, wrap,
+/// replace, advance, or link a `Stream`, `Iterator`, `Spliterator`, or `Enumeration`. Plain JDK
+/// getters (`List.get`, `Optional.orElse`/`get`, `Arrays.copyOf`) return the identical unconsumed
+/// stream cleanly; `Boundary.Site` (`Method.invoke`) fails closed (`exact_returns` marked) while
+/// still returning the exact same unconsumed stream or iterator.
+#[test]
+fn b1_v8_stream_and_lazy_results_keep_identity_and_unconsumed() {
+    let work = work("bootstrap-v8-b1-streams");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile(
+        &[(
+            "demo/B1V8.java",
+            r#"package demo;
+import java.lang.reflect.Method;
+import java.util.*;
+import java.util.stream.Stream;
+public class B1V8 {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+
+    public static void listIdentity() {
+        Stream<String> s = Stream.of("a");
+        List<Stream<String>> list = List.of(s);
+        Stream<String> got = list.get(0);
+        if (got != s) throw new AssertionError("List.of(s).get(0) changed stream identity");
+        List<String> out = got.toList();
+        if (!List.of("a").equals(out)) throw new AssertionError("unexpected stream output: " + out);
+        sum += out.size();
+    }
+
+    public static void optionalStream() {
+        Stream<String> s = Stream.of("a");
+        Optional<Stream<String>> opt = Optional.of(s);
+        if (opt.orElse(null) != s) throw new AssertionError("Optional.orElse changed stream identity");
+        Stream<String> got = opt.get();
+        if (got != s) throw new AssertionError("Optional.get changed stream identity");
+        List<String> out = got.toList();
+        if (!List.of("a").equals(out)) throw new AssertionError("unexpected stream output: " + out);
+        sum += out.size();
+    }
+
+    public static void arrayCopyStream() {
+        Stream<String> s = Stream.of("a");
+        Stream<?>[] copy = Arrays.copyOf(new Stream<?>[]{s}, 1);
+        if (copy[0] != s) throw new AssertionError("Arrays.copyOf changed stream identity");
+        List<?> out = copy[0].toList();
+        if (!List.of("a").equals(out)) throw new AssertionError("unexpected stream output: " + out);
+        sum += out.size();
+    }
+
+    public static void reflectiveStream() throws Exception {
+        Stream<String> s = Stream.of("a");
+        Object out = Stream.class.getMethod("sequential").invoke(s);
+        if (out != s) throw new AssertionError("Method.invoke(sequential) changed stream identity");
+        List<?> elems = ((Stream<?>) out).toList();
+        if (!List.of("a").equals(elems)) throw new AssertionError("unexpected stream output: " + elems);
+        sum += elems.size();
+    }
+
+    public static Iterator<String> heldIter;
+    public static Iterator<String> returnIter() { return heldIter; }
+    public static void reflectiveIterator() throws Exception {
+        heldIter = List.of("a", "b").iterator();
+        Method m = B1V8.class.getDeclaredMethod("returnIter");
+        Object out = m.invoke(null);
+        if (out != heldIter) throw new AssertionError("Method.invoke changed iterator identity");
+        Iterator<?> it = (Iterator<?>) out;
+        if (!it.hasNext() || !"a".equals(it.next()) || !it.hasNext() || !"b".equals(it.next())) {
+            throw new AssertionError("iterator was advanced by RealLoads");
+        }
+        sum += 2;
+    }
+}"#,
+        )],
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    for (tag, entry) in [
+        ("list-identity", "demo.B1V8::listIdentity"),
+        ("optional-stream", "demo.B1V8::optionalStream"),
+        ("array-copy", "demo.B1V8::arrayCopyStream"),
+    ] {
+        let j = rt.jar(
+            &format!("b1v8-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b1v8_{}", tag.replace('-', "_")),"version":"1",
+                   "entrypoints":{"preLaunch":["demo.B1V8::quiet", entry, "demo.B1V8::quiet"]}}),
+            &["demo/B1V8"],
+            Vec::new(),
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &[], "");
+        assert_eq!(r["failed"], json!([]), "B1 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 3,
+            "B1 {tag} clean stream must stay exact: {r}"
+        );
+        assert!(
+            r["exact_returns"]["ended_by"].is_null(),
+            "B1 {tag} ended_by must be null: {r}"
+        );
+    }
+
+    for (tag, entry) in [
+        ("reflect-stream", "demo.B1V8::reflectiveStream"),
+        ("reflect-iter", "demo.B1V8::reflectiveIterator"),
+    ] {
+        let j = rt.jar(
+            &format!("b1v8-{tag}.jar"),
+            json!({"schemaVersion":1,"id":format!("b1v8_{}", tag.replace('-', "_")),"version":"1",
+                   "entrypoints":{"preLaunch":["demo.B1V8::quiet", entry, "demo.B1V8::quiet"]}}),
+            &["demo/B1V8"],
+            Vec::new(),
+        );
+        let r = rt.launch_with(&cwd, &[&j], "preLaunch,main,server", &[], "");
+        assert_eq!(r["failed"], json!([]), "B1 {tag} must not fail: {r}");
+        assert_eq!(
+            r["exact_returns"]["count"], 1,
+            "B1 {tag} reflective lazy result must fail closed at 1 while preserving identity/state: {r}"
+        );
+    }
+}
