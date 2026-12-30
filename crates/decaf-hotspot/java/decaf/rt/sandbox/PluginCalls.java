@@ -114,6 +114,11 @@ public final class PluginCalls {
     /** A plugin window of class {@code plugin} (binary name) starts on this thread. */
     public static void enter(String plugin) {
         DEPTH.get()[0]++;
+        try {
+            Boundary.pluginWindowEnter();
+        } catch (UnsatisfiedLinkError | NoSuchMethodError alone) {
+            // Standalone Java probe without native sandbox bindings.
+        }
         GameTouch.enter("plugin", plugin);
         Listener current = listener;
         if (current != null) current.enter(plugin);
@@ -131,6 +136,11 @@ public final class PluginCalls {
         if (depth[0] > 0) {
             depth[0]--;
             GameTouch.exit();
+            try {
+                Boundary.pluginWindowExit();
+            } catch (UnsatisfiedLinkError | NoSuchMethodError alone) {
+                // Standalone Java probe without native sandbox bindings.
+            }
         }
         Listener current = listener;
         if (current != null) current.exit();

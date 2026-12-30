@@ -27,9 +27,16 @@ public interface Weaving {
     /** No path supplies the class. */
     int ABSENT = 2;
 
-    /** Packages Knot never hands to Mixin or class tweakers (Fabric Loader 0.20.1). */
+    /**
+     * Packages Knot never hands to Mixin or class tweakers (Fabric Loader 0.20.1).
+     * B2 / NB5: {@code javax.}, {@code jdk.}, {@code sun.}, and {@code com.sun.} are NOT excluded
+     * by name prefix because classpath libraries (e.g. {@code com.sun.jna.*}, {@code javax.*}, or
+     * {@code --cp} classes named {@code jdk/proxy*}) live on the application loader and ARE
+     * transformed by Knot; genuine JDK platform classes are detected via
+     * {@link ClassLoader#getPlatformClassLoader()}.
+     */
     String[] KNOT_EXCLUDED = {
-        "java.", "javax.", "jdk.", "sun.", "com.sun.",
+        "java.",
         "org.apache.logging.log4j.", "org.spongepowered.", "org.objectweb.asm.",
         "com.llamalad7.mixinextras."
     };
@@ -39,7 +46,8 @@ public interface Weaving {
         for (String prefix : KNOT_EXCLUDED) {
             if (binaryName.startsWith(prefix)) return false;
         }
-        return true;
+        return ClassLoader.getPlatformClassLoader()
+                .getResource(binaryName.replace('.', '/') + ".class") == null;
     }
 
     /** What Mixin asks the mod loader that no public class loader method answers. */

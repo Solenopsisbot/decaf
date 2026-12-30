@@ -489,6 +489,15 @@ final class LibraryPolicy {
      * Their constructors are REFUSE in {@link LibraryMembers} already.
      */
     static boolean countedStaticField(String declaring, String name, String desc) {
+        // B4: static initializers under `org/apache/logging/log4j/core/*` and `log4j/util/Constants`
+        // / `PropertiesUtil` read host JVM system properties directly, diverging from real Fabric
+        // when a mod sets properties in Decaf's overlay or when host JVM properties differ.
+        if ((declaring.startsWith("org/apache/logging/log4j/core/")
+                || declaring.equals("org/apache/logging/log4j/util/Constants")
+                || declaring.equals("org/apache/logging/log4j/util/PropertiesUtil"))
+                && library(declaring)) {
+            return true;
+        }
         return switch (declaring) {
             case "org/apache/commons/lang3/SystemUtils" -> library(declaring) && isCountedSystemUtilsField(name, desc);
             case STANDARD_SYSTEM_PROPERTY -> library(declaring);

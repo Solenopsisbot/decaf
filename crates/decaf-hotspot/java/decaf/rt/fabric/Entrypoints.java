@@ -231,9 +231,16 @@ public final class Entrypoints {
             // (zfastnoise's plugin saves through nightconfig), before the first entrypoint.
             if (DRAIN != null) {
                 try {
+                    decaf.rt.sandbox.Boundary.pluginWindowEnter();
+                } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {}
+                try {
                     DRAIN.invokeExact();
                 } catch (Throwable t) {
                     // A handler's failure is counted inside; nothing escapes but a VM error.
+                } finally {
+                    try {
+                        decaf.rt.sandbox.Boundary.pluginWindowExit();
+                    } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {}
                 }
             }
         } else if (mixinRows.length == 0 && decaf.rt.mixin.Counted.isBound()) {

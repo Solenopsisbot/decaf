@@ -131,7 +131,12 @@ mod tests {
         let mut state = launch();
         crate::bridge::bootstrap_hold::real_launch_sign(1, "a look into Knot's loader".into());
         assert!(state.backend.game_use().is_some());
-        assert_eq!(state.game_ran_in_pre_launch(), None);
+        assert!(
+            state
+                .game_ran_in_pre_launch()
+                .unwrap()
+                .contains("Knot's loader")
+        );
         // A Mixin into a parent library class ends exact returns immediately.
         let mut lib = launch();
         crate::bridge::bootstrap_hold::real_launch_sign(

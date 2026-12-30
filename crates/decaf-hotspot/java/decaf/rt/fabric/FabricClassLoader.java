@@ -1188,8 +1188,16 @@ final class FabricClassLoader extends ModClassLoader {
             decaf.rt.sandbox.RealLoads.absent(name.replace('.', '/'), client);
             throw absent;
         }
-        if (type.getClassLoader() != this && isShim(name.replace('.', '/'))) {
-            decaf.rt.sandbox.RealLoads.shim(this, name.replace('.', '/'));
+        String internal = name.replace('.', '/');
+        if (type.getClassLoader() != this) {
+            decaf.rt.sandbox.RealLoads.checkParentClass(this, type);
+            if (isShim(internal)) {
+                decaf.rt.sandbox.RealLoads.shim(this, internal);
+            }
+        } else if (!client && decaf.rt.sandbox.RealLoads.serverLibrary(internal)) {
+            // B5 self-attack guard: a mod bundled a class provided by a declared 26.3 server jar
+            // absent from `--cp`, which real Fabric's parent classpath would load parent-first.
+            decaf.rt.sandbox.RealLoads.absent(internal, false);
         }
         // H7: a class whose weave is uncertain counts on every load, a parent library's too.
         if (weaving != null) weaving.loaded(name);

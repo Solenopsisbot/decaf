@@ -663,8 +663,20 @@ public final class Boundary {
     public static Object countedField(String owner, String name, String desc) {
         // The declared type, so a type that cannot have a placeholder (a final enum such as
         // Guava's StandardSystemProperty) refuses at the read instead of failing Rewrite's
-        // checkcast with a ClassCastException the mod could catch.
-        Class<?> result = desc.equals("Ljava/lang/String;") ? String.class : Object.class;
+        // checkcast with a ClassCastException the mod could catch, and primitive fields (B4:
+        // log4j/core/util/Constants.ENABLE_THREADLOCALS) unbox cleanly without ClassCastException.
+        Class<?> result = switch (desc) {
+            case "Z" -> boolean.class;
+            case "B" -> byte.class;
+            case "S" -> short.class;
+            case "C" -> char.class;
+            case "I" -> int.class;
+            case "J" -> long.class;
+            case "F" -> float.class;
+            case "D" -> double.class;
+            case "Ljava/lang/String;" -> String.class;
+            default -> Object.class;
+        };
         if ((desc.startsWith("L") || desc.startsWith("[")) && !desc.equals("Ljava/lang/String;")) {
             try {
                 // An array type (Guava's private `$VALUES`) resolves to its array class, which
@@ -676,6 +688,7 @@ public final class Boundary {
                 result = Object.class;
             }
         }
+        RealLoads.countedStaticField(owner, name);
         return counted(owner, name, desc, result);
     }
 
@@ -2724,6 +2737,20 @@ public final class Boundary {
                     if (exposesStandardSystemProperty(entry)) return counted(owner, name, desc, result);
                 }
             }
+            // B2 / B3 / B4: any class returned to mod code through a guarded lookup (`ClassLoader.loadClass`,
+            // `Lookup.findClass`, bulk class lookup, etc.) must pass the verified parent-class gate.
+            if (LibraryPolicy.classLookup(owner, name, desc) || Policy.classLoaderLookup(owner, name)
+                    || (receiver instanceof MethodHandles.Lookup && name.equals("findClass"))) {
+                ModClassLoader mcl = lookup.lookupClass().getClassLoader() instanceof ModClassLoader m ? m : null;
+                if (answer instanceof Class<?> cls) {
+                    RealLoads.checkParentClass(mcl, cls);
+                } else if (isStatic && LibraryPolicy.bulkClassLookup(owner, name, desc)
+                        && answer instanceof List<?> classes) {
+                    for (Object entry : classes) {
+                        if (entry instanceof Class<?> cls) RealLoads.checkParentClass(mcl, cls);
+                    }
+                }
+            }
             // P2-B: inside PluginCalls.inWindow(), a library class-lookup wrapper resolving a
             // shimmed game class counts file-inertly.
             if (!countedClassLookup && PluginCalls.inWindow() && LibraryPolicy.classLookup(owner, name, desc)) {
@@ -3805,11 +3832,29 @@ public final class Boundary {
      */
     static native void initializedByName(String internal);
 
+    /** B2: loader-aware {@link #initializedByName} deciding JDK vs non-JDK by defining loader. */
+    static native void initializedByNameLoader(String internal, boolean nonPlatform);
+
     /** {@link RealLoads}. Like {@link #initializedByName}, it takes no lock but its own. */
     static native void realLaunchSign(int kind, String what);
 
     /** Tell the JVMTI class watch which {@link ClassLoader} defines this launch's mod classes. */
     public static native void registerModLoader(ClassLoader loader);
+
+    /** B1: register a supervised mod thread with its starting/ancestor entrypoint in the JVMTI watch. */
+    public static native void registerModThread(Thread thread);
+
+    /** B3: bracket Mixin config plugin and deferred handler windows during {@code open}. */
+    public static native void pluginWindowEnter();
+
+    /** B3: paired with {@link #pluginWindowEnter()}. */
+    public static native void pluginWindowExit();
+
+    /** B5: whether {@code internal} belongs to a declared 26.3 server jar absent from `--cp`. */
+    static native boolean isMissingServerClasspathClass(String internal);
+
+    /** B5: whether {@code internal} belongs to any declared 26.3 server classpath jar. */
+    static native boolean isDeclaredServerClasspathClass(String internal);
 
     /**
      * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in

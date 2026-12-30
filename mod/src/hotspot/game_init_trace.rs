@@ -20,11 +20,12 @@ use crate::runtime::MethodRef;
 use crate::runtime::cow_io::FilesChange;
 use jni::JNIEnv;
 use jni::objects::JObject;
-use jni::sys::{jclass, jint, jobject};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{jclass, jint, jobject, jvalue};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -740,31 +741,47 @@ fn signature_internal_name(signature: &str) -> Option<&str> {
 }
 
 /// The short proven-inert list for classes defined by the parent/application class loader.
-/// Each entry has a proof in `docs/hotspot/mixin.md` and a dedicated test.
+/// Each entry has a three-sentence proof in `docs/hotspot/mixin.md`, is code-source-verified in
+/// `RealLoads.isVerifiedInertClass`, and has a dedicated test.
+///
+/// Explicitly NOT on this list:
+/// - `jdk/proxy*` / `jdk/MHProxy*` (B2: never trusted by name; verified live via module/proxy/hidden)
+/// - `org/apache/logging/log4j/core/*`, `log4j/util/{Constants,PropertiesUtil,StackLocator}`,
+///   `log4j/status/*`, `log4j/spi/*` except `StandardLevel` (B4: read host system properties)
+/// - `net/fabricmc/loader/impl/*` except Decaf's `MixinServiceKnot` (NB3)
+/// - `com/google/*`, `org/slf4j/*`, `org/apache/logging/slf4j/*` (B3)
 pub(crate) fn is_proven_inert(name: &str, facts: Option<&Facts>) -> bool {
-    // 1. Decaf's own runtime (bridge, sandbox, loader, Mixin service — including Decaf's
-    //    `MixinServiceKnot` in `crates/decaf-hotspot/java/decaf/rt/mixin/impl/MixinServiceKnot.java`).
+    // 1. Decaf's own runtime (bridge, sandbox, loader, Mixin service — code-source-verified
+    //    against `decaf.rt.Driver.class` in `RealLoads.isVerifiedInertClass`).
     if name.starts_with("decaf/rt/")
         || name == "net/fabricmc/loader/impl/launch/knot/MixinServiceKnot"
         || name.starts_with("net/fabricmc/loader/impl/launch/knot/MixinServiceKnot$")
     {
         return true;
     }
-    // 2. JDK-generated dynamic proxy classes defined on the parent loader by `java.lang.reflect.Proxy`
-    //    (`jdk/proxy<N>/$Proxy...`) or `java.lang.invoke.MethodHandleProxies` (`jdk/MHProxy<N>/...`).
-    if is_jdk_dynamic_proxy(name) {
-        return true;
-    }
-    // 3-6. Knot-excluded infrastructure on the parent loader (ASM, Sponge Mixin, MixinExtras, Log4j2).
+    // 2-4. Knot-excluded Mixin framework on the parent loader (code-source-verified against
+    //      pinned ASM 9.10.1 / sponge-mixin 0.17.0+mixin.0.8.7 / MixinExtras 0.5.4 jars).
     if name.starts_with("org/objectweb/asm/")
         || name.starts_with("org/spongepowered/")
         || name.starts_with("com/llamalad7/mixinextras/")
-        || name.starts_with("org/apache/logging/log4j/")
     {
         return true;
     }
-    // 7. Fabric Loader entrypoint/environment markers and modelled Fabric Loader shims in `facts.txt`.
-    //    Non-shim `net/fabricmc/*` parent libraries (e.g. Fabric API or extra jars) are NOT inert.
+    // 5. Three `javap`-verified pure constant/utility classes from pinned `log4j-api-2.26.0.jar`
+    //    whose `<clinit>` reads zero host system properties, environment variables, files, or
+    //    threads (B4: all of `log4j/core/*`, `log4j/util/Constants`, `PropertiesUtil`,
+    //    `StackLocator`, `status/*`, `spi/*` except `StandardLevel` are excluded).
+    if matches!(
+        name,
+        "org/apache/logging/log4j/Level"
+            | "org/apache/logging/log4j/spi/StandardLevel"
+            | "org/apache/logging/log4j/util/Strings"
+    ) {
+        return true;
+    }
+    // 6. Fabric Loader public API markers and modelled public API shims (`net/fabricmc/api/*`
+    //    and `net/fabricmc/loader/api/*` in `facts.txt`; NB3 excludes `net/fabricmc/loader/impl/*`
+    //    and non-shim `net/fabricmc/*` / `net/fabricmc/fabric/*`).
     if matches!(
         name,
         "net/fabricmc/api/ModInitializer"
@@ -775,7 +792,7 @@ pub(crate) fn is_proven_inert(name: &str, facts: Option<&Facts>) -> bool {
     ) {
         return true;
     }
-    if (name.starts_with("net/fabricmc/api/") || name.starts_with("net/fabricmc/loader/"))
+    if (name.starts_with("net/fabricmc/api/") || name.starts_with("net/fabricmc/loader/api/"))
         && facts.is_some_and(|f| f.contains_class(name))
     {
         return true;
@@ -783,8 +800,12 @@ pub(crate) fn is_proven_inert(name: &str, facts: Option<&Facts>) -> bool {
     false
 }
 
-/// Whether `name` is a JDK dynamic proxy class (`jdk/proxy<N>/$Proxy...` or `jdk/MHProxy<N>/...`).
-fn is_jdk_dynamic_proxy(name: &str) -> bool {
+/// Fast-path candidate filter for JDK dynamic proxy classes (`jdk/proxy<N>/$Proxy...` or
+/// `jdk/MHProxy<N>/...`). NEVER sufficient on its own (B2): every candidate is queued as a
+/// `GlobalRef` and verified live via `RealLoads.isVerifiedJdkProxy(jclass)` (checking named
+/// dynamic module `jdk.proxy*` + `Proxy.isProxyClass` + null `CodeSource`, or named dynamic
+/// module `jdk.MHProxy*` + `Class.isHidden`).
+fn is_jdk_dynamic_proxy_candidate(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("jdk/proxy")
         && let Some((digits, tail)) = rest.split_once('/')
     {
@@ -816,17 +837,27 @@ pub(crate) fn classify_class(
     }
 }
 
-/// Parent libraries loaded internally by Sponge Mixin and Decaf's logging binding during `open`
-/// (config JSON parsing, Guava collections, SLF4J binding) before any entrypoint runs.
-/// After `open` finishes, only classes already loaded by `open` itself stay ignored; any newly
-/// loaded class in these packages during entrypoints is still [`ClassOrigin::Outside`].
-fn is_open_infra(name: &str) -> bool {
+/// Parent libraries loaded internally by Decaf's `install_game_logging` and Sponge Mixin's own
+/// config JSON parser during `WatchPhase::Open` strictly while `PLUGIN_WINDOW_DEPTH == 0` (B3).
+/// Excludes `com/google/common/io/` and `com/google/common/util/concurrent/` (`Family.COUNT`).
+/// Any class recorded here is:
+/// 1. Rejected if loaded while a Mixin config plugin or deferred handler runs (`PLUGIN_WINDOW_DEPTH > 0`);
+/// 2. Verified against pinned jar SHA-256s in `exact_class_outside`;
+/// 3. Snapshotted for initialization at `finish_open_watch` so post-`open` `<clinit>` marks the run;
+/// 4. Blocked on any mod/plugin access via `FabricClassLoader.lookUp` / `RealLoads.checkParentClass`.
+fn is_open_internal_parent(name: &str) -> bool {
+    if name.starts_with("com/google/common/io/")
+        || name.starts_with("com/google/common/util/concurrent/")
+    {
+        return false;
+    }
     name.starts_with("com/google/gson/")
         || name.starts_with("com/google/common/")
         || name.starts_with("com/google/thirdparty/")
         || name.starts_with("com/google/errorprone/")
         || name.starts_with("org/slf4j/")
         || name.starts_with("org/apache/logging/slf4j/")
+        || name.starts_with("org/apache/logging/log4j/")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -836,6 +867,37 @@ enum WatchPhase {
     Launch,
 }
 
+/// Fast-path gate for `on_class_load` (NB4): true once `error` is set or `first_outside` is
+/// already latched at entrypoint `0` (so no earlier rollback is possible).
+static WATCH_DONE: AtomicBool = AtomicBool::new(true);
+/// Entrypoint currently executing on the dispatch thread (`0` during `open` and before ep 0).
+static CURRENT_ENTRYPOINT: AtomicUsize = AtomicUsize::new(0);
+/// Nesting depth of active Mixin config plugin / deferred handler windows during `open` (B3).
+static PLUGIN_WINDOW_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_current_entrypoint(index: usize) {
+    CURRENT_ENTRYPOINT.store(index, Ordering::Release);
+}
+
+pub(crate) fn plugin_window_enter() {
+    PLUGIN_WINDOW_DEPTH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn plugin_window_exit() {
+    let mut cur = PLUGIN_WINDOW_DEPTH.load(Ordering::Acquire);
+    while cur > 0 {
+        match PLUGIN_WINDOW_DEPTH.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 struct ExactClassWatch {
     phase: WatchPhase,
     facts: Option<Arc<Facts>>,
@@ -843,38 +905,74 @@ struct ExactClassWatch {
     platform_loader: usize,
     parent_loader: usize,
     mod_loader: usize,
+    dispatch_thread: usize,
+    /// Supervised mod threads `(GlobalRef, born_ep)` for B1 thread-origin rollback.
+    mod_threads: Vec<(usize, usize)>,
+    /// Candidate `Parent`-loaded `jdk/proxy*` / `jdk/MHProxy*` classes queued for live JNI
+    /// verification (`GlobalRef`, `name`, `event_ep`) (B2).
+    pending_proxy_checks: Vec<(usize, String, usize)>,
     /// Classes already loaded before `begin_exact_watch` (`name -> was_initialized`).
-    before_open: BTreeMap<String, bool>,
-    /// `is_open_infra` classes loaded by Mixin/logging during `open`.
-    open_infra_loaded: BTreeSet<String>,
+    before_open: Arc<BTreeMap<String, bool>>,
+    /// `is_open_internal_parent` classes loaded internally by logging/Mixin during `open` while
+    /// `PLUGIN_WINDOW_DEPTH == 0`, mapped to `was_initialized` at `finish_open_watch` (B3).
+    open_internal_loaded: BTreeMap<String, bool>,
+    open_internal_snapshot: Arc<BTreeMap<String, bool>>,
     /// First unclassified class seen by `JVMTI_EVENT_CLASS_LOAD` on any thread.
     first_outside: Option<String>,
+    /// Earliest entrypoint index potentially affected by an unclassified class load (B1).
+    first_outside_ep: Option<usize>,
+    /// Process-wide taint latch (Rule 4): if an earlier run in the same JVM loaded an `Outside`
+    /// class into the shared JVM, a later run in the same process cannot start clean.
+    jvm_tainted_by_prior_run: Option<String>,
     /// First JVMTI setup or read error (fail closed).
     error: Option<String>,
 }
 
 impl ExactClassWatch {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             phase: WatchPhase::Inactive,
             facts: None,
             platform_loader: 0,
             parent_loader: 0,
             mod_loader: 0,
-            before_open: BTreeMap::new(),
-            open_infra_loaded: BTreeSet::new(),
+            dispatch_thread: 0,
+            mod_threads: Vec::new(),
+            pending_proxy_checks: Vec::new(),
+            before_open: Arc::new(BTreeMap::new()),
+            open_internal_loaded: BTreeMap::new(),
+            open_internal_snapshot: Arc::new(BTreeMap::new()),
             first_outside: None,
+            first_outside_ep: None,
+            jvm_tainted_by_prior_run: None,
             error: None,
+        }
+    }
+
+    fn record_outside(&mut self, reason: String, ep: usize) {
+        self.first_outside.get_or_insert_with(|| reason.clone());
+        let earliest = self.first_outside_ep.map_or(ep, |prev| prev.min(ep));
+        self.first_outside_ep = Some(earliest);
+        self.jvm_tainted_by_prior_run.get_or_insert(reason);
+        if earliest == 0 {
+            WATCH_DONE.store(true, Ordering::Release);
         }
     }
 }
 
-static EXACT_WATCH: Mutex<ExactClassWatch> = Mutex::new(ExactClassWatch::new());
+static EXACT_WATCH: OnceLock<Mutex<ExactClassWatch>> = OnceLock::new();
 
 fn watch() -> MutexGuard<'static, ExactClassWatch> {
     EXACT_WATCH
+        .get_or_init(|| Mutex::new(ExactClassWatch::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Earliest entrypoint index and reason recorded by JVMTI `ClassLoad` / proxy verification (B1).
+pub(crate) fn first_outside_event() -> Option<(usize, String)> {
+    let guard = watch();
+    Some((guard.first_outside_ep?, guard.first_outside.clone()?))
 }
 
 type SetEventNotificationMode = unsafe extern "system" fn(*mut c_void, jint, jint, jobject) -> jint;
@@ -945,18 +1043,56 @@ unsafe fn classify_loader_raw(
     LoaderKind::Other
 }
 
+/// Compute the earliest entrypoint index potentially affected by a JVMTI event arriving on
+/// `thread` (B1 ordering argument). Leaf-locked: uses raw JNI `IsSameObject` only.
+unsafe fn event_entrypoint_raw(
+    jni_raw: *mut jni::sys::JNIEnv,
+    thread: jobject,
+    guard: &ExactClassWatch,
+) -> usize {
+    if guard.phase == WatchPhase::Open {
+        return 0;
+    }
+    let Some(is_same) = (unsafe { (**jni_raw).IsSameObject }) else {
+        return 0;
+    };
+    if !thread.is_null()
+        && guard.dispatch_thread != 0
+        && unsafe { is_same(jni_raw, thread, guard.dispatch_thread as jobject) } != 0
+    {
+        return CURRENT_ENTRYPOINT.load(Ordering::Acquire);
+    }
+    if !thread.is_null() {
+        for &(gref, born_ep) in &guard.mod_threads {
+            if gref != 0 && unsafe { is_same(jni_raw, thread, gref as jobject) } != 0 {
+                return born_ep;
+            }
+        }
+    }
+    // Unsupervised / unknown thread (e.g. HotSpot Finalizer, library thread): cannot place in
+    // time relative to earlier entrypoints, so roll back conservatively to 0.
+    0
+}
+
 /// JVMTI `JVMTI_EVENT_CLASS_LOAD` callback (event 55). Runs on any thread (including background
-/// mod threads). Leaf-locked: calls only JVMTI `GetClassSignature`/`GetClassLoader`/`Deallocate`
-/// and raw JNI `IsSameObject`/`DeleteLocalRef`, never Java or the bridge lock.
+/// mod threads and HotSpot internal threads). Leaf-locked: calls only JVMTI
+/// `GetClassSignature`/`GetClassLoader`/`Deallocate` and raw JNI
+/// `IsSameObject`/`NewGlobalRef`/`DeleteLocalRef`, never Java or the bridge lock.
 unsafe extern "system" fn on_class_load(
     jvmti: *mut c_void,
     jni_raw: *mut jni::sys::JNIEnv,
-    _thread: jobject,
+    thread: jobject,
     klass: jclass,
 ) {
+    if WATCH_DONE.load(Ordering::Acquire) {
+        return;
+    }
     let mut guard = watch();
-    if guard.phase == WatchPhase::Inactive || guard.first_outside.is_some() || guard.error.is_some()
-    {
+    if guard.phase == WatchPhase::Inactive || guard.error.is_some() {
+        return;
+    }
+    let event_ep = unsafe { event_entrypoint_raw(jni_raw, thread, &guard) };
+    if guard.first_outside.is_some() && guard.first_outside_ep.is_some_and(|ep| ep <= event_ep) {
         return;
     }
     let (Ok(free_p), Ok(sig_p), Ok(loader_p)) = (
@@ -965,6 +1101,7 @@ unsafe extern "system" fn on_class_load(
         unsafe { jvmti_fn(jvmti, 57) },
     ) else {
         guard.error = Some("JVMTI class-load helpers missing".into());
+        WATCH_DONE.store(true, Ordering::Release);
         return;
     };
     let free: Deallocate = unsafe { std::mem::transmute(free_p) };
@@ -975,6 +1112,7 @@ unsafe extern "system" fn on_class_load(
     let err = unsafe { get_sig(jvmti, klass, &mut sig_ptr, std::ptr::null_mut()) };
     if err != 0 || sig_ptr.is_null() {
         guard.error = Some(format!("ClassLoad GetClassSignature failed: {err}"));
+        WATCH_DONE.store(true, Ordering::Release);
         return;
     }
     let sig_owned = unsafe {
@@ -990,6 +1128,7 @@ unsafe extern "system" fn on_class_load(
     let err = unsafe { get_loader(jvmti, klass, &mut loader) };
     if err != 0 {
         guard.error = Some(format!("ClassLoad GetClassLoader({name}) failed: {err}"));
+        WATCH_DONE.store(true, Ordering::Release);
         return;
     }
     let kind = unsafe {
@@ -1008,11 +1147,32 @@ unsafe extern "system" fn on_class_load(
     }
 
     if classify_class(name, kind, guard.facts.as_deref()) == ClassOrigin::Outside {
-        if guard.phase == WatchPhase::Open && kind == LoaderKind::Parent && is_open_infra(name) {
-            guard.open_infra_loaded.insert(name.to_owned());
+        if kind == LoaderKind::Parent && is_jdk_dynamic_proxy_candidate(name) {
+            // B2: never accept `jdk/proxy*` / `jdk/MHProxy*` by name alone; retain a GlobalRef
+            // so `exact_class_outside` verifies live module + `isProxyClass`/`isHidden`.
+            let gref = unsafe { (**jni_raw).NewGlobalRef }
+                .map_or(0, |f| unsafe { f(jni_raw, klass) as usize });
+            if gref == 0 {
+                guard.record_outside(
+                    format!("unverified proxy candidate {name} loaded (no GlobalRef)"),
+                    event_ep,
+                );
+            } else {
+                guard
+                    .pending_proxy_checks
+                    .push((gref, name.to_owned(), event_ep));
+            }
             return;
         }
-        guard.first_outside = Some(format!("unclassified class {name} loaded"));
+        if guard.phase == WatchPhase::Open
+            && kind == LoaderKind::Parent
+            && PLUGIN_WINDOW_DEPTH.load(Ordering::Acquire) == 0
+            && is_open_internal_parent(name)
+        {
+            guard.open_internal_loaded.insert(name.to_owned(), false);
+            return;
+        }
+        guard.record_outside(format!("unclassified class {name} loaded"), event_ep);
     }
 }
 
@@ -1123,6 +1283,20 @@ pub(crate) fn begin_exact_watch(env: &mut JNIEnv, facts: Option<Arc<Facts>>) {
                 g
             })
             .unwrap_or(0);
+        let dispatch_gref = env
+            .call_static_method(
+                "java/lang/Thread",
+                "currentThread",
+                "()Ljava/lang/Thread;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .map(|o| {
+                let g = new_global_ref_raw(env, &o);
+                let _ = env.delete_local_ref(o);
+                g
+            })
+            .unwrap_or(0);
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
@@ -1133,20 +1307,44 @@ pub(crate) fn begin_exact_watch(env: &mut JNIEnv, facts: Option<Arc<Facts>>) {
                 BTreeMap::new()
             }
         };
+        CURRENT_ENTRYPOINT.store(0, Ordering::Release);
+        PLUGIN_WINDOW_DEPTH.store(0, Ordering::Release);
         {
             let mut guard = watch();
             delete_global_ref_raw(env, &mut guard.platform_loader);
             delete_global_ref_raw(env, &mut guard.parent_loader);
             delete_global_ref_raw(env, &mut guard.mod_loader);
+            delete_global_ref_raw(env, &mut guard.dispatch_thread);
+            for (mut gref, _) in std::mem::take(&mut guard.mod_threads) {
+                delete_global_ref_raw(env, &mut gref);
+            }
+            for (mut gref, _, _) in std::mem::take(&mut guard.pending_proxy_checks) {
+                delete_global_ref_raw(env, &mut gref);
+            }
             guard.platform_loader = platform_gref;
             guard.parent_loader = parent_gref;
             guard.mod_loader = 0;
+            guard.dispatch_thread = dispatch_gref;
             guard.facts = facts;
-            guard.before_open = before_open;
-            guard.open_infra_loaded.clear();
-            guard.first_outside = None;
+            guard.before_open = Arc::new(before_open);
+            guard.open_internal_loaded.clear();
+            guard.open_internal_snapshot = Arc::new(BTreeMap::new());
+            // Rule 4: if a prior run in this same JVM loaded an Outside class into the shared JVM,
+            // carry that mark into this run at entrypoint 0 so a second run can never appear clean.
+            if let Some(prior) = guard.jvm_tainted_by_prior_run.clone() {
+                guard.first_outside = Some(format!("shared JVM tainted by prior run: {prior}"));
+                guard.first_outside_ep = Some(0);
+            } else {
+                guard.first_outside = None;
+                guard.first_outside_ep = None;
+            }
             guard.error = err.clone();
             guard.phase = WatchPhase::Open;
+            WATCH_DONE.store(
+                guard.error.is_some()
+                    || (guard.first_outside.is_some() && guard.first_outside_ep == Some(0)),
+                Ordering::Release,
+            );
         }
         if err.is_some() {
             return;
@@ -1184,6 +1382,55 @@ pub(crate) fn begin_exact_watch(env: &mut JNIEnv, facts: Option<Arc<Facts>>) {
         })();
         if let Err(why) = install {
             watch().error = Some(why);
+            WATCH_DONE.store(true, Ordering::Release);
+        }
+    });
+}
+
+/// Record a supervised mod thread (`child`) with the entrypoint in which it (or the earliest of
+/// its mod-started ancestors) was started (B1).
+pub(crate) fn register_mod_thread(env: &mut JNIEnv, child: &JObject) {
+    crate::hotspot::bridge::set_aside_pending(env, |env| {
+        let current = env
+            .call_static_method(
+                "java/lang/Thread",
+                "currentThread",
+                "()Ljava/lang/Thread;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .ok();
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        let child_gref = new_global_ref_raw(env, child);
+        if child_gref == 0 {
+            if let Some(c) = current {
+                let _ = env.delete_local_ref(c);
+            }
+            return;
+        }
+        let jni_raw = env.get_raw();
+        let mut guard = watch();
+        if guard.phase == WatchPhase::Inactive {
+            drop(guard);
+            let mut g = child_gref;
+            delete_global_ref_raw(env, &mut g);
+            if let Some(c) = current {
+                let _ = env.delete_local_ref(c);
+            }
+            return;
+        }
+        let born_ep = match &current {
+            Some(cur) if !cur.is_null() => unsafe {
+                event_entrypoint_raw(jni_raw, cur.as_raw(), &guard)
+            },
+            _ => 0,
+        };
+        guard.mod_threads.push((child_gref, born_ep));
+        drop(guard);
+        if let Some(c) = current {
+            let _ = env.delete_local_ref(c);
         }
     });
 }
@@ -1213,12 +1460,26 @@ pub(crate) fn register_mod_loader_from_driver(env: &mut JNIEnv) {
     });
 }
 
-/// Transition from `open` (where Mixin's own Gson/Guava/SLF4J boot runs) to `Launch` (entrypoints
-/// and background mod threads, where any newly loaded or initialized unclassified class ends `exact_returns`).
+/// Transition from `open` (where Decaf's logging binding and Mixin's own internal JSON parser run)
+/// to `Launch`. Snapshots initialization status (`GetClassStatus`) of every `open_internal_loaded`
+/// class so any class merely loaded during `open` and initialized during `Launch` marks the run (B3).
 pub(crate) fn finish_open_watch(env: &mut JNIEnv) {
     register_mod_loader_from_driver(env);
+    let init_snap = snapshot_loaded_classes(env);
     let mut guard = watch();
     if guard.phase == WatchPhase::Open {
+        match init_snap {
+            Ok(snap) => {
+                for (name, was_init) in &mut guard.open_internal_loaded {
+                    *was_init = snap.get(name).copied().unwrap_or(false);
+                }
+                guard.open_internal_snapshot = Arc::new(guard.open_internal_loaded.clone());
+            }
+            Err(why) => {
+                guard.error.get_or_insert(why);
+                WATCH_DONE.store(true, Ordering::Release);
+            }
+        }
         guard.phase = WatchPhase::Launch;
     }
 }
@@ -1227,6 +1488,7 @@ pub(crate) fn finish_open_watch(env: &mut JNIEnv) {
 pub(crate) fn stop_exact_watch(env: &mut JNIEnv) {
     const JVMTI_DISABLE: jint = 0;
     const JVMTI_EVENT_CLASS_LOAD: jint = 55;
+    WATCH_DONE.store(true, Ordering::Release);
     crate::hotspot::bridge::set_aside_pending(env, |env| {
         if let Ok(jvmti) = watch_jvmti(env)
             && let Ok(mode_p) = unsafe { jvmti_fn(jvmti, 2) }
@@ -1246,27 +1508,49 @@ pub(crate) fn stop_exact_watch(env: &mut JNIEnv) {
         delete_global_ref_raw(env, &mut guard.platform_loader);
         delete_global_ref_raw(env, &mut guard.parent_loader);
         delete_global_ref_raw(env, &mut guard.mod_loader);
+        delete_global_ref_raw(env, &mut guard.dispatch_thread);
+        for (mut gref, _) in std::mem::take(&mut guard.mod_threads) {
+            delete_global_ref_raw(env, &mut gref);
+        }
+        for (mut gref, _, _) in std::mem::take(&mut guard.pending_proxy_checks) {
+            delete_global_ref_raw(env, &mut gref);
+        }
         guard.facts = None;
-        guard.before_open.clear();
-        guard.open_infra_loaded.clear();
+        guard.before_open = Arc::new(BTreeMap::new());
+        guard.open_internal_loaded.clear();
+        guard.open_internal_snapshot = Arc::new(BTreeMap::new());
         guard.first_outside = None;
+        guard.first_outside_ep = None;
         guard.error = None;
+        // Note: `jvm_tainted_by_prior_run` is intentionally NEVER cleared (Rule 4).
     });
 }
 
 /// Fail-closed check for `exact_returns`: returns `Some(reason)` if ANY class outside
-/// `{JDK, mod's own class, proven-inert}` became loaded or initialized during this launch
-/// (via JVMTI `ClassLoad` events or `GetLoadedClasses` + `GetClassLoader` + `GetClassStatus`),
-/// or if JVMTI could not read class state.
+/// `{JDK, mod's own class, verified proven-inert, verified JDK dynamic proxy}` became loaded or
+/// initialized during this launch (via JVMTI `ClassLoad` events or `GetLoadedClasses` +
+/// `GetClassLoader` + `GetClassStatus` + code-source/module verification), or if JVMTI could not
+/// read class state.
 pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<String> {
     const INITIALIZED: jint = 4;
     const ERROR: jint = 8;
-    let (active, platform_loader, parent_loader, mod_loader, before_open, open_infra_loaded) = {
-        let guard = watch();
+    let (
+        active,
+        platform_loader,
+        parent_loader,
+        mod_loader,
+        before_open,
+        open_internal,
+        pending_proxies,
+        prior_outside,
+    ) = {
+        let mut guard = watch();
         if let Some(why) = &guard.error {
             return Some(format!("class watch unread: {why}"));
         }
-        if let Some(why) = &guard.first_outside {
+        if let Some(why) = &guard.first_outside
+            && (guard.first_outside_ep == Some(0) || guard.pending_proxy_checks.is_empty())
+        {
             return Some(why.clone());
         }
         (
@@ -1274,8 +1558,10 @@ pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<Str
             guard.platform_loader,
             guard.parent_loader,
             guard.mod_loader,
-            guard.before_open.clone(),
-            guard.open_infra_loaded.clone(),
+            Arc::clone(&guard.before_open),
+            Arc::clone(&guard.open_internal_snapshot),
+            std::mem::take(&mut guard.pending_proxy_checks),
+            guard.first_outside.clone(),
         )
     };
     if !active {
@@ -1284,6 +1570,101 @@ pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<Str
     }
     crate::hotspot::bridge::set_aside_pending(env, |env| {
         let res = env.with_local_frame(32, |env| -> jni::errors::Result<Option<String>> {
+            let real_loads = match env.find_class("decaf/rt/sandbox/RealLoads") {
+                Ok(c) => c,
+                Err(_) => {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    for (mut gref, _, _) in pending_proxies {
+                        delete_global_ref_raw(env, &mut gref);
+                    }
+                    return Ok(Some("RealLoads verifier unavailable".into()));
+                }
+            };
+            let (proxy_mid, inert_mid, open_mid) = match (
+                env.get_static_method_id(&real_loads, "isVerifiedJdkProxy", "(Ljava/lang/Class;)Z"),
+                env.get_static_method_id(
+                    &real_loads,
+                    "isVerifiedInertClass",
+                    "(Ljava/lang/Class;)Z",
+                ),
+                env.get_static_method_id(
+                    &real_loads,
+                    "isVerifiedOpenInternalClass",
+                    "(Ljava/lang/Class;)Z",
+                ),
+            ) {
+                (Ok(p), Ok(i), Ok(o)) => (p, i, o),
+                _ => {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    for (mut gref, _, _) in pending_proxies {
+                        delete_global_ref_raw(env, &mut gref);
+                    }
+                    return Ok(Some("RealLoads verifier methods unavailable".into()));
+                }
+            };
+            let check_bool = |env: &mut JNIEnv, mid, cls: jclass| -> Result<bool, String> {
+                // SAFETY: `real_loads` is a live local class ref; `mid` takes `(Class)Z`; `cls` is live.
+                let res = unsafe {
+                    env.call_static_method_unchecked(
+                        &real_loads,
+                        mid,
+                        ReturnType::Primitive(Primitive::Boolean),
+                        &[jvalue { l: cls }],
+                    )
+                };
+                if env.exception_check().unwrap_or(false) {
+                    let msg = env
+                        .exception_occurred()
+                        .ok()
+                        .and_then(|exc| {
+                            let _ = env.exception_clear();
+                            env.call_method(&exc, "toString", "()Ljava/lang/String;", &[])
+                                .ok()
+                                .and_then(|v| v.l().ok())
+                                .and_then(|s| {
+                                    env.get_string((&s).into())
+                                        .ok()
+                                        .map(|js| js.to_string_lossy().into_owned())
+                                })
+                        })
+                        .unwrap_or_else(|| "java exception".into());
+                    let _ = env.exception_clear();
+                    return Err(msg);
+                }
+                match res.and_then(|v| v.z()) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(format!("jni error: {e}")),
+                }
+            };
+
+            // B2: verify every queued proxy candidate captured by `on_class_load` via live
+            // module + `Proxy.isProxyClass`/`Class.isHidden` checks, then release its GlobalRef.
+            let mut proxy_fail: Option<(String, usize)> = None;
+            for (mut gref, name, ep) in pending_proxies {
+                let verified =
+                    gref != 0 && check_bool(env, proxy_mid, gref as jclass).unwrap_or(false);
+                delete_global_ref_raw(env, &mut gref);
+                if !verified {
+                    let reason = format!("unverified proxy-named class {name} loaded");
+                    match &mut proxy_fail {
+                        None => proxy_fail = Some((reason, ep)),
+                        Some((_, prev_ep)) if ep < *prev_ep => *prev_ep = ep,
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((reason, ep)) = proxy_fail {
+                watch().record_outside(reason.clone(), ep);
+                return Ok(Some(reason));
+            }
+            if prior_outside.is_some() {
+                return Ok(prior_outside);
+            }
+
             let jvmti = match environment(env) {
                 Ok(p) => p,
                 Err(why) => return Ok(Some(format!("loaded classes unread: {why}"))),
@@ -1338,11 +1719,32 @@ pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<Str
                 {
                     unsafe { del_local(jni_raw, loader) };
                 }
-                if classify_class(name, kind, Some(facts)) != ClassOrigin::Outside {
-                    continue;
+                match classify_class(name, kind, Some(facts)) {
+                    ClassOrigin::Jdk | ClassOrigin::Mod => continue,
+                    ClassOrigin::ProvenInert => {
+                        // Rule 2: verify code source / pinned jar digest, not name alone.
+                        match check_bool(env, inert_mid, class) {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                found = Some(format!(
+                                    "parent class {name} failed pinned code-source verification"
+                                ));
+                                break;
+                            }
+                            Err(why) => {
+                                found = Some(format!("parent class {name} verifier error: {why}"));
+                                break;
+                            }
+                        }
+                    }
+                    ClassOrigin::Outside => {}
                 }
-                if kind == LoaderKind::Parent && open_infra_loaded.contains(name) {
-                    continue;
+                if kind == LoaderKind::Parent && is_jdk_dynamic_proxy_candidate(name) {
+                    if check_bool(env, proxy_mid, class).unwrap_or(false) {
+                        continue;
+                    }
+                    found = Some(format!("unverified proxy-named class {name} loaded"));
+                    break;
                 }
                 let mut bits: jint = 0;
                 let err = unsafe { status(jvmti, class, &mut bits) };
@@ -1351,6 +1753,25 @@ pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<Str
                     break;
                 }
                 let initialized = (bits & (INITIALIZED | ERROR)) != 0;
+                if kind == LoaderKind::Parent
+                    && let Some(&was_init) = open_internal.get(name)
+                {
+                    if !check_bool(env, open_mid, class).unwrap_or(false) {
+                        found = Some(format!(
+                            "open-loaded class {name} failed pinned code-source verification"
+                        ));
+                        break;
+                    }
+                    // B3: a class merely loaded during `open` that initializes during `Launch`
+                    // MUST end `exact_returns`.
+                    if initialized && !was_init {
+                        found = Some(format!(
+                            "open-loaded class {name} initialized during launch"
+                        ));
+                        break;
+                    }
+                    continue;
+                }
                 match before_open.get(name) {
                     Some(&was_init) => {
                         if initialized && !was_init {
@@ -1366,6 +1787,10 @@ pub(crate) fn exact_class_outside(env: &mut JNIEnv, facts: &Facts) -> Option<Str
                 }
             }
             unsafe { free(jvmti, classes.cast()) };
+            if let Some(why) = &found {
+                let ep = CURRENT_ENTRYPOINT.load(Ordering::Acquire);
+                watch().record_outside(why.clone(), ep);
+            }
             Ok(found)
         });
         if env.exception_check().unwrap_or(false) {

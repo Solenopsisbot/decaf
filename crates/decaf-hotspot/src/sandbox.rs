@@ -179,6 +179,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: initialized_by_name as *mut c_void,
             },
             NativeMethod {
+                name: "initializedByNameLoader".into(),
+                sig: "(Ljava/lang/String;Z)V".into(),
+                fn_ptr: initialized_by_name_loader as *mut c_void,
+            },
+            NativeMethod {
                 name: "realLaunchSign".into(),
                 sig: "(ILjava/lang/String;)V".into(),
                 fn_ptr: real_launch_sign as *mut c_void,
@@ -187,6 +192,31 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 name: "registerModLoader".into(),
                 sig: "(Ljava/lang/ClassLoader;)V".into(),
                 fn_ptr: register_mod_loader as *mut c_void,
+            },
+            NativeMethod {
+                name: "registerModThread".into(),
+                sig: "(Ljava/lang/Thread;)V".into(),
+                fn_ptr: register_mod_thread as *mut c_void,
+            },
+            NativeMethod {
+                name: "pluginWindowEnter".into(),
+                sig: "()V".into(),
+                fn_ptr: plugin_window_enter as *mut c_void,
+            },
+            NativeMethod {
+                name: "pluginWindowExit".into(),
+                sig: "()V".into(),
+                fn_ptr: plugin_window_exit as *mut c_void,
+            },
+            NativeMethod {
+                name: "isMissingServerClasspathClass".into(),
+                sig: "(Ljava/lang/String;)Z".into(),
+                fn_ptr: is_missing_server_classpath_class as *mut c_void,
+            },
+            NativeMethod {
+                name: "isDeclaredServerClasspathClass".into(),
+                sig: "(Ljava/lang/String;)Z".into(),
+                fn_ptr: is_declared_server_classpath_class as *mut c_void,
             },
             NativeMethod {
                 name: "countValueNative".into(),
@@ -1012,6 +1042,23 @@ extern "system" fn initialized_by_name<'l>(
     });
 }
 
+/// `Boundary.initializedByNameLoader` (`bridge/bootstrap_hold.rs`). Decides JDK vs non-JDK by
+/// defining loader (`non_platform != 0`), never by name prefix (B2).
+extern "system" fn initialized_by_name_loader<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    internal: JString<'l>,
+    non_platform: jni::sys::jboolean,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let name = env.get_string(&internal).map(String::from);
+        bridge::bootstrap_hold::initialized_by_name_loader(
+            name.as_deref().unwrap_or("net/minecraft/?"),
+            non_platform != 0,
+        );
+    });
+}
+
 /// `Boundary.realLaunchSign` (`bridge/bootstrap_hold.rs`). It borrows no state either.
 extern "system" fn real_launch_sign<'l>(
     mut env: JNIEnv<'l>,
@@ -1036,6 +1083,67 @@ extern "system" fn register_mod_loader<'l>(
             crate::game_init_trace::register_mod_loader(env, &loader);
         }
     });
+}
+
+/// `Boundary.registerModThread` (`game_init_trace.rs`). Registers a supervised mod thread with the
+/// entrypoint in which it (or its earliest mod-started ancestor) was started (B1).
+extern "system" fn register_mod_thread<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    thread: JObject<'l>,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        if !thread.is_null() {
+            crate::game_init_trace::register_mod_thread(env, &thread);
+        }
+    });
+}
+
+/// `Boundary.pluginWindowEnter` (`game_init_trace.rs`). Disables open-internal tracking during mod
+/// plugin code (B3).
+extern "system" fn plugin_window_enter<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) {
+    bridge::worker_boundary(&mut env, (), |_| {
+        crate::game_init_trace::plugin_window_enter();
+    });
+}
+
+/// `Boundary.pluginWindowExit` (`game_init_trace.rs`).
+extern "system" fn plugin_window_exit<'l>(mut env: JNIEnv<'l>, _: JClass<'l>) {
+    bridge::worker_boundary(&mut env, (), |_| {
+        crate::game_init_trace::plugin_window_exit();
+    });
+}
+
+/// `Boundary.isMissingServerClasspathClass` (`bridge/bootstrap_hold.rs`, B5).
+extern "system" fn is_missing_server_classpath_class<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    internal: JString<'l>,
+) -> jni::sys::jboolean {
+    bridge::worker_boundary(&mut env, 1, |env| {
+        let Ok(name) = env.get_string(&internal).map(String::from) else {
+            return 1;
+        };
+        u8::from(bridge::bootstrap_hold::is_missing_server_classpath_class(
+            &name,
+        ))
+    })
+}
+
+/// `Boundary.isDeclaredServerClasspathClass` (`bridge/bootstrap_hold.rs`, B5).
+extern "system" fn is_declared_server_classpath_class<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    internal: JString<'l>,
+) -> jni::sys::jboolean {
+    bridge::worker_boundary(&mut env, 1, |env| {
+        let Ok(name) = env.get_string(&internal).map(String::from) else {
+            return 1;
+        };
+        u8::from(bridge::bootstrap_hold::is_declared_server_classpath_class(
+            &name,
+        ))
+    })
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its

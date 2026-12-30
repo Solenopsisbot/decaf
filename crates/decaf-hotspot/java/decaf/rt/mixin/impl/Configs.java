@@ -802,16 +802,18 @@ final class Configs {
     }
 
     /**
-     * B1: whether {@code target} (binary name) is a real parent-loaded library class that Knot
-     * transforms and Decaf cannot weave (including non-shim {@code com.mojang.*} and
-     * {@code net.fabricmc.*} libraries such as Brigadier, DFU, Mojang logging, or extra jars not
-     * in {@code facts.txt}).
+     * B1 / B5: whether {@code target} (binary name) is a real parent-loaded (or absent declared
+     * server classpath) library class that Knot transforms and Decaf cannot weave (including
+     * non-shim {@code com.mojang.*} and {@code net.fabricmc.*} libraries such as Brigadier, DFU,
+     * Mojang logging, or absent server libraries such as {@code joptsimple.*} / {@code oshi.*}).
      */
     static boolean isParentLibrary(String target, Weaving.Owners owners) {
-        return owners.owner(target) == Weaving.PARENT
-                && knotTransforms(target)
-                && !target.startsWith("net.minecraft.")
-                && !owners.isShim(target.replace('.', '/'));
+        int owner = owners.owner(target);
+        String internal = target.replace('.', '/');
+        if (target.startsWith("net.minecraft.") || owners.isShim(internal)) return false;
+        if (!knotTransforms(target)) return false;
+        return owner == Weaving.PARENT
+                || (owner == Weaving.ABSENT && decaf.rt.sandbox.RealLoads.declaredServerClasspath(internal));
     }
 
     /** {@code decided}: the targets a known plugin decision kept, or null for every listed one. */
@@ -835,7 +837,10 @@ final class Configs {
             if (owner == Weaving.MOD) {
                 unwoven.add(target);
                 if (required) unwovenRequired.add(target);
-            } else if (owner == Weaving.PARENT && knotTransforms(target)) {
+            } else if ((owner == Weaving.PARENT
+                    || (owner == Weaving.ABSENT
+                            && decaf.rt.sandbox.RealLoads.declaredServerClasspath(target.replace('.', '/'))))
+                    && knotTransforms(target)) {
                 unwovenParents.add(target);
             }
         }

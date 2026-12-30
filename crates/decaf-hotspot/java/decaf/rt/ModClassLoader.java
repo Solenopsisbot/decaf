@@ -912,6 +912,7 @@ public class ModClassLoader extends URLClassLoader {
                 ? rewriteClassFile.withOptions(ClassFile.StackMapsOption.GENERATE_STACK_MAPS)
                 : rewriteClassFile;
         var libraries = localLibraryPlans(cm, methods, bytes);
+        boolean hasFinalize = declaresFinalize(cm);
         boolean poiMap = libraries.isEmpty() && !localImplementation(cls) && namesPoiMap(cm);
         Rewrite.Pass sandboxPass = sandbox.forClass(cm);
         byte[] out;
@@ -938,6 +939,9 @@ public class ModClassLoader extends URLClassLoader {
                                         && fullFields.routedOwner(i) != null);
                         var replacements = libraries.isEmpty() ? null : libraries.get(methodKey(mm));
                         var compared = ComparedNumbers.sites(mm);
+                        boolean markFinalizer = hasFinalize
+                                && (mName.equals("<init>") || (mName.equals("finalize")
+                                        && mm.methodType().equalsString("()V")));
                         int[] offset = {0};
                         clb.transformMethod(mm, (mb, me) -> {
                             if (me instanceof CodeModel code) {
@@ -985,8 +989,27 @@ public class ModClassLoader extends URLClassLoader {
                                         rewrite(cob, coe, source, siteOffset, sandboxPass);
                                         if (pair != null && coe instanceof FieldInstruction) pair.capture(cob, siteOffset);
                                     });
-                                    mb.transformCode(code, localImplementation(cls)
-                                            ? implementationGuard(cm, mm, transform) : transform);
+                                    CodeTransform finalTransform = localImplementation(cls)
+                                            ? implementationGuard(cm, mm, transform) : transform;
+                                    if (markFinalizer) {
+                                        CodeTransform inner = finalTransform;
+                                        finalTransform = new CodeTransform() {
+                                            @Override public void atStart(CodeBuilder cob) {
+                                                cob.ldc(cls).invokestatic(
+                                                        ClassDesc.of("decaf.rt.sandbox.RealLoads"),
+                                                        "finalizeOverride",
+                                                        MethodTypeDesc.of(CD_void, CD_String));
+                                                inner.atStart(cob);
+                                            }
+                                            @Override public void accept(CodeBuilder cob, CodeElement coe) {
+                                                inner.accept(cob, coe);
+                                            }
+                                            @Override public void atEnd(CodeBuilder cob) {
+                                                inner.atEnd(cob);
+                                            }
+                                        };
+                                    }
+                                    mb.transformCode(code, finalTransform);
                                 }
                             } else {
                                 mb.with(me);
@@ -1570,14 +1593,31 @@ public class ModClassLoader extends URLClassLoader {
         return next;
     }
 
+    /** NB1: whether {@code cm} declares a non-static, non-abstract {@code finalize()V} override. */
+    private static boolean declaresFinalize(ClassModel cm) {
+        for (MethodModel mm : cm.methods()) {
+            int flags = mm.flags().flagsMask();
+            if ((flags & (ClassFile.ACC_STATIC | ClassFile.ACC_ABSTRACT)) == 0
+                    && mm.methodName().equalsString("finalize")
+                    && mm.methodType().equalsString("()V")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     protected Set<String> rewrittenMethods(ClassModel cm) {
         Set<String> methods = null;
         String caller = cm.thisClass().asInternalName();
         boolean local = localImplementation(caller);
+        boolean hasFinalize = declaresFinalize(cm);
         for (MethodModel mm : cm.methods()) {
             var opt = mm.code();
             if (opt.isEmpty()) continue;
-            boolean found = local || pluginCallback(mm);
+            boolean found = local || pluginCallback(mm)
+                    || (hasFinalize && (mm.methodName().equalsString("<init>")
+                            || (mm.methodName().equalsString("finalize")
+                                    && mm.methodType().equalsString("()V"))));
             if (!found) {
                 for (CodeElement e : opt.get()) {
                     if (sandbox.fastNeeds(e)

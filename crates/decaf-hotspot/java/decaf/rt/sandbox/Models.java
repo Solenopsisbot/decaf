@@ -108,13 +108,24 @@ final class Models {
             }
             ClassLoader requested = args.length == 1 ? loader : (ClassLoader) args[2];
             Class<?> type = Class.forName(binaryName, false, requested);
+            // B2 / B3 / B4: mark any non-inert parent class resolved by mod code (even if already
+            // initialized during `open`, or named `jdk/proxy*` on `--cp`).
+            RealLoads.checkParentClass(loader instanceof ModClassLoader m ? m : null, type);
             // calls-r4 ruling 1: never Guava's StandardSystemProperty (or an array class of it,
             // "[Lcom.google.common.base.StandardSystemProperty;"), resolved by name.
             if (Boundary.exposesStandardSystemProperty(type)) return Boundary.counted(owner, name, desc, Class.class);
             if (args.length == 1 || (boolean) args[1]) {
                 if (type.getClassLoader() == loader) return Class.forName(binaryName, true, loader);
                 // An array type has no initializer, and a lookup leaves its element's alone.
-                if (!type.isArray()) Boundary.initializedByName(type.getName().replace('.', '/'));
+                if (!type.isArray()) {
+                    ClassLoader def = type.getClassLoader();
+                    boolean nonPlatform = def != null && def != ClassLoader.getPlatformClassLoader();
+                    try {
+                        Boundary.initializedByNameLoader(type.getName().replace('.', '/'), nonPlatform);
+                    } catch (UnsatisfiedLinkError | NoSuchMethodError alone) {
+                        Boundary.initializedByName(type.getName().replace('.', '/'));
+                    }
+                }
                 // Plugin lookups of game shims already count above. Only an
                 // initializing lookup can establish ownership of static keys.
                 if (!PluginCalls.inWindow() && !Bridge.observeKeyInitialization(loader, type)) {

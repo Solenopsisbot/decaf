@@ -1882,6 +1882,7 @@ public final class ModThreads {
                 }
                 t.setUncaughtExceptionHandler(makeWorkerUeh());
                 t.setDaemon(true);
+                registerExactModThread(t);
                 return t;
             }
         };
@@ -1945,6 +1946,7 @@ public final class ModThreads {
                 }
                 w.setUncaughtExceptionHandler(makeWorkerUeh());
                 w.setDaemon(true);
+                registerExactModThread(w);
                 return w;
             };
             ForkJoinPool created = new ForkJoinPool(parallelism, factory, null, false);
@@ -2835,6 +2837,15 @@ public final class ModThreads {
         COUNTED_FUTURE_POLLS.clear();
     }
 
+    private static void registerExactModThread(Thread t) {
+        if (t == null) return;
+        try {
+            Boundary.registerModThread(t);
+        } catch (UnsatisfiedLinkError | NoSuchMethodError alone) {
+            // Standalone Java probe without native sandbox bindings.
+        }
+    }
+
     private static void appendReason(StringBuilder sb, String item) {
         if (sb.length() > 0) sb.append("; ");
         sb.append(item);
@@ -2900,6 +2911,7 @@ public final class ModThreads {
             if (!closed) tag.startCalls++;
         }
         if (closed) throw admissionRefused("Thread#start");
+        registerExactModThread(t);
         try {
             return (Object) original.invokeExact(args);
         } finally {
@@ -2994,6 +3006,7 @@ public final class ModThreads {
             } catch (AdmissionClosed closed) {
                 throw admissionRefused("Timer#<init>");
             }
+            registerExactModThread(worker);
         } catch (RuntimeException | Error failure) {
             timer.cancel();
             throw failure;

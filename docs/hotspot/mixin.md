@@ -1401,27 +1401,41 @@ thrown. So:
 
 Five fail-closed rules determine when `exact_returns` ends (with no dependence on Mixin state):
 
-1. **Inverted class classification (`game_init_trace::classify_class`):** by default any class
-   loaded or initialized during the launch (observed via JVMTI `ClassLoad` events and
-   `GetLoadedClasses` / `GetClassLoader` / `GetClassStatus`, failing closed on any JVMTI error)
-   ends `exact_returns` unless it is positively classified as:
+1. **Inverted class classification with live code-source verification (`game_init_trace::classify_class`,
+   `RealLoads.java`):** by default any class loaded, initialized, or resolved by mod code during the
+   launch (observed via JVMTI `ClassLoad` events, `GetLoadedClasses` / `GetClassLoader` /
+   `GetClassStatus`, and `FabricClassLoader.lookUp` / guarded reflective lookups, failing closed on
+   any JVMTI error) ends `exact_returns` unless it is positively classified as:
    - **JDK** (bootstrap or platform class loader);
-   - **A mod's own class** (`Driver.loader`);
-   - **On the short proven-inert list** (parent loader only: `decaf/rt/*` and `MixinServiceKnot`,
-     JDK dynamic proxies `jdk/proxy<N>/$Proxy*` / `jdk/MHProxy<N>/*`, Knot-excluded
-     `org/objectweb/asm/*`, `org/spongepowered/*`, `com/llamalad7/mixinextras/*`,
-     `org/apache/logging/log4j/*`, and Fabric Loader entrypoint/environment markers or modelled
-     Fabric Loader shims present in `facts.txt`).
-   Anything else — including game shims, Fabric API, real parent libraries such as `com.mojang.*`
-   and non-shim `net.fabricmc.*` not in `facts.txt`, and classes from unknown jars on the parent
-   class path — ends `exact_returns` at the entrypoint in progress (or entrypoint 0 during `open`),
-   even with zero Mixin configs. (Parent-loader Gson/Guava/SLF4J classes loaded internally by
-   Sponge Mixin and Log4j2 during `open` are recorded in `open_infra_loaded`; any newly loaded
-   class in those packages after `open` still classifies as `Outside`.)
-2. **Parent library targets:** when a selected Mixin (or a class tweaker's `inject-interface` /
-   `extend-enum`) targets any parent-loaded non-shim library class that Knot transforms (including
-   non-shim `com.mojang.*` and `net.fabricmc.*` libraries such as Brigadier, DFU, and Mojang
-   logging), `exact_returns` ends at entrypoint 0 (`Sign::Library`).
+   - **A mod's own class** (`Driver.loader`, excluding classes shadowing a missing declared 26.3
+     server jar, and with `Object.finalize()` overrides marking at instantiation);
+   - **Verified JDK dynamic proxy** (live named dynamic module `jdk.proxy*` + `Proxy.isProxyClass` +
+     null `CodeSource`, or named dynamic module `jdk.MHProxy*` + `Class.isHidden` — never matched
+     by name on `--cp`);
+   - **Verified proven-inert** (parent loader, on the short list, AND verified by `CodeSource` /
+     pinned jar SHA-256 / exact marker shape): `decaf/rt/*` and `MixinServiceKnot`, pinned ASM
+     9.10.1 (`org/objectweb/asm/*`), pinned Sponge Mixin (`org/spongepowered/*`), pinned MixinExtras
+     (`com/llamalad7/mixinextras/*`), the three property-free Log4j API types (`Level`,
+     `spi/StandardLevel`, `util/Strings` from pinned `log4j-api-2.26.0.jar`), and Fabric Loader
+     public API markers or modelled `net/fabricmc/api/*` / `net/fabricmc/loader/api/*` shims in
+     `facts.txt` (excluding `net/fabricmc/loader/impl/*`).
+   Anything else — including game shims, Fabric API, `org/apache/logging/log4j/core/*` and other
+   property-reading Log4j types (whose static field reads also count), real parent libraries, and
+   classes from unknown jars on `--cp` — ends `exact_returns`, even with zero Mixin configs.
+   Internal parent loads by logging setup and Sponge Mixin during `open` (`is_open_internal_parent`,
+   excluding `com/google/common/io/` and `com/google/common/util/concurrent/`) are permitted strictly
+   while `PLUGIN_WINDOW_DEPTH == 0`, verified against pinned jar digests, snapshotted for
+   initialization at `finish_open_watch` (so post-`open` `<clinit>` marks the run), and blocked on
+   any mod or plugin access via `RealLoads.checkParentClass`. A process-wide taint latch prevents a
+   later run in the same JVM from starting clean after an `Outside` class loaded.
+2. **Parent library targets and absent server classpath lookups:** when a selected Mixin (or a class
+   tweaker's `inject-interface` / `extend-enum`) targets any parent-loaded non-shim library class
+   that Knot transforms (decided by `PlatformClassLoader.getResource`, not `jdk.`/`javax.`/`sun.`
+   prefixes), or any absent target provided by the declared 26.3 server classpath
+   (`data/server-26.3-classpath.txt`, derived from the 48 declared jars and SHA-256 digests in
+   `data/fabric-api-preinit-26.3.txt`), `exact_returns` ends at entrypoint 0 (`Sign::Library`). Any
+   caught or uncaught `ClassNotFoundException` for a class provided by a declared 26.3 server jar
+   absent from `--cp` likewise counts and ends `exact_returns`.
 3. **Late Mixin configs and application code:** calling `Mixins.addConfiguration` /
    `addConfigurations` after selection fires `Sign::LateConfig` immediately (before `reselect()`,
    whether `weaving` is null or non-null, in `preLaunch` or `main`), ending `exact_returns` at
@@ -1432,13 +1446,16 @@ Five fail-closed rules determine when `exact_returns` ends (with no dependence o
    `extend-enum`, including default-package mod targets) and Mixin `implements` / `@Implements`
    count every non-JDK (`Weaving.knotTransforms`) interface — including `net.minecraft.*`
    interfaces, which may carry Mixins or default methods or alter bootstrap dispatch.
-5. **Polling across all stages and after `finish_window` (background threads):** the driver polls
-   `game_ran()` after every entrypoint in every stage (regardless of Mixin config count or
-   `has_outside()`) and once more after `bridge::finish_window(env)`. On first use, outside-window
-   members are counted immediately (`BootstrapMembers::count_outside`). If `finish_window` cannot
-   prove all mod threads and pools quiet, the report sets `mod_threads_quiet: false` (with
-   `mod_threads_unquiet`), counts any remaining outside-window members, and caps `exact_returns`
-   at the last entrypoint proven before the unquiet thread started.
+5. **Conservative thread-origin roll-back and post-`finish_window` polling:** JVMTI `ClassLoad`
+   events on the dispatch thread use `CURRENT_ENTRYPOINT`; events on supervised mod threads
+   (`Thread`, `Timer`, `Executor` pools, `CompletableFuture`/common pool) roll back to the
+   entrypoint in which that thread (or its earliest mod-started ancestor) was started; events on
+   unsupervised/unknown threads roll back to entrypoint 0. The driver polls `game_ran()` after every
+   entrypoint in every stage and once more after `bridge::finish_window(env)`, pulling `used_from`
+   monotonically earlier whenever an off-dispatch event attributes to an earlier entrypoint. If
+   `finish_window` cannot prove all mod threads and pools quiet, the report sets
+   `mod_threads_quiet: false` (with `mod_threads_unquiet`), counts any remaining outside-window
+   members, and caps `exact_returns` at `first_unquiet_ep.unwrap_or(0)`.
 
 So with one window or unknown-place member counted, only `preLaunch` entrypoints can be exact, never
 one of `main` (and none of `preLaunch` either if a parent library is targeted, a shim or other

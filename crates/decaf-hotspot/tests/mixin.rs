@@ -24543,4 +24543,690 @@ fn f3_synthetic_target_used_in_main_ends_exact_returns() {
         quiet["exact_returns"]["ended_by"].is_null(),
         "F3 synthetic negative: {quiet}"
     );
+
+    // NB2: also exercise the full outside-window Mixin accounting path (`outside_the_window: 1`
+    // -> `callbacks: 1`) without `DECAF_GRAPH_SHIMS`.
+    let srv_mixin = game_mixin(
+        "F3ServerMixin",
+        "net.minecraft.server.MinecraftServer",
+        &at_initializer("onClinit", TAIL, "demo.F3State.seen += 100;"),
+    );
+    rt.compile_with(
+        &[(&srv_mixin.0, &srv_mixin.1)],
+        std::slice::from_ref(&rt.classes),
+    );
+    let cfg = json!({"required": true, "package": "demo.mixin", "mixins": ["F3ServerMixin"]});
+    // NB2 (review-bootstrap-jvm-5): synthetic Mixin on `MinecraftServer#<clinit>` (unknown-place
+    // on synthetic facts) counts the callback at the bootstrap boundary (`outside_the_window == 0`,
+    // `callbacks.len() == 1`) so `preLaunch` stays exact while `main` is marked `after_counted_bootstrap`.
+    let pre_api = write(
+        &work.0.join("PreLaunchEntrypoint.java"),
+        "package net.fabricmc.loader.api.entrypoint; public interface PreLaunchEntrypoint { void onPreLaunch(); }",
+    );
+    javac(&[], &[pre_api], &rt.classes);
+    let launch_mixed = |name: &str, pre: &[&str], main: &[&str]| {
+        let jar = rt.jar(
+            name,
+            json!({"schemaVersion":1,"id":"f3mix","version":"1","mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch": pre, "main": main}}),
+            &["demo/F3State", "demo/F3Main", "demo/mixin/F3ServerMixin"],
+            vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+        );
+        rt.launch(&[&jar], "preLaunch,main,server", true, "")
+    };
+    let mixed_used = launch_mixed(
+        "f3-mixed-used.jar",
+        &["demo.F3Main::quiet"],
+        &["demo.F3Main::initServer", "demo.F3Main::read"],
+    );
+    assert_eq!(
+        mixed_used["failed"],
+        json!([]),
+        "F3 mixed used: {mixed_used}"
+    );
+    assert_eq!(
+        mixed_used["bootstrap_callbacks"]["outside_the_window"], 0,
+        "F3 mixed used must count callback in callbacks, not outside_the_window: {mixed_used}"
+    );
+    assert_eq!(
+        mixed_used["bootstrap_callbacks"]["callbacks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "F3 mixed used must count 1 callback row: {mixed_used}"
+    );
+    assert_eq!(
+        mixed_used["exact_returns"]["count"], 1,
+        "F3 mixed used keeps preLaunch exact and ends at main[0]: {mixed_used}"
+    );
+    assert_eq!(
+        mixed_used["exact_returns"]["ended_by"]["stage"], "bootstrap",
+        "F3 mixed used ended_by stage: {mixed_used}"
+    );
+}
+
+/// B1 (review-bootstrap-jvm-5): a background thread started in an earlier entrypoint that loads a
+/// game class during a later entrypoint and is joined there must roll back `exact_returns` to the
+/// entrypoint in which that thread (or its earliest mod-started ancestor) was started — covering
+/// raw `Thread`, `CompletableFuture` continuations on the common pool, virtual threads, and
+/// `Object.finalize()` (NB1).
+#[test]
+fn b1_v6_background_thread_joined_later_and_async_pools_roll_back_exact_returns() {
+    let work = work("bootstrap-v6-b1-threads");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let srv_src = write(
+        &work
+            .0
+            .join("shims/net/minecraft/server/MinecraftServer.java"),
+        "package net.minecraft.server; public class MinecraftServer { public static int mark = 1; }",
+    );
+    javac(&[], &[srv_src], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x21 net/minecraft/server/MinecraftServer java/lang/Object\n\
+         F 0x9 net/minecraft/server/MinecraftServer mark I\n",
+    )
+    .unwrap();
+    let srv_mixin = game_mixin(
+        "B1SrvMixin",
+        "net.minecraft.server.MinecraftServer",
+        &at_initializer("onClinit", TAIL, "demo.B1V6.ran = true;"),
+    );
+    launch_main_fixture(
+        &rt,
+        &[srv_mixin],
+        &[
+            (
+                "demo/B1V6Fin.java",
+                r#"package demo; public class B1V6Fin {
+    @SuppressWarnings("removal")
+    @Override protected void finalize() throws Throwable {
+        try { Class.forName("net.minecraft.server.MinecraftServer"); } catch (Throwable ignored) {}
+    }
+}"#,
+            ),
+            (
+                "demo/B1V6.java",
+                r#"package demo;
+import java.util.concurrent.*;
+public class B1V6 {
+    public static volatile boolean ran;
+    public static volatile Thread holder;
+    public static volatile CompletableFuture<Void> cfHolder;
+    public static volatile Object finHolder;
+    public static void quiet() { int x = 1 + 1; if (x < 0) ran = true; }
+    public static void spawnThread() {
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(60);
+                Class.forName("net.minecraft.server.MinecraftServer");
+            } catch (Throwable ignored) {}
+        });
+        t.start();
+        holder = t;
+    }
+    public static void readFlag() { boolean v = ran; if (v) System.identityHashCode(B1V6.class); }
+    public static void joinThread() throws Exception { holder.join(); }
+    public static void spawnCommonPoolFuture() {
+        cfHolder = CompletableFuture.supplyAsync(() -> {
+            try { Thread.sleep(60); } catch (Throwable ignored) {}
+            return 1;
+        }).thenRun(() -> {
+            try { Class.forName("net.minecraft.server.MinecraftServer"); } catch (Throwable ignored) {}
+        });
+    }
+    public static void joinCommonPoolFuture() { cfHolder.join(); }
+    public static void spawnVirtualThread() {
+        try {
+            Thread vt = Thread.startVirtualThread(() -> {});
+            if (vt != null) vt.join();
+        } catch (Throwable ignored) {}
+    }
+    public static void allocFinalizer() {
+        finHolder = new B1V6Fin();
+    }
+}"#,
+            ),
+        ],
+    );
+    let cfg = json!({"required": true, "package": "demo.mixin", "mixins": ["B1SrvMixin"]});
+    let classes = ["demo/B1V6", "demo/B1V6Fin", "demo/mixin/B1SrvMixin"];
+
+    // 1. Review B1 smallest input: main[0] starts Thread, main[1] reads flag, main[2] joins Thread
+    //    while Thread initializes MinecraftServer -> MUST roll back to 0 (NOT 2!).
+    let jar1 = rt.jar(
+        "b1v6-thread.jar",
+        json!({"schemaVersion":1,"id":"b1v6a","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"main":["demo.B1V6::spawnThread","demo.B1V6::readFlag","demo.B1V6::joinThread"]}}),
+        &classes,
+        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+    );
+    let r1 = rt.launch(&[&jar1], "preLaunch,main,server", true, "");
+    assert_eq!(r1["failed"], json!([]), "B1 thread must not fail: {r1}");
+    assert_eq!(
+        r1["exact_returns"]["count"], 0,
+        "B1 thread started in main[0] and joined in main[2] must roll back to 0: {r1}"
+    );
+    assert!(
+        !r1["exact_returns"]["ended_by"].is_null(),
+        "B1 thread: {r1}"
+    );
+
+    // 2. Unseen input #1: CompletableFuture continuation on common pool started in main[1],
+    //    main[2] reads flag, main[3] calls cf.join() -> main[0] exact, rolled back to 1 (NOT 3!).
+    let jar2 = rt.jar(
+        "b1v6-cf.jar",
+        json!({"schemaVersion":1,"id":"b1v6b","version":"1",
+               "entrypoints":{"main":["demo.B1V6::quiet","demo.B1V6::spawnCommonPoolFuture","demo.B1V6::readFlag","demo.B1V6::joinCommonPoolFuture"]}}),
+        &["demo/B1V6"],
+        Vec::new(),
+    );
+    let r2 = rt.launch(&[&jar2], "preLaunch,main,server", true, "");
+    assert_eq!(r2["failed"], json!([]), "B1 CF must not fail: {r2}");
+    assert_eq!(
+        r2["exact_returns"]["count"], 1,
+        "B1 CF commonPool continuation started in main[1] must roll back to 1: {r2}"
+    );
+
+    // 3. Unseen input #2: Virtual thread started in main[1] -> counted & refused, ends exact_returns at 1.
+    let jar3 = rt.jar(
+        "b1v6-vthread.jar",
+        json!({"schemaVersion":1,"id":"b1v6c","version":"1",
+               "entrypoints":{"main":["demo.B1V6::quiet","demo.B1V6::spawnVirtualThread","demo.B1V6::quiet"]}}),
+        &["demo/B1V6"],
+        Vec::new(),
+    );
+    let r3 = rt.launch(&[&jar3], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r3["exact_returns"]["count"], 1,
+        "B1 virtual thread in main[1] must end exact_returns at 1: {r3}"
+    );
+    assert!(
+        r3["unknown_host_calls"]
+            .to_string()
+            .contains("java/lang/Thread#startVirtualThread"),
+        "B1 virtual thread call must be counted: {r3}"
+    );
+
+    // 4. Unseen input #3 (NB1): class overriding Object.finalize() instantiated in main[1] -> marks at 1.
+    let jar4 = rt.jar(
+        "b1v6-fin.jar",
+        json!({"schemaVersion":1,"id":"b1v6d","version":"1",
+               "entrypoints":{"main":["demo.B1V6::quiet","demo.B1V6::allocFinalizer","demo.B1V6::quiet"]}}),
+        &["demo/B1V6", "demo/B1V6Fin"],
+        Vec::new(),
+    );
+    let r4 = rt.launch(&[&jar4], "preLaunch,main,server", true, "");
+    assert_eq!(r4["failed"], json!([]), "NB1 finalizer must not fail: {r4}");
+    assert_eq!(
+        r4["exact_returns"]["count"], 1,
+        "NB1 finalize() override allocated in main[1] must end exact_returns at 1: {r4}"
+    );
+}
+
+/// B2 (review-bootstrap-jvm-5): `--cp` classes named `jdk/proxy<N>/$Proxy*` or `jdk/MHProxy<N>/*`
+/// live in the unnamed module (not real JDK dynamic proxies) and must NOT bypass `is_proven_inert`
+/// or `Weaving.knotTransforms` by name alone, whereas genuine JDK dynamic proxies stay exact.
+#[test]
+fn b2_v6_classpath_jdk_proxy_names_end_exact_returns() {
+    let work = work("bootstrap-v6-b2-proxy");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let cp_dir = work.0.join("fake-proxy-classes");
+    fs::create_dir(&cp_dir).unwrap();
+    let p1 = write(
+        &work.0.join("fake-proxy-src/jdk/proxy1/$Proxy0.java"),
+        "package jdk.proxy1; public class $Proxy0 { public static int x = 7; public static String ping() { return \"fake\"; } }",
+    );
+    let p2 = write(
+        &work.0.join("fake-proxy-src/jdk/MHProxy1/Fake.java"),
+        "package jdk.MHProxy1; public class Fake { public static int ping() { return 9; } }",
+    );
+    javac(&[], &[p1, p2], &cp_dir);
+    let mut files = Vec::new();
+    collect_class_files(&cp_dir, &cp_dir, &mut files);
+    let fake_jar = work.0.join("fake-jdk-proxy.jar");
+    let entries: Vec<(&str, Vec<u8>)> = files
+        .iter()
+        .map(|(rel, bytes)| (rel.to_str().unwrap(), bytes.clone()))
+        .collect();
+    fs::write(&fake_jar, jar(json!({}), entries)).unwrap();
+
+    let proxy_mixin = (
+        "demo/mixin/FakeProxyMixin.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(targets = "jdk.proxy1.$Proxy0")
+public class FakeProxyMixin {
+    @Inject(method = "ping", at = @At("HEAD"))
+    private static void onPing(CallbackInfoReturnable<String> cir) { demo.B2V6.ran = true; }
+}"#
+        .to_owned(),
+    );
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile_with(
+        &[
+            (
+                "demo/B2V6.java",
+                r#"package demo;
+import java.lang.invoke.*;
+import java.lang.reflect.Proxy;
+public class B2V6 {
+    public static boolean ran;
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static void readFakeProxy() { sum += jdk.proxy1.$Proxy0.x; }
+    public static void callFakeProxy() { sum += jdk.proxy1.$Proxy0.ping().length(); }
+    public static void callFakeMHProxy() { sum += jdk.MHProxy1.Fake.ping(); }
+    public static void realJdkProxy() {
+        Runnable r = (Runnable) Proxy.newProxyInstance(
+            B2V6.class.getClassLoader(),
+            new Class<?>[]{ Runnable.class },
+            (p, m, a) -> null);
+        r.run();
+    }
+    public static void read() { if (ran) sum += 10; }
+}"#,
+            ),
+            (&proxy_mixin.0, &proxy_mixin.1),
+        ],
+        std::slice::from_ref(&fake_jar),
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let extra = [fake_jar];
+
+    // 1. Review B2 input (zero Mixin configs): classpath jdk/proxy1/$Proxy0 in preLaunch[1].
+    let jar1 = rt.jar(
+        "b2v6-cp.jar",
+        json!({"schemaVersion":1,"id":"b2v6a","version":"1",
+               "entrypoints":{"preLaunch":["demo.B2V6::quiet","demo.B2V6::readFakeProxy","demo.B2V6::quiet"]}}),
+        &["demo/B2V6"],
+        Vec::new(),
+    );
+    let r1 = rt.launch_with(&cwd, &[&jar1], "preLaunch,main,server", &extra, "");
+    assert_eq!(r1["failed"], json!([]), "B2 cp proxy must not fail: {r1}");
+    assert_eq!(
+        r1["exact_returns"]["count"], 1,
+        "B2 classpath jdk/proxy1/$Proxy0 must end exact_returns at 1: {r1}"
+    );
+
+    // 2. Review B2 input (with Mixin on jdk.proxy1.$Proxy0): must end at 0 via Sign::Library + bootstrap_callbacks.
+    let cfg = json!({"required": true, "package": "demo.mixin", "mixins": ["FakeProxyMixin"]});
+    let jar2 = rt.jar(
+        "b2v6-mixin.jar",
+        json!({"schemaVersion":1,"id":"b2v6b","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B2V6::quiet","demo.B2V6::read"]}}),
+        &["demo/B2V6", "demo/mixin/FakeProxyMixin"],
+        vec![("boot.mixins.json", cfg.to_string().into_bytes())],
+    );
+    let r2 = rt.launch_with(&cwd, &[&jar2], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r2["failed"],
+        json!([]),
+        "B2 mixin proxy must not fail: {r2}"
+    );
+    assert_eq!(
+        r2["exact_returns"]["count"], 0,
+        "B2 Mixin targeting jdk/proxy1/$Proxy0 must end exact_returns at 0: {r2}"
+    );
+    let rows = r2["bootstrap_callbacks"]["callbacks"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["target"] == "jdk/proxy1/$Proxy0#ping"),
+        "B2 Mixin targeting jdk/proxy1/$Proxy0 must be counted in bootstrap_callbacks: {r2}"
+    );
+
+    // 3. Unseen input: classpath jdk/MHProxy1/Fake in preLaunch[1].
+    let jar3 = rt.jar(
+        "b2v6-mh.jar",
+        json!({"schemaVersion":1,"id":"b2v6c","version":"1",
+               "entrypoints":{"preLaunch":["demo.B2V6::quiet","demo.B2V6::callFakeMHProxy","demo.B2V6::quiet"]}}),
+        &["demo/B2V6"],
+        Vec::new(),
+    );
+    let r3 = rt.launch_with(&cwd, &[&jar3], "preLaunch,main,server", &extra, "");
+    assert_eq!(r3["failed"], json!([]), "B2 MHProxy must not fail: {r3}");
+    assert_eq!(
+        r3["exact_returns"]["count"], 1,
+        "B2 classpath jdk/MHProxy1/Fake must end exact_returns at 1: {r3}"
+    );
+
+    // 4. Negative twin: genuine JDK Proxy.newProxyInstance + static-method MHProxy stays exact.
+    let jar4 = rt.jar(
+        "b2v6-real.jar",
+        json!({"schemaVersion":1,"id":"b2v6d","version":"1",
+               "entrypoints":{"preLaunch":["demo.B2V6::quiet","demo.B2V6::realJdkProxy","demo.B2V6::quiet"]}}),
+        &["demo/B2V6"],
+        Vec::new(),
+    );
+    let r4 = rt.launch_with(&cwd, &[&jar4], "preLaunch,main,server", &extra, "");
+    assert_eq!(r4["failed"], json!([]), "B2 real proxy must not fail: {r4}");
+    assert_eq!(
+        r4["exact_returns"]["count"], 3,
+        "B2 genuine JDK Proxy + MHProxy must stay exact: {r4}"
+    );
+}
+
+/// B3 (review-bootstrap-jvm-5): Mixin config plugin loads during `open`, and mod access to
+/// Gson/Guava classes already loaded/initialized by Mixin during `open`, must end `exact_returns`;
+/// a clean Mixin config where only Mixin internally parses JSON stays exact.
+#[test]
+fn b3_v6_open_plugin_and_post_open_infra_access_end_exact_returns() {
+    let work = work("bootstrap-v6-b3-open");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let quiet_plug = plugin("", "return true;");
+    let gson_plug = plugin("new com.google.gson.JsonPrimitive(\"a\");", "return true;")
+        .replace("class Plug", "class GsonPlug");
+    let guava_io_plug = plugin(
+        "try { Class.forName(\"com.google.common.io.ByteStreams\"); } catch (Throwable ignored) {}",
+        "return true;",
+    )
+    .replace("class Plug", "class GuavaIoPlug");
+    launch_main_fixture(
+        &rt,
+        &[],
+        &[
+            ("demo/Plug.java", &quiet_plug),
+            ("demo/GsonPlug.java", &gson_plug),
+            ("demo/GuavaIoPlug.java", &guava_io_plug),
+            (
+                "demo/B3V6.java",
+                r#"package demo; public class B3V6 {
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static void usePrimitive() { sum += new com.google.gson.JsonPrimitive("a").getAsString().length(); }
+    public static void useAlreadyInitGson() { sum += new com.google.gson.Gson().toJson("a").length(); }
+}"#,
+            ),
+        ],
+    );
+    let classes = [
+        "demo/Plug",
+        "demo/GsonPlug",
+        "demo/GuavaIoPlug",
+        "demo/B3V6",
+    ];
+
+    // 1. Review B3 input #1: plugin onLoad touches JsonPrimitive during open, preLaunch[0] uses it.
+    let cfg1 =
+        json!({"required": true, "package": "demo.mixin", "plugin": "demo.GsonPlug", "mixins": []});
+    let jar1 = rt.jar(
+        "b3v6-plug.jar",
+        json!({"schemaVersion":1,"id":"b3v6a","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B3V6::usePrimitive","demo.B3V6::quiet"]}}),
+        &classes,
+        vec![("boot.mixins.json", cfg1.to_string().into_bytes())],
+    );
+    let r1 = rt.launch(&[&jar1], "preLaunch,main,server", true, "");
+    assert_eq!(r1["failed"], json!([]), "B3 plugin must not fail: {r1}");
+    assert_eq!(
+        r1["exact_returns"]["count"], 0,
+        "B3 plugin loading JsonPrimitive during open must end exact_returns at 0: {r1}"
+    );
+
+    // 2. Review B3 input #3: Mixin already initialized Gson during open; preLaunch[1] calls new Gson().
+    let cfg2 =
+        json!({"required": true, "package": "demo.mixin", "plugin": "demo.Plug", "mixins": []});
+    let jar2 = rt.jar(
+        "b3v6-gson.jar",
+        json!({"schemaVersion":1,"id":"b3v6b","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B3V6::quiet","demo.B3V6::useAlreadyInitGson","demo.B3V6::quiet"]}}),
+        &classes,
+        vec![("boot.mixins.json", cfg2.to_string().into_bytes())],
+    );
+    let r2 = rt.launch(&[&jar2], "preLaunch,main,server", true, "");
+    assert_eq!(r2["failed"], json!([]), "B3 Gson must not fail: {r2}");
+    assert_eq!(
+        r2["exact_returns"]["count"], 1,
+        "B3 preLaunch[1] using Gson already initialized by Mixin during open must end at 1: {r2}"
+    );
+
+    // 3. Unseen input: plugin loads Family.COUNT Guava IO during open while preLaunch is quiet.
+    let cfg3 = json!({"required": true, "package": "demo.mixin", "plugin": "demo.GuavaIoPlug", "mixins": []});
+    let jar3 = rt.jar(
+        "b3v6-guava-io.jar",
+        json!({"schemaVersion":1,"id":"b3v6c","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B3V6::quiet","demo.B3V6::quiet"]}}),
+        &classes,
+        vec![("boot.mixins.json", cfg3.to_string().into_bytes())],
+    );
+    let r3 = rt.launch(&[&jar3], "preLaunch,main,server", true, "");
+    assert_eq!(r3["failed"], json!([]), "B3 Guava IO must not fail: {r3}");
+    assert_eq!(
+        r3["exact_returns"]["count"], 0,
+        "B3 plugin loading com.google.common.io during open must end exact_returns at 0: {r3}"
+    );
+
+    // 4. Negative twin: clean Mixin config with quiet plugin and quiet entrypoints stays exact.
+    let jar4 = rt.jar(
+        "b3v6-clean.jar",
+        json!({"schemaVersion":1,"id":"b3v6d","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B3V6::quiet","demo.B3V6::quiet"]}}),
+        &classes,
+        vec![("boot.mixins.json", cfg2.to_string().into_bytes())],
+    );
+    let r4 = rt.launch(&[&jar4], "preLaunch,main,server", true, "");
+    assert_eq!(r4["failed"], json!([]), "B3 clean must not fail: {r4}");
+    assert_eq!(
+        r4["exact_returns"]["count"], 2,
+        "B3 clean Mixin launch without mod Gson/Guava access must stay exact: {r4}"
+    );
+}
+
+/// B4 (review-bootstrap-jvm-5): static field reads / initializations under
+/// `org/apache/logging/log4j/core/*` and `org/apache/logging/log4j/util/Constants` read host JVM
+/// system properties directly and must count and end `exact_returns`.
+#[test]
+fn b4_v6_log4j_core_and_util_constants_end_exact_returns() {
+    let work = work("bootstrap-v6-b4-log4j");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+    let extra = parent_library_jars(&rt.libs);
+    rt.compile_with(
+        &[(
+            "demo/B4V6.java",
+            r#"package demo; public class B4V6 {
+    public static boolean seen;
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static void readCoreConstants() {
+        try {
+            seen = org.apache.logging.log4j.core.util.Constants.ENABLE_THREADLOCALS;
+        } catch (Throwable ignored) {}
+    }
+    public static void loadCoreConstantsClass() {
+        try {
+            Class.forName("org.apache.logging.log4j.core.util.Constants");
+        } catch (Throwable ignored) {}
+    }
+    public static void readApiUtilConstants() {
+        try {
+            seen = org.apache.logging.log4j.util.Constants.ENABLE_THREADLOCALS;
+        } catch (Throwable ignored) {}
+    }
+    public static void loadApiUtilConstantsClass() {
+        try {
+            Class.forName("org.apache.logging.log4j.util.Constants");
+        } catch (Throwable ignored) {}
+    }
+    public static void observe() { if (seen) sum += 1; }
+}"#,
+        )],
+        &extra,
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // 1. Review B4 smallest input: org.apache.logging.log4j.core.util.Constants.ENABLE_THREADLOCALS
+    //    (even if the mod catches Throwable on the counted GETSTATIC or loads via Class.forName).
+    let jar1 = rt.jar(
+        "b4v6-core.jar",
+        json!({"schemaVersion":1,"id":"b4v6a","version":"1",
+               "entrypoints":{"preLaunch":["demo.B4V6::readCoreConstants","demo.B4V6::loadCoreConstantsClass","demo.B4V6::observe"]}}),
+        &["demo/B4V6"],
+        Vec::new(),
+    );
+    let r1 = rt.launch_with(&cwd, &[&jar1], "preLaunch,main,server", &extra, "");
+    assert_eq!(r1["failed"], json!([]), "B4 core must not fail: {r1}");
+    assert_eq!(
+        r1["exact_returns"]["count"], 0,
+        "B4 log4j core Constants read must end exact_returns at 0: {r1}"
+    );
+    assert!(
+        r1["unknown_host_calls"]
+            .to_string()
+            .contains("org/apache/logging/log4j/core/util/Constants#ENABLE_THREADLOCALS"),
+        "B4 log4j core Constants GETSTATIC must be counted: {r1}"
+    );
+
+    // 2. Unseen input: org.apache.logging.log4j.util.Constants (in log4j-api!) in preLaunch[1].
+    let jar2 = rt.jar(
+        "b4v6-api-util.jar",
+        json!({"schemaVersion":1,"id":"b4v6b","version":"1",
+               "entrypoints":{"preLaunch":["demo.B4V6::quiet","demo.B4V6::loadApiUtilConstantsClass","demo.B4V6::observe"]}}),
+        &["demo/B4V6"],
+        Vec::new(),
+    );
+    let r2 = rt.launch_with(&cwd, &[&jar2], "preLaunch,main,server", &extra, "");
+    assert_eq!(r2["failed"], json!([]), "B4 api util must not fail: {r2}");
+    assert_eq!(
+        r2["exact_returns"]["count"], 1,
+        "B4 log4j util Constants access in preLaunch[1] must end exact_returns at 1: {r2}"
+    );
+}
+
+/// B5 (review-bootstrap-jvm-5): catching `ClassNotFoundException` for a class that the real 26.3
+/// server's declared classpath provides (derived from the declared jar digests, not a hand-written
+/// package list) must end `exact_returns`, while truly absent non-server classes stay exact.
+#[test]
+fn b5_v6_caught_cnfe_on_absent_server_library_ends_exact_returns() {
+    let work = work("bootstrap-v6-b5-cnfe");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+    let extra = parent_library_jars(&rt.libs);
+    rt.compile_with(
+        &[(
+            "demo/B5V6.java",
+            r#"package demo; public class B5V6 {
+    public static boolean found;
+    public static int sum;
+    public static void quiet() { sum += 1; }
+    public static void probeJopt() {
+        try { Class.forName("joptsimple.OptionParser"); found = true; }
+        catch (ClassNotFoundException e) { found = false; }
+    }
+    public static void probeNettyHandler() {
+        try { Class.forName("io.netty.handler.ssl.SslContext"); found = true; }
+        catch (ClassNotFoundException e) { found = false; }
+    }
+    public static void probeAbsentServerClass() {
+        try { Class.forName("net.minecraft.server.MinecraftServer"); found = true; }
+        catch (ClassNotFoundException e) { found = false; }
+    }
+    public static void probeOptionalOtherMod() {
+        try { Class.forName("com.example.OptionalOtherMod"); found = true; }
+        catch (ClassNotFoundException e) { found = false; }
+    }
+    public static void observe() { if (found) sum += 1; }
+}"#,
+        )],
+        &extra,
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // 1. Review B5 smallest input: caught CNFE on joptsimple.OptionParser.
+    let jar1 = rt.jar(
+        "b5v6-jopt.jar",
+        json!({"schemaVersion":1,"id":"b5v6a","version":"1",
+               "entrypoints":{"preLaunch":["demo.B5V6::probeJopt","demo.B5V6::observe"]}}),
+        &["demo/B5V6"],
+        Vec::new(),
+    );
+    let r1 = rt.launch_with(&cwd, &[&jar1], "preLaunch,main,server", &extra, "");
+    assert_eq!(r1["failed"], json!([]), "B5 jopt must not fail: {r1}");
+    assert_eq!(
+        r1["exact_returns"]["count"], 0,
+        "B5 caught CNFE on joptsimple.OptionParser must end exact_returns at 0: {r1}"
+    );
+    assert!(
+        r1["exact_returns"]["ended_by"]
+            .to_string()
+            .contains("joptsimple/OptionParser"),
+        "B5 ended_by must name joptsimple/OptionParser: {r1}"
+    );
+
+    // 2. Unseen input #1: absent netty-handler jar class (while netty-common IS on --cp).
+    let jar2 = rt.jar(
+        "b5v6-netty.jar",
+        json!({"schemaVersion":1,"id":"b5v6b","version":"1",
+               "entrypoints":{"preLaunch":["demo.B5V6::quiet","demo.B5V6::probeNettyHandler","demo.B5V6::observe"]}}),
+        &["demo/B5V6"],
+        Vec::new(),
+    );
+    let r2 = rt.launch_with(&cwd, &[&jar2], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r2["failed"],
+        json!([]),
+        "B5 netty-handler must not fail: {r2}"
+    );
+    assert_eq!(
+        r2["exact_returns"]["count"], 1,
+        "B5 caught CNFE on io.netty.handler.ssl.SslContext must end exact_returns at 1: {r2}"
+    );
+
+    // 3. Unseen input #2: absent server-26.3.jar class (net.minecraft.server.MinecraftServer, no shim).
+    let jar3 = rt.jar(
+        "b5v6-mc.jar",
+        json!({"schemaVersion":1,"id":"b5v6c","version":"1",
+               "entrypoints":{"preLaunch":["demo.B5V6::probeAbsentServerClass","demo.B5V6::observe"]}}),
+        &["demo/B5V6"],
+        Vec::new(),
+    );
+    let r3 = rt.launch_with(&cwd, &[&jar3], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r3["failed"],
+        json!([]),
+        "B5 absent MC class must not fail: {r3}"
+    );
+    assert_eq!(
+        r3["exact_returns"]["count"], 0,
+        "B5 caught CNFE on unshimmed server-26.3.jar class must end exact_returns at 0: {r3}"
+    );
+
+    // 4. Negative twin: truly absent optional mod class not on real server classpath stays exact.
+    let jar4 = rt.jar(
+        "b5v6-opt.jar",
+        json!({"schemaVersion":1,"id":"b5v6d","version":"1",
+               "entrypoints":{"preLaunch":["demo.B5V6::probeOptionalOtherMod","demo.B5V6::observe"]}}),
+        &["demo/B5V6"],
+        Vec::new(),
+    );
+    let r4 = rt.launch_with(&cwd, &[&jar4], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        r4["failed"],
+        json!([]),
+        "B5 optional mod must not fail: {r4}"
+    );
+    assert_eq!(
+        r4["exact_returns"]["count"], 2,
+        "B5 truly absent non-server class must stay exact: {r4}"
+    );
+    assert!(
+        r4["exact_returns"]["ended_by"].is_null(),
+        "B5 negative twin ended_by must be null: {r4}"
+    );
 }

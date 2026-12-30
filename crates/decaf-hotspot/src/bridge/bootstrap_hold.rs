@@ -58,12 +58,13 @@ use super::{Backend, SessionLedger, State};
 use horizon_native_java::cow_io::FilesChange;
 use horizon_native_java::{MethodRef, OperandTier, StdHost};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// What Java saw that only the real launch does. Set where the bridge state may be borrowed and
 /// loader monitors are held, so it takes this lock alone.
-static SIGNS: Mutex<[Option<String>; 5]> = Mutex::new([None, None, None, None, None]);
+static SIGNS: Mutex<[Option<String>; 6]> = Mutex::new([None, None, None, None, None, None]);
 
 /// The first game class a mod had initialized by name, as [`SIGNS`] keeps the first sign of all.
 static BY_NAME: Mutex<Option<String>> = Mutex::new(None);
@@ -81,9 +82,12 @@ enum Sign {
     LateLoad = 3,
     /// A mod called `Mixins.addConfiguration`/`addConfigurations` after selection (B2).
     LateConfig = 4,
+    /// A mod accessed a non-inert parent class or overrode `Object.finalize()` (ends `exact_returns`
+    /// without altering the separate pre-launch file-hold semantics).
+    ExactOutside = 5,
 }
 
-fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 5]> {
+fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 6]> {
     SIGNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -94,9 +98,156 @@ pub(crate) fn real_launch_sign(kind: i32, what: String) {
         2 => Sign::Library,
         3 => Sign::LateLoad,
         4 => Sign::LateConfig,
+        5 => Sign::ExactOutside,
         _ => Sign::Differs,
     };
     signs()[kind as usize].get_or_insert(what);
+}
+
+// ---- Declared 26.3 server classpath index (B5) ----
+
+const SERVER_26_3_CLASSPATH: &str = include_str!("../../data/server-26.3-classpath.txt");
+
+struct DeclaredJar {
+    #[cfg_attr(not(test), expect(dead_code))]
+    name: &'static str,
+    sha256: &'static str,
+    server_entries: bool,
+    exact_dirs: Vec<&'static str>,
+    prefixes: Vec<&'static str>,
+}
+
+fn parse_declared_server_classpath() -> Vec<DeclaredJar> {
+    let mut jars = Vec::new();
+    let mut current: Option<DeclaredJar> = None;
+    for raw in SERVER_26_3_CLASSPATH.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("jar ") {
+            if let Some(jar) = current.take() {
+                jars.push(jar);
+            }
+            let (name, sha_part) = rest
+                .split_once(" sha256:")
+                .expect("valid jar line in server-26.3-classpath.txt");
+            current = Some(DeclaredJar {
+                name,
+                sha256: sha_part,
+                server_entries: false,
+                exact_dirs: Vec::new(),
+                prefixes: Vec::new(),
+            });
+        } else if let Some(jar) = current.as_mut() {
+            if trimmed == "@server-26.3-entries.txt" {
+                jar.server_entries = true;
+            } else if let Some(prefix) = trimmed.strip_prefix("prefix ") {
+                jar.prefixes.push(prefix);
+            } else {
+                jar.exact_dirs.push(trimmed);
+            }
+        }
+    }
+    if let Some(jar) = current {
+        jars.push(jar);
+    }
+    jars
+}
+
+static DECLARED_SERVER_JARS: LazyLock<Vec<DeclaredJar>> =
+    LazyLock::new(parse_declared_server_classpath);
+
+struct ServerPackageIndex {
+    check_server_entries: bool,
+    exact_dirs: HashSet<&'static str>,
+    prefixes: Vec<&'static str>,
+}
+
+impl ServerPackageIndex {
+    fn from_missing_shas(present_shas: &HashSet<String>) -> Self {
+        let mut check_server_entries = false;
+        let mut exact_dirs = HashSet::new();
+        let mut prefixes = Vec::new();
+        for jar in DECLARED_SERVER_JARS.iter() {
+            if present_shas.contains(jar.sha256) {
+                continue;
+            }
+            if jar.server_entries {
+                check_server_entries = true;
+            }
+            for &dir in &jar.exact_dirs {
+                exact_dirs.insert(dir);
+            }
+            for &prefix in &jar.prefixes {
+                prefixes.push(prefix);
+            }
+        }
+        Self {
+            check_server_entries,
+            exact_dirs,
+            prefixes,
+        }
+    }
+
+    fn matches(&self, internal: &str) -> bool {
+        if self.check_server_entries && crate::loader::builtin_roots::server_class(internal) {
+            return true;
+        }
+        if let Some(slash) = internal.rfind('/') {
+            let dir = &internal[..=slash];
+            if self.exact_dirs.contains(dir) {
+                return true;
+            }
+        }
+        self.prefixes
+            .iter()
+            .any(|prefix| internal.starts_with(prefix))
+    }
+}
+
+static ALL_DECLARED_SERVER_INDEX: LazyLock<ServerPackageIndex> =
+    LazyLock::new(|| ServerPackageIndex::from_missing_shas(&HashSet::new()));
+
+static MISSING_SERVER_INDEX: Mutex<Option<ServerPackageIndex>> = Mutex::new(None);
+
+/// Record the SHA-256 digests of every jar on this launch's `--cp`, so B5's absent-class check
+/// knows exactly which declared 26.3 server classpath jars are missing from Decaf's launch.
+pub(crate) fn configure_launch_classpath(cp: &str) {
+    let mut present = HashSet::new();
+    for path in std::env::split_paths(cp) {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(mut file) = std::fs::File::open(&path) {
+            let mut hasher = Sha256::new();
+            if std::io::copy(&mut file, &mut hasher).is_ok() {
+                present.insert(format!("{:x}", hasher.finalize()));
+            }
+        }
+    }
+    let index = ServerPackageIndex::from_missing_shas(&present);
+    *MISSING_SERVER_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(index);
+}
+
+/// Whether `internal` (slash form) is provided by a jar in the real 26.3 server's declared
+/// classpath that is absent from this launch's `--cp` (B5).
+pub(crate) fn is_missing_server_classpath_class(internal: &str) -> bool {
+    let guard = MISSING_SERVER_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(index) => index.matches(internal),
+        None => ALL_DECLARED_SERVER_INDEX.matches(internal),
+    }
+}
+
+/// Whether `internal` (slash form) is provided by ANY jar in the real 26.3 server's declared
+/// classpath (used for `Weaving.ABSENT` Mixin target detection).
+pub(crate) fn is_declared_server_classpath_class(internal: &str) -> bool {
+    ALL_DECLARED_SERVER_INDEX.matches(internal)
 }
 
 /// What the bootstrap pass left in the host, read right after it.
@@ -167,9 +318,18 @@ pub(crate) fn game_owner(owner: &str) -> bool {
 /// Java answered a lookup of `internal`, a class it did not initialize where the JDK would have.
 /// Inverted: any class not proven to be JDK or Fabric Loader records `BY_NAME`.
 pub(crate) fn initialized_by_name(internal: &str) {
+    initialized_by_name_loader(internal, game_owner(internal));
+}
+
+/// Like [`initialized_by_name`], but decides JDK vs non-JDK by the defining `ClassLoader`
+/// (`non_platform == true` when the class was NOT defined by bootstrap or `PlatformClassLoader`),
+/// so `--cp` classes named `jdk/*`, `javax/*`, or `sun/*` cannot bypass `BY_NAME` by name (B2).
+pub(crate) fn initialized_by_name_loader(internal: &str, non_platform: bool) {
+    if !non_platform {
+        return;
+    }
     let facts = super::active_facts();
-    if game_owner(internal) && !crate::game_init_trace::is_proven_inert(internal, facts.as_deref())
-    {
+    if !crate::game_init_trace::is_proven_inert(internal, facts.as_deref()) {
         let what = format!("a lookup of {internal} by name");
         let mut first = BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
         first.get_or_insert_with(|| what.clone());
@@ -235,7 +395,7 @@ fn reads_members(key: &str) -> bool {
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
-        *signs() = [None, None, None, None, None];
+        *signs() = [None, None, None, None, None, None];
         *BY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
@@ -306,7 +466,14 @@ impl Backend {
 
     /// The first sign that game code may have run, if any (module docs).
     pub(super) fn game_use(&mut self) -> Option<String> {
-        let [load, differs, library, late_load, late_config] = &*signs();
+        let [
+            load,
+            differs,
+            library,
+            late_load,
+            late_config,
+            _exact_outside,
+        ] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
         if let Some(sign) = differs
@@ -321,17 +488,28 @@ impl Backend {
         self.initialized(uses_no_game_code, false)
     }
 
-    /// Fail-closed check for `exact_returns`: any sign (library Mixin, late config, late load,
-    /// shim load with application code), lookup by name, routed game call, refusal, counted call,
-    /// or ANY class outside `{JDK, mod's own class, proven-inert}` loaded/initialized via JVMTI.
+    /// Fail-closed check for `exact_returns`: any sign (absent real server class / loader shape
+    /// `Sign::Differs`, library Mixin, late config, late load, shim load with application code,
+    /// mod access to non-inert parent class / finalizer `Sign::ExactOutside`), lookup by name,
+    /// routed game call, refusal, counted call, or ANY class outside `{JDK, mod's own class,
+    /// verified proven-inert}` loaded/initialized via JVMTI.
     pub(super) fn game_ran(&mut self) -> Option<String> {
-        let [load, _, library, late_load, late_config] = &*signs();
+        let [
+            load,
+            differs,
+            library,
+            late_load,
+            late_config,
+            exact_outside,
+        ] = &*signs();
         let load = load.as_ref().filter(|_| self.has_application_code());
-        if let Some(sign) = library
+        if let Some(sign) = differs
             .as_ref()
+            .or(library.as_ref())
             .or(late_config.as_ref())
             .or(late_load.as_ref())
             .or(load)
+            .or(exact_outside.as_ref())
         {
             return Some(sign.clone());
         }
@@ -696,5 +874,58 @@ pub(super) mod tests {
         let mut state = settle(&[]);
         state.backend.release_bootstrap_effects("the end");
         assert_eq!(cause(&mut state), None);
+    }
+
+    /// B5: `server-26.3-classpath.txt` must record the exact same 48 jar names and SHA-256 digests
+    /// as `fabric-api-preinit-26.3.txt`, and missing-jar matching must cover real server classes
+    /// while leaving absent non-server names quiet.
+    #[test]
+    fn declared_server_classpath_matches_preinit_digests_and_filters_by_cp() {
+        let preinit = include_str!("../../data/fabric-api-preinit-26.3.txt");
+        let expected: Vec<(&str, &str)> = preinit
+            .lines()
+            .filter_map(|line| {
+                let rest = line
+                    .strip_prefix("# input server ")
+                    .or_else(|| line.strip_prefix("# input library "))?;
+                rest.split_once(" sha256:")
+            })
+            .collect();
+        let actual: Vec<(&str, &str)> = DECLARED_SERVER_JARS
+            .iter()
+            .map(|j| (j.name, j.sha256))
+            .collect();
+        assert_eq!(actual, expected, "classpath index must match declared jars");
+        assert_eq!(actual.len(), 48);
+
+        let all = ServerPackageIndex::from_missing_shas(&HashSet::new());
+        for present in [
+            "joptsimple/OptionParser",
+            "oshi/SystemInfo",
+            "io/netty/handler/ssl/SslContext",
+            "com/mojang/authlib/GameProfile",
+            "com/mojang/jtracy/TracyClient",
+            "net/minecraft/server/MinecraftServer",
+            "com/google/gson/JsonParser",
+            "org/apache/commons/io/FileUtils",
+            "net/fabricmc/loader/impl/FabricLoaderImpl",
+        ] {
+            assert!(all.matches(present), "expected match for {present}");
+        }
+        for absent in [
+            "net/minecraft/world/Absent",
+            "some/other/Library",
+            "com/example/NotOnServer",
+        ] {
+            assert!(!all.matches(absent), "unexpected match for {absent}");
+        }
+
+        // When gson-2.14.0.jar's SHA-256 is present on --cp, com/google/gson/* is satisfied.
+        let gson_present = HashSet::from([
+            "2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f".to_owned(),
+        ]);
+        let with_gson = ServerPackageIndex::from_missing_shas(&gson_present);
+        assert!(!with_gson.matches("com/google/gson/DoesNotExist"));
+        assert!(with_gson.matches("joptsimple/OptionParser"));
     }
 }

@@ -743,7 +743,8 @@ public final class MixinWeaver implements Weaving {
                     // Ownership first, as in Configs.weaves: a mod's class in a game package
                     // is the mod's.
                     int owner = Service.owners.owner(name);
-                    if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
+                    if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT
+                            || Configs.isParentLibrary(name, Service.owners))) {
                         partial = true;
                         selectedNonModTarget = true;
                         nonModCompanions.add(Configs.normalizePath(config.getName()));

@@ -632,33 +632,56 @@ later stage has `after_counted_bootstrap: true` and `hypothetical: true`: the re
 code by then that this one had not.
 
 `exact_returns` uses a **fail-closed inverted rule** (`game_init_trace::classify_class`,
-`bridge/bootstrap_hold.rs`, `loader/run.rs`): an entrypoint is exact only when Decaf can positively
-show that no failure, no counted bootstrap/tweaker/application-code break, no late Mixin
-configuration, no unquiet mod thread, and no unclassified class load or initialization happened up
-to that point. Every class loaded or initialized during the launch (observed via JVMTI `ClassLoad`
-events and `GetLoadedClasses` / `GetClassLoader` / `GetClassStatus`) must classify as one of:
+`bridge/bootstrap_hold.rs`, `loader/run.rs`, `RealLoads.java`): an entrypoint is exact only when
+Decaf can positively show that no failure, no counted bootstrap/tweaker/application-code break, no
+late Mixin configuration, no unquiet mod thread, no missing real-server-classpath lookup, and no
+unclassified class load, initialization, or parent access happened up to that point. Every class
+loaded or initialized during the launch (observed via JVMTI `ClassLoad` events and
+`GetLoadedClasses` / `GetClassLoader` / `GetClassStatus`) must classify as one of:
 
 1. **JDK** (defined by the bootstrap or platform class loader);
-2. **A mod's own class** (defined by `Driver.loader`);
-3. **Proven-inert** (defined by the parent class loader and on the short proven-inert list in
-   `game_init_trace::is_proven_inert`: Decaf's own runtime `decaf/rt/*` and `MixinServiceKnot`,
-   JDK-generated dynamic proxies `jdk/proxy<N>/$Proxy*` / `jdk/MHProxy<N>/*`, Knot-excluded
-   infrastructure `org/objectweb/asm/*`, `org/spongepowered/*`, `com/llamalad7/mixinextras/*`,
-   `org/apache/logging/log4j/*`, and Fabric Loader entrypoint/environment markers or modelled
-   Fabric Loader shims in `facts.txt`).
+2. **A mod's own class** (defined by `Driver.loader`, excluding classes shadowing a declared 26.3
+   server jar absent from `--cp`, and with `Object.finalize()` overrides marking at instantiation);
+3. **Verified JDK dynamic proxy** (`RealLoads.isVerifiedJdkProxy`: live named dynamic module
+   `jdk.proxy*` with `Proxy.isProxyClass` and null `CodeSource`, or named module `jdk.MHProxy*`
+   with `Class.isHidden` — never matched by class name on `--cp`);
+4. **Verified proven-inert** (defined by `ClassLoader.getSystemClassLoader()`, on the short list in
+   `game_init_trace::is_proven_inert`, AND verified live by `RealLoads.isVerifiedInertClass` against
+   `Driver.class`'s `CodeSource`, pinned jar SHA-256 digests, or exact marker shape): Decaf's own
+   runtime (`decaf/rt/*` and `MixinServiceKnot`), pinned ASM 9.10.1 (`org/objectweb/asm/*`), pinned
+   Sponge Mixin (`org/spongepowered/*`), pinned MixinExtras (`com/llamalad7/mixinextras/*`), the
+   three property-free Log4j API types (`org/apache/logging/log4j/Level`, `spi/StandardLevel`,
+   `util/Strings` from pinned `log4j-api-2.26.0.jar`), and Fabric Loader's entrypoint/environment
+   markers or modelled public API shims (`net/fabricmc/api/*`, `net/fabricmc/loader/api/*` in
+   `facts.txt`, excluding `net/fabricmc/loader/impl/*`).
 
-Anything else — including game shims, Fabric API, real parent libraries such as `com.mojang.*` and
-non-shim `net.fabricmc.*` not in `facts.txt`, and classes from unknown jars on the parent class
-path — ends `exact_returns` at the entrypoint in progress (or at entrypoint 0 if it occurs during
-`open`), even when the launch has zero Mixin configs. The marks also start at entrypoint 0 if a
-selected Mixin or class tweaker targets a parent library class, or at the entrypoint that calls
-`Mixins.addConfiguration` / `addConfigurations`.
+Anything else — including game shims, Fabric API, `org/apache/logging/log4j/core/*` and other
+property-reading Log4j classes (whose static field reads also count), real parent libraries such as
+`com.mojang.*` and non-shim `net.fabricmc.*`, and classes from unknown jars on `--cp` — ends
+`exact_returns` even when the launch has zero Mixin configs. Internal parent loads by logging setup
+and Sponge Mixin during `open` (`is_open_internal_parent`, excluding `com/google/common/io/` and
+`com/google/common/util/concurrent/`) are permitted strictly while `PLUGIN_WINDOW_DEPTH == 0`,
+verified against pinned jar SHA-256s, snapshotted for initialization at `finish_open_watch` (so
+post-`open` `<clinit>` marks the run), and blocked on any mod or Mixin-plugin access via
+`FabricClassLoader.lookUp` / `RealLoads.checkParentClass`. A process-wide latch carries any
+`Outside` load into subsequent runs in the same JVM.
 
-After `bridge::finish_window`, the driver polls once more so classes loaded or initialized by a
-background mod thread while draining are still seen and counted before the report is written.
-`mod_threads_quiet` records whether all supervised mod threads and pools were proven quiet; when
-`false`, `mod_threads_unquiet` gives the reason and `first_thread_entrypoint`, and `exact_returns`
-is capped at the last entrypoint proven before the thread started.
+Absent-class lookups (`ClassNotFoundException`) and unwoven Mixin targets are checked against the
+digest-verified 26.3 server classpath index (`data/server-26.3-classpath.txt`, derived from the 48
+declared jars and SHA-256 digests in `data/fabric-api-preinit-26.3.txt`, minus jars whose SHA-256
+is present on `--cp`): a miss for any class the real server's classpath would provide counts and
+ends `exact_returns`. The marks also start at entrypoint 0 if a selected Mixin or class tweaker
+targets a parent library class (with JDK exclusion decided by `PlatformClassLoader.getResource`,
+not package name), or at the entrypoint that calls `Mixins.addConfiguration` / `addConfigurations`.
+
+JVMTI `ClassLoad` events on the dispatch thread attribute to `CURRENT_ENTRYPOINT`; events on
+supervised mod threads (`Thread`, `Timer`, `Executor` pools, `CompletableFuture`/common pool) roll
+back to the entrypoint in which that thread (or its earliest mod-started ancestor) was started;
+events on unsupervised/unknown threads roll back to entrypoint 0. After `bridge::finish_window`, the
+driver polls once more so classes loaded or initialized while draining are counted and rolled back
+monotonically. `mod_threads_quiet` records whether all supervised mod threads and pools were proven
+quiet; when `false`, `mod_threads_unquiet` gives the reason and `first_thread_entrypoint`, and
+`exact_returns` is capped at the earliest affected entrypoint (or 0 if unattributable).
 
 `exact_returns` reports `count` (how many entrypoints returned before the first failure or break)
 and `ended_by` (or null): `stage` (`bootstrap` for counted bootstrap/tweaker/application-code

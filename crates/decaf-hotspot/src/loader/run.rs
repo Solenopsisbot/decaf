@@ -618,6 +618,7 @@ pub(crate) fn run<'vm>(
                 crate::first_touch::start(env, "before open");
                 game_init_trace::stage(env, Phase::Open, "before open");
             }
+            bridge::bootstrap_hold::configure_launch_classpath(&args.cp);
             bridge::try_with(|s| s.begin_bootstrap_hold()).map_err(|e| format!("{e:?}"))?;
             game_init_trace::begin_exact_watch(env, bridge::active_facts());
             let opened = plan.open(env, &jfacts).and_then(|()| {
@@ -733,6 +734,7 @@ pub(crate) fn run<'vm>(
         while booted && next < entrypoints.len() {
             let index = next;
             next += 1;
+            game_init_trace::set_current_entrypoint(index);
             let (kind, entry) = &entrypoints[index].clone();
             if fabric.is_some() && kind != "preLaunch" && started_at.is_none() {
                 started_at = Some(index);
@@ -818,17 +820,33 @@ pub(crate) fn run<'vm>(
             if fabric.is_some() && first_unquiet_ep.is_none() && mod_threads_unobserved(env)? {
                 first_unquiet_ep = Some(index);
             }
-            if fabric.is_some() && used_from.is_none() {
-                // Fail closed (B2): poll after EVERY entrypoint in every stage regardless of
-                // Mixin config count or `has_outside()`.
-                if let Some(why) = game_ran()? {
-                    used_from = Some((index, why));
-                    if kind != "preLaunch"
-                        && let Some(members) = members.as_mut()
-                    {
-                        members.select_again(env, true)?;
-                        members.count_outside(env)?;
+            if fabric.is_some() {
+                if used_from.is_none() {
+                    // Fail closed (B1, B2): poll after EVERY entrypoint in every stage regardless
+                    // of Mixin config count or `has_outside()`. Any event after an unquiet thread
+                    // started or arriving on an off-dispatch thread rolls back conservatively.
+                    if let Some(mut why) = game_ran()? {
+                        let mut at = first_unquiet_ep.map_or(index, |ep| ep.min(index));
+                        if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
+                            && watch_ep < at
+                        {
+                            at = watch_ep;
+                            why = watch_why;
+                        }
+                        used_from = Some((at, why));
+                        if kind != "preLaunch"
+                            && let Some(members) = members.as_mut()
+                        {
+                            members.select_again(env, true)?;
+                            members.count_outside(env)?;
+                        }
                     }
+                } else if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
+                    && let Some((from, why)) = &mut used_from
+                    && watch_ep < *from
+                {
+                    *from = watch_ep;
+                    *why = watch_why;
                 }
             }
         }
@@ -880,14 +898,28 @@ pub(crate) fn run<'vm>(
         let mod_threads_quiet = thread_poison.is_none();
         if booted && fabric.is_some() {
             if used_from.is_none()
-                && let Some(why) = game_ran()?
+                && let Some(mut why) = game_ran()?
             {
-                let at = first_unquiet_ep.unwrap_or(entrypoints.len());
+                let mut at =
+                    first_unquiet_ep.unwrap_or_else(|| started_at.unwrap_or(entrypoints.len()));
+                if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
+                    && watch_ep < at
+                {
+                    at = watch_ep;
+                    why = watch_why;
+                }
                 used_from = Some((at, why));
                 if let Some(members) = members.as_mut() {
                     members.select_again(env, true)?;
                     members.count_outside(env)?;
                 }
+            }
+            if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
+                && let Some((from, why)) = &mut used_from
+                && watch_ep < *from
+            {
+                *from = watch_ep;
+                *why = watch_why;
             }
             if !mod_threads_quiet {
                 let cap = first_unquiet_ep.unwrap_or(0);
