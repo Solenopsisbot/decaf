@@ -29,6 +29,13 @@ import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 
 public final class CacheProbe {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
     // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
     static {
@@ -313,7 +320,7 @@ public final class CacheProbe {
     }
 
     private static byte[] transform(Path mod, Path facts, byte[] caller, int hits) throws Exception {
-        try (var loader = new ModClassLoader(new String[] {mod.toString()}, facts.toString(), CacheProbe.class.getClassLoader())) {
+        try (var loader = new Loader(new String[] {mod.toString()}, facts.toString(), CacheProbe.class.getClassLoader())) {
             byte[] bytes = loader.transform(caller);
             if (loader.cacheHits != hits) throw new AssertionError("cache hits " + loader.cacheHits + " != " + hits);
             return bytes;
@@ -378,7 +385,7 @@ public final class CacheProbe {
             jarPaths[i] = p.toString();
         }
         byte[] rewritten;
-        try (var cold = new ModClassLoader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
+        try (var cold = new Loader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
             URL u = cold.findResource("bigprobe/Caller.class");
             rewritten = cold.transform(caller, u);
             if (cold.cacheHits != 0) throw new AssertionError("520-jar cold expected 0 hits, got " + cold.cacheHits);
@@ -388,7 +395,7 @@ public final class CacheProbe {
                 throw new AssertionError("clean cold flush reported tamper: " + cold.verifyRewriteCache());
             }
         }
-        try (var warm = new ModClassLoader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
+        try (var warm = new Loader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
             URL u = warm.findResource("bigprobe/Caller.class");
             byte[] hit = warm.transform(caller, u);
             if (warm.cacheHits != 1) throw new AssertionError("520-jar warm expected 1 hit, got " + warm.cacheHits);
@@ -422,7 +429,7 @@ public final class CacheProbe {
         }
         // Mutating jar #500 (past 256) must invalidate the hierarchical closure key.
         makeJar(bigDir.resolve("mod-500.jar"), "bigprobe/Base.class", declared);
-        try (var afterChange = new ModClassLoader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
+        try (var afterChange = new Loader(jarPaths, facts.toString(), CacheProbe.class.getClassLoader())) {
             URL u = afterChange.findResource("bigprobe/Caller.class");
             byte[] pass = afterChange.transform(caller, u);
             if (afterChange.cacheHits != 0) {
@@ -442,7 +449,7 @@ public final class CacheProbe {
                 new byte[][] {inherited, caller});
         String prevProp = System.setProperty("decaf.rewrite.cache", corruptDir.toString());
         try {
-            try (var l = new ModClassLoader(new String[] {modC.toString()}, facts.toString(),
+            try (var l = new Loader(new String[] {modC.toString()}, facts.toString(),
                     CacheProbe.class.getClassLoader())) {
                 l.transform(caller, l.findResource("bigprobe/Caller.class"));
             }
@@ -462,7 +469,7 @@ public final class CacheProbe {
             byte[] framed = Arrays.copyOf(badPayload, badPayload.length + 8);
             for (int i = 0; i < 8; i++) framed[badPayload.length + i] = (byte) (v >>> (56 - i * 8));
             Files.write(cacheFile, framed);
-            try (var l = new ModClassLoader(new String[] {modC.toString()}, facts.toString(),
+            try (var l = new Loader(new String[] {modC.toString()}, facts.toString(),
                     CacheProbe.class.getClassLoader())) {
                 byte[] res = l.transform(caller, l.findResource("bigprobe/Caller.class"));
                 if (l.cacheHits != 0 || Arrays.equals(res, caller)) {
@@ -502,7 +509,7 @@ public final class CacheProbe {
         try {
             // Cold run writes one real entry; remember its bytes and path.
             byte[] rewritten;
-            try (var cold = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+            try (var cold = new Loader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
                 rewritten = cold.transform(caller, cold.findResource("linkprobe/Caller.class"));
                 if (Arrays.equals(rewritten, caller)) throw new AssertionError("symlink probe caller must rewrite");
             }
@@ -518,7 +525,7 @@ public final class CacheProbe {
             Files.setLastModifiedTime(external, stamp);
             Files.delete(entry);
             Files.createSymbolicLink(entry, external);
-            try (var l = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+            try (var l = new Loader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
                 byte[] res = l.transform(caller, l.findResource("linkprobe/Caller.class"));
                 if (l.cacheHits != 0) throw new AssertionError("symlinked .jarcache was served: hits=" + l.cacheHits);
                 if (!Arrays.equals(res, rewritten)) throw new AssertionError("symlink fallback bytes differ");
@@ -533,7 +540,7 @@ public final class CacheProbe {
             // 2) A consulted regular entry swapped mid-launch for a symlink to identical bytes poisons.
             Files.deleteIfExists(entry);
             Files.write(entry, genuine);
-            try (var l = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+            try (var l = new Loader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
                 l.transform(caller, l.findResource("linkprobe/Caller.class"));
                 if (l.cacheHits != 1) throw new AssertionError("regular entry expected 1 hit, got " + l.cacheHits);
                 Files.delete(entry);
@@ -554,7 +561,7 @@ public final class CacheProbe {
                 else Files.createSymbolicLink(entry, fifo);
                 var result = new AtomicReference<Object>();
                 Thread t = new Thread(() -> {
-                    try (var l = new ModClassLoader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
+                    try (var l = new Loader(jars, facts.toString(), CacheProbe.class.getClassLoader())) {
                         byte[] res = l.transform(caller, l.findResource("linkprobe/Caller.class"));
                         result.set(l.cacheHits == 0 && Arrays.equals(res, rewritten) ? "ok"
                                 : "hits=" + l.cacheHits);
@@ -602,14 +609,14 @@ public final class CacheProbe {
         Files.copy(jar1, jar2);
 
         byte[] rewritten;
-        try (var l1 = new ModClassLoader(new String[] {jar1.toString()}, facts.toString(),
+        try (var l1 = new Loader(new String[] {jar1.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u1 = l1.findResource("nestedprobe/Caller.class");
             rewritten = l1.transform(caller, u1);
             if (l1.cacheHits != 0) throw new AssertionError("cold nested jar expected 0 hits");
             if (Arrays.equals(rewritten, caller)) throw new AssertionError("expected rewrite for inherited exists()");
         }
-        try (var l2 = new ModClassLoader(new String[] {jar2.toString()}, facts.toString(),
+        try (var l2 = new Loader(new String[] {jar2.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u2 = l2.findResource("nestedprobe/Caller.class");
             byte[] hit = l2.transform(caller, u2);
@@ -624,7 +631,7 @@ public final class CacheProbe {
         Path jarDifferent = pid3.resolve("nested.jar");
         makeMultiJar(jarDifferent, new String[] {"nestedprobe/Base.class", "nestedprobe/Caller.class"},
                 new byte[][] {declared, caller});
-        try (var l3 = new ModClassLoader(new String[] {jarDifferent.toString()}, facts.toString(),
+        try (var l3 = new Loader(new String[] {jarDifferent.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u3 = l3.findResource("nestedprobe/Caller.class");
             byte[] passThrough = l3.transform(caller, u3);
@@ -636,7 +643,7 @@ public final class CacheProbe {
             }
         }
         // Re-check jar1's cache entry is still intact and hits cleanly.
-        try (var l1Again = new ModClassLoader(new String[] {jar1.toString()}, facts.toString(),
+        try (var l1Again = new Loader(new String[] {jar1.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u1 = l1Again.findResource("nestedprobe/Caller.class");
             byte[] hit = l1Again.transform(caller, u1);
@@ -907,7 +914,7 @@ public final class CacheProbe {
         Path v1 = dir.resolve("mod-v1.jar");
         makeStoredJar(v1, "spoof/Victim.class", benign);
         long v1Crc = crcOf(benign);
-        try (var l1 = new ModClassLoader(new String[] {v1.toString()}, facts.toString(),
+        try (var l1 = new Loader(new String[] {v1.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u = l1.findResource("spoof/Victim.class");
             byte[] raw = readUrl(u);
@@ -917,7 +924,7 @@ public final class CacheProbe {
             }
         }
         // Confirm normal warm hit on untouched v1.
-        try (var l1Warm = new ModClassLoader(new String[] {v1.toString()}, facts.toString(),
+        try (var l1Warm = new Loader(new String[] {v1.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u = l1Warm.findResource("spoof/Victim.class");
             byte[] raw = readUrl(u);
@@ -946,7 +953,7 @@ public final class CacheProbe {
             }
         }
         byte[] rewrittenGated;
-        try (var l2 = new ModClassLoader(new String[] {v2.toString()}, facts.toString(),
+        try (var l2 = new Loader(new String[] {v2.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u = l2.findResource("spoof/Victim.class");
             byte[] raw = readUrl(u);
@@ -961,7 +968,7 @@ public final class CacheProbe {
 
         // 3) Reverse case: now the cache file holds rewrittenGated for (v1Crc). Loading v1 (benign)
         // must also miss the rewritten entry rather than serving stale rewrittenGated bytes.
-        try (var l3 = new ModClassLoader(new String[] {v1.toString()}, facts.toString(),
+        try (var l3 = new Loader(new String[] {v1.toString()}, facts.toString(),
                 CacheProbe.class.getClassLoader())) {
             URL u = l3.findResource("spoof/Victim.class");
             byte[] raw = readUrl(u);

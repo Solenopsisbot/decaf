@@ -39,12 +39,13 @@ public final class DecafNames {
         return isDecafName(type) || type.endsWith("MixinLogger") && type.replace('.', '/').equals(MIXIN_LOGGER);
     }
 
-    /** The service has Knot's name and shape but its method bodies delegate to Decaf. */
+    /** The service and the loader have Knot's names, but their class files are Decaf's. */
     public static boolean unsupportedMixinBytes(String name) {
-        if (!name.endsWith("MixinServiceKnot") && !name.endsWith("MixinLogger")) return false;
+        if (!name.endsWith("MixinServiceKnot") && !name.endsWith("MixinLogger")
+                && !name.endsWith("KnotClassLoader")) return false;
         // Check the path classBytes actually requests, including mixed separators and empty segments.
         String path = normalized(name.replace('.', '/'));
-        return path.equals(Policy.MIXIN_SERVICE) || path.equals(MIXIN_LOGGER);
+        return path.equals(Policy.MIXIN_SERVICE) || path.equals(MIXIN_LOGGER) || path.equals(Policy.KNOT_LOADER);
     }
 
     /**

@@ -13,7 +13,7 @@ import java.util.Map;
 import java.util.Set;
 
 /** Generated mod-side declarations through ModClassLoader's real transform. */
-public final class GameRuleProbe extends ModClassLoader {
+public final class GameRuleProbe extends ModClassLoader implements AutoCloseable {
     private static final String RULES = Carriers.RULE + "s";
 
     private GameRuleProbe(String facts, boolean widen) throws IOException {

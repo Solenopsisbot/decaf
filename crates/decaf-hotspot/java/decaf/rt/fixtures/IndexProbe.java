@@ -46,6 +46,13 @@ import static java.lang.constant.ConstantDescs.CD_int;
  * must refuse to follow (a directory on the class path). Exit status 0 means no difference.
  */
 public final class IndexProbe {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
     // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
     static {
@@ -281,7 +288,7 @@ public final class IndexProbe {
         // End-to-end ModClassLoader class & resource loading after releaseStartupCaches().
         Path facts = Files.writeString(lruDir.resolve("facts"), "");
         String oldCache = System.setProperty("decaf.rewrite.cache", "off");
-        try (var loader = new ModClassLoader(pathStrings, facts.toString(), IndexProbe.class.getClassLoader())) {
+        try (var loader = new Loader(pathStrings, facts.toString(), IndexProbe.class.getClassLoader())) {
             Class<?> before = loader.loadClass("lru.P0.Loaded");
             if ((int) before.getMethod("answer").invoke(null) != 100) {
                 throw new AssertionError("wrong answer before release");
@@ -371,7 +378,7 @@ public final class IndexProbe {
     }
 
     /**
-     * {@link ModClassLoader#getResourceAsStream} inherits {@link URLClassLoader#getResourceAsStream}
+     * {@link ModClassLoader#getResourceAsStream} opens as {@link URLClassLoader#getResourceAsStream}
      * directly (default {@code useCaches = true}), matching both Fabric Knot's
      * {@code DynamicURLClassLoader} and NeoForge FML's {@code ModuleClassLoader}: same stream
      * implementation class, {@code markSupported()}, {@code available()}, bytes, STORED entry
@@ -395,7 +402,7 @@ public final class IndexProbe {
         String oldCache = System.setProperty("decaf.rewrite.cache", "off");
         try {
             var knot = new KnotStyleLoader(knotUrls, parent);
-            try (var loader = new ModClassLoader(jarStrings, facts.toString(), parent)) {
+            try (var loader = new Loader(jarStrings, facts.toString(), parent)) {
                 boolean modNpe = false;
                 try {
                     loader.getResourceAsStream(null);
@@ -491,7 +498,7 @@ public final class IndexProbe {
             // same jar so closing one loader does not perturb the other's JarFileFactory entry.
             Path modCloseJar = storedAndDeflatedJar(parDir.resolve("close-mod.jar"));
             Path stockCloseJar = storedAndDeflatedJar(parDir.resolve("close-stock.jar"));
-            var modLoader = new ModClassLoader(new String[] {modCloseJar.toString()}, facts.toString(), parent);
+            var modLoader = new Loader(new String[] {modCloseJar.toString()}, facts.toString(), parent);
             var stockLoader = new URLClassLoader(new URL[] {stockCloseJar.toUri().toURL()}, parent);
 
             InputStream modHeld = modLoader.getResourceAsStream("deflated/data.txt");

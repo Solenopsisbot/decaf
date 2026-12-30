@@ -73,6 +73,13 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicReference;
 
 public final class Stage0Probe {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     private static final HostCarrier RETAINED = new HostCarrier() {};
 
     // This fixture does not install Fabric. Admission must fail before trying
@@ -270,7 +277,7 @@ public final class Stage0Probe {
     public static String modClassLoaderAtomicCounters(String factsPath) throws Exception {
         int threads = 8;
         int iters = 200_000;
-        try (ModClassLoader loader = new ModClassLoader(new String[0], factsPath,
+        try (Loader loader = new Loader(new String[0], factsPath,
                 Stage0Probe.class.getClassLoader())) {
             CyclicBarrier barrier = new CyclicBarrier(threads);
             AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -389,7 +396,7 @@ public final class Stage0Probe {
             byte[][] coldBytes = new byte[count][];
             int coldHits, coldTransformed;
             long coldNanos;
-            try (ModClassLoader cold = new ModClassLoader(new String[] { jarPath }, factsPath,
+            try (Loader cold = new Loader(new String[] { jarPath }, factsPath,
                     Stage0Probe.class.getClassLoader())) {
                 runConcurrentTransforms(cold, count, coldBytes);
                 coldHits = cold.cacheHits;
@@ -398,7 +405,7 @@ public final class Stage0Probe {
             }
             byte[][] warmBytes = new byte[count][];
             int warmHits, warmTransformed;
-            try (ModClassLoader warm = new ModClassLoader(new String[] { jarPath }, factsPath,
+            try (Loader warm = new Loader(new String[] { jarPath }, factsPath,
                     Stage0Probe.class.getClassLoader())) {
                 runConcurrentTransforms(warm, count, warmBytes);
                 warmHits = warm.cacheHits;

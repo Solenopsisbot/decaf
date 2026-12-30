@@ -30,6 +30,13 @@ import java.util.jar.Manifest;
  * ({@code -Ddecaf.loader.index=off}), where a missing link is never accepted.
  */
 public final class InstallProbe {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     static {
         System.setProperty("decaf.spike.facts", "1"); // an empty facts file, as in IndexProbe
     }
@@ -405,10 +412,10 @@ public final class InstallProbe {
             return new URL("jar:" + Path.of(selected.get(2 * i)).toUri().toURL() + "!/" + entry);
         }
 
-        ModClassLoader open(byte[] view) throws IOException {
+        Loader open(byte[] view) throws IOException {
             var jars = new String[selected.size() / 2];
             for (int i = 0; i < jars.length; i++) jars[i] = selected.get(2 * i);
-            var loader = new ModClassLoader(jars, dir.resolve("facts").toString(), InstallProbe.class.getClassLoader());
+            var loader = new Loader(jars, dir.resolve("facts").toString(), InstallProbe.class.getClassLoader());
             String[] pairs = selected.toArray(String[]::new);
             try {
                 if (view == null) loader.installFabricSources(pairs);

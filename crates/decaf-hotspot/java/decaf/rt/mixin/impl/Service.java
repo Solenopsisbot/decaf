@@ -41,7 +41,14 @@ import org.spongepowered.asm.service.IAdviceProvider;
  * <p>All state is static and set by {@link MixinWeaver#open} before {@code MixinBootstrap.init()} runs.
  */
 public final class Service {
-    static volatile URLClassLoader loader;
+    static volatile ClassLoader loader;
+
+    /** What {@code loader}'s own jars have at {@code path}. A probe of the weaver uses a plain loader. */
+    static URL own(ClassLoader loader, String path) {
+        return loader instanceof decaf.rt.ModClassLoader mods ? mods.findResource(path)
+                : ((URLClassLoader) loader).findResource(path);
+    }
+
     static volatile Weaving.Owners owners;
     /** The {@code EnvType}'s name, which Knot's {@code getSideName} answers. */
     public static volatile String side;
@@ -85,7 +92,7 @@ public final class Service {
         if (filtered != null) return new ByteArrayInputStream(filtered);
         try {
             if (path.endsWith(".class")) return new ByteArrayInputStream(classBytes(path.substring(0, path.length() - 6)));
-            URL url = loader.findResource(path);
+            URL url = own(loader, path);
             if (url != null) return open(url);
         } catch (ClassNotFoundException | IOException e) {
             return null;
@@ -187,7 +194,7 @@ public final class Service {
         try {
             if (isDecafName(name)) return unknown("Decaf's own name");
             String path = name + ".class";
-            URL mod = loader.findResource(path);
+            URL mod = own(loader, path);
             int owner = owners.owner(name.replace('/', '.'));
             if (owner == Weaving.MOD && mod != null) return tagged('M', bytes(mod));
             ClassLoader above = loader.getParent();
@@ -340,7 +347,7 @@ public final class Service {
     /** Whether the mods or the parent class path hold resource {@code name}, readable or not. */
     static boolean holds(String name) {
         String path = name.startsWith("/") ? name.substring(1) : name;
-        return loader.findResource(path) != null
+        return own(loader, path) != null
                 || (loader.getParent() != null && loader.getParent().getResource(path) != null);
     }
 
@@ -352,7 +359,7 @@ public final class Service {
         String path = name.startsWith("/") ? name.substring(1) : name;
         if (configs.containsKey(path)) return null;
         try {
-            URL url = loader.findResource(path);
+            URL url = own(loader, path);
             return url == null ? null : decaf.rt.sandbox.AsyncFiles.digest(bytes(url));
         } catch (IOException e) {
             return null;

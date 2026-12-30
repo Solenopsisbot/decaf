@@ -10,6 +10,13 @@ import java.util.jar.JarFile;
 
 /** Measures a single eager transform pass in a fresh JVM, with a fresh mod loader. */
 public final class CacheBench {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
     // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
     static {
@@ -34,7 +41,7 @@ public final class CacheBench {
             int rewritten;
             long loop;
             // The loader's construction (facts, logging, fingerprints) is reported on its own.
-            try (var loader = new ModClassLoader(new String[] {args[0]}, args[1], CacheBench.class.getClassLoader())) {
+            try (var loader = new Loader(new String[] {args[0]}, args[1], CacheBench.class.getClassLoader())) {
                 long built = System.nanoTime();
                 // The same keyed lookup the loader's own findClass makes.
                 for (int i = 0; i < input.size(); i++) loader.transform(input.get(i), names.get(i));
@@ -47,7 +54,7 @@ public final class CacheBench {
         }
 
         if (args.length < 3 || args[2].isEmpty()) return;
-        try (var loader = new ModClassLoader(new String[] {args[2]}, args[1], CacheBench.class.getClassLoader())) {
+        try (var loader = new Loader(new String[] {args[2]}, args[1], CacheBench.class.getClassLoader())) {
             var probe = loader.loadClass("sandboxprobe.Probe");
             for (String name : new String[] {"hot", "hotExecutor", "hotExecutorInterface", "hotExecutorMega",
                     "hotField", "hotMethod"}) {

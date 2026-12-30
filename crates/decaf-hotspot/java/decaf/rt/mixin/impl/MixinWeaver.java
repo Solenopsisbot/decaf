@@ -186,8 +186,8 @@ public final class MixinWeaver implements Weaving {
         // Fail closed: without the counted-call native, a weave that followed a counted
         // placeholder could not be told apart from an exact one.
         Counted.total();
-        var urls = ((URLClassLoader) loader).getURLs();
-        Service.loader = (URLClassLoader) loader;
+        var urls = loader instanceof decaf.rt.ModClassLoader mods ? mods.getURLs() : ((URLClassLoader) loader).getURLs();
+        Service.loader = loader;
         Service.owners = owners;
         Service.side = side;
         // H7 adversarial round: before anything can load Mixin's exporter (docs/hotspot/mixin.md).

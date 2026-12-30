@@ -53,6 +53,7 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureClassLoader;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -79,7 +80,25 @@ import java.util.ServiceLoader;
  * Everything else is HotSpot's own: verification, linking, the JDK, invokedynamic string
  * concatenation, records, switch-on-strings.
  */
-public class ModClassLoader extends URLClassLoader {
+public class ModClassLoader extends SecureClassLoader {
+    /**
+     * The mods' jars. A field, not the superclass: Knot is neither a {@code URLClassLoader} nor
+     * {@code Closeable}, and any type test a mod makes asks the JVM.
+     */
+    private final Jars urlLoader;
+    /** The jar files {@link #getResourceAsStream} opened, as {@code URLClassLoader} keeps them. */
+    private final Map<java.io.Closeable, Boolean> opened = new java.util.WeakHashMap<>();
+
+    private static final class Jars extends URLClassLoader {
+        Jars(URL[] urls) {
+            super(urls, null);
+        }
+
+        @Override protected void addURL(URL url) {
+            super.addURL(url);
+        }
+    }
+
     // No reference back to the loader or the overlay. A prepared launch closes its
     // bridge before returning, while this loader and its initialized classes can live on.
     public final decaf.rt.sandbox.SystemProperties.PropertyHistory propertyHistory =
@@ -204,12 +223,14 @@ public class ModClassLoader extends URLClassLoader {
      */
     protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext,
             Tweaks.Table table) throws IOException {
-        this(jars, facts, parent, cacheContext, table, null);
+        this(null, jars, facts, parent, cacheContext, table, null);
     }
 
-    protected ModClassLoader(String[] jars, String facts, ClassLoader parent, String cacheContext,
+    /** @param name what {@code getName()} answers, and the JVM's messages say */
+    protected ModClassLoader(String name, String[] jars, String facts, ClassLoader parent, String cacheContext,
             Tweaks.Table table, String cacheResource) throws IOException {
-        super(urls(jars), parent);
+        super(name, parent);
+        urlLoader = new Jars(urls(jars));
         tweaks = new TweakSites(inputs, owner -> !absentOnSide(owner) && isShim(owner), table);
         // H9 (docs/hotspot/scale.md): the constructor's own time, rewrite-cache jar scans and the
         // facts parse, is the LOADER phase.
@@ -217,7 +238,7 @@ public class ModClassLoader extends URLClassLoader {
         // The body keeps its indentation so this hook stays a small diff for H5a/H6/H7.
         try {
         // Before anything below looks a class up through this loader.
-        index = JarIndex.of(super.getURLs());
+        index = JarIndex.of(urlLoader.getURLs());
         inputs.childFirst(this::childFirst);
         // H7 adversarial round 2: a library name this loader defines from a mod jar, or a shim
         // of the game's, is not the parent's library (docs/hotspot/sandbox.md, "Game libraries").
@@ -234,7 +255,7 @@ public class ModClassLoader extends URLClassLoader {
         }
         cacheResourceVisible = cacheResource != null && getResource(cacheResource) != null;
         if (cacheResource != null) cacheContext += "\nresource:" + cacheResource + "=" + cacheResourceVisible;
-        rewriteCache = new RewriteCache(inputs, Path.of(facts), super.getURLs(), getClass(), cacheContext, preScanned);
+        rewriteCache = new RewriteCache(inputs, Path.of(facts), urlLoader.getURLs(), getClass(), cacheContext, preScanned);
         // Facts are scanned in place: a cold JVM must not load BufferedReader or the regex engine
         // (String.split compiles a Pattern) on the way to the first mod.
         // H3's full-surface facts file (~23 MiB) starts with `# decaf-shims 1 <digest>` on line 1
@@ -803,7 +824,7 @@ public class ModClassLoader extends URLClassLoader {
         return rewriteCache.verify();
     }
 
-    @Override public void close() throws IOException {
+    public void close() throws IOException {
         IOException first = null;
         rewriteCache.flush();
         if (index != null) {
@@ -813,11 +834,19 @@ public class ModClassLoader extends URLClassLoader {
                 first = e;
             }
         }
-        try {
-            super.close();
-        } catch (IOException e) {
-            if (first == null) first = e;
-            else first.addSuppressed(e);
+        List<java.io.Closeable> all;
+        synchronized (opened) {
+            all = new ArrayList<>(opened.keySet());
+            opened.clear();
+        }
+        all.addFirst(urlLoader);
+        for (var closing : all) {
+            try {
+                closing.close();
+            } catch (IOException e) {
+                if (first == null) first = e;
+                else first.addSuppressed(e);
+            }
         }
         if (first != null) throw first;
     }
@@ -830,16 +859,16 @@ public class ModClassLoader extends URLClassLoader {
     @Override
     public URL findResource(String name) {
         JarIndex index = this.index;
-        if (index == null) return super.findResource(name);
-        if (JarIndex.checking()) return index.check(name, super.findResource(name));
+        if (index == null) return urlLoader.findResource(name);
+        if (JarIndex.checking()) return index.check(name, urlLoader.findResource(name));
         URL url = index.find(name);
-        return url == JarIndex.UNKNOWN ? super.findResource(name) : url;
+        return url == JarIndex.UNKNOWN ? urlLoader.findResource(name) : url;
     }
 
     /**
-     * Route {@code findResources} through {@link JarIndex} too so {@code super.ucp} stays closed.
+     * Route {@code findResources} through {@link JarIndex} too so {@code urlLoader} opens nothing.
      *
-     * <p>{@code getResourceAsStream} is intentionally inherited from {@link URLClassLoader}
+     * <p>{@link #getResourceAsStream} opens as {@link URLClassLoader}'s does
      * (default {@code useCaches = true}), matching both Fabric Knot's {@code DynamicURLClassLoader}
      * and NeoForge FML's {@code ModuleClassLoader} ({@code ClassLoader.getResourceAsStream} on
      * {@code jar:file:...!/entry} URLs). Decaf's own internal class reads ({@link ShimFields},
@@ -848,9 +877,51 @@ public class ModClassLoader extends URLClassLoader {
     @Override
     public Enumeration<URL> findResources(String name) throws IOException {
         JarIndex idx = this.index;
-        if (idx == null || JarIndex.checking()) return super.findResources(name);
+        if (idx == null || JarIndex.checking()) return urlLoader.findResources(name);
         Enumeration<URL> found = idx.findAll(name);
-        return found == null ? super.findResources(name) : found;
+        return found == null ? urlLoader.findResources(name) : found;
+    }
+
+    /** {@code URLClassLoader}'s own: the jar it opens is closed with this loader. */
+    @Override
+    public InputStream getResourceAsStream(String name) {
+        URL url = getResource(name);
+        if (url == null) return null;
+        try {
+            var connection = url.openConnection();
+            InputStream in = connection.getInputStream();
+            java.io.Closeable closing = connection instanceof java.net.JarURLConnection jar ? jar.getJarFile()
+                    : url.getProtocol().equals("file") ? in : null;
+            if (closing != null) {
+                synchronized (opened) {
+                    opened.putIfAbsent(closing, Boolean.TRUE);
+                }
+            }
+            return in;
+        } catch (IOException unreadable) {
+            return null;
+        }
+    }
+
+    /** Whether mods see this loader as Fabric's Knot. */
+    public boolean knot() {
+        return false;
+    }
+
+    /** This loader's own package {@code name}, defined as {@code KnotClassDelegate} defines one. */
+    public Package plainPackage(String name) {
+        Package known = getDefinedPackage(name);
+        if (known != null) return known;
+        try {
+            return definePackage(name, null, null, null, null, null, null, null);
+        } catch (IllegalArgumentException raced) {
+            return getDefinedPackage(name);
+        }
+    }
+
+    /** The jars, in class path order. */
+    public URL[] getURLs() {
+        return urlLoader.getURLs();
     }
 
     /** Number of JarFile handles currently cached in {@link #index}'s LRU (0 when none/released). */
@@ -864,7 +935,6 @@ public class ModClassLoader extends URLClassLoader {
      * would change {@code URLClassPath}'s order, so the index steps aside for good. (Nothing
      * adds one today; this keeps the answer exact if something does.)
      */
-    @Override
     protected void addURL(URL url) {
         if (index != null) {
             try {
@@ -873,7 +943,7 @@ public class ModClassLoader extends URLClassLoader {
                 // Its single-jar loaders failed to close; lookups already bypass it.
             }
         }
-        super.addURL(url);
+        urlLoader.addURL(url);
     }
 
     /**

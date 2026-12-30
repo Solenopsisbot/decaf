@@ -83,7 +83,8 @@ public final class Verify {
                 names(shim).forEach(n -> api.add(n.replace('.', '/')));
                 for (String line : Files.readAllLines(Path.of(args[2]))) {
                     var jars = line.split("\t");
-                    try (var mod = new ModClassLoader(jars, out.resolve("facts.txt").toString(), loader)) {
+                    var mod = new ModClassLoader(jars, out.resolve("facts.txt").toString(), loader);
+                    try (java.io.Closeable closing = mod::close) {
                         var classes = new TreeSet<String>();
                         for (String file : jars) classes.addAll(names(Path.of(file)));
                         String label = Path.of(jars[0]).getFileName().toString();

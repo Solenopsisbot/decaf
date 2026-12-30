@@ -193,7 +193,7 @@ public final class Entrypoints {
                         : playClient ? "fabric-play-client"
                         : productionClient ? "fabric-production-client" : "fabric-client", clientGameCwd);
         if (loadLate != null) decaf.rt.sandbox.SystemProperties.setFabricLoadLate(loadLate);
-        var loader = new FabricClassLoader(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
+        var loader = knot(jars, facts, refusedClasses, counted, weaveRefused, weaveCounted,
                 pluginCounted, side, mixinRows, configKey, pinnedServer, emptyServerArguments, transfer, blockEntities,
                 productionClient ? clientVersion : null);
         if (install != null) loader.installFabricSources(sources, launch, install);
@@ -1469,10 +1469,28 @@ public final class Entrypoints {
         UNFINISHED.put(slot, jars);
     }
 
+    /** The mod loader under Knot's name. Its class is package-private, as Knot's is. */
+    private static FabricClassLoader knot(Object... arguments) throws Exception {
+        Class<?> type = Class.forName("net.fabricmc.loader.impl.launch.knot.KnotClassLoader", true,
+                Entrypoints.class.getClassLoader());
+        if (!FabricClassLoader.class.isAssignableFrom(type)) {
+            throw new IllegalStateException(type.getName() + " on the class path comes before Decaf's own");
+        }
+        Constructor<?> made = type.getDeclaredConstructors()[0];
+        made.setAccessible(true);
+        try {
+            return (FabricClassLoader) made.newInstance(arguments);
+        } catch (InvocationTargetException failed) {
+            if (failed.getCause() instanceof Exception e) throw e;
+            if (failed.getCause() instanceof Error e) throw e;
+            throw failed;
+        }
+    }
+
     /** The jar of the selected mods that has class {@code name}, or null. */
     private static String jarOf(String name) {
-        if (!(Driver.loader instanceof java.net.URLClassLoader mods)) return null;
-        var url = mods.findResource(name.replace('.', '/') + ".class");
+        if (Driver.loader == null) return null;
+        var url = Driver.loader.findResource(name.replace('.', '/') + ".class");
         if (url == null) return null;
         int end = url.toString().lastIndexOf("!/");
         return end < 0 ? null : url.toString().substring(0, end);

@@ -22,11 +22,17 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
-/** One context loader for the entire selected set, including declared libraries and services. */
-final class FabricClassLoader extends ModClassLoader {
+/**
+ * One context loader for the entire selected set, including declared libraries and services. What
+ * mods hold is its subclass with Knot's name ({@code KnotClassLoader}).
+ */
+public class FabricClassLoader extends ModClassLoader {
     // ModDiscoverer.createJavaMod stores this intrinsic property before mod entrypoints run.
     // Keep that launch's original String even if a later property write changes what mods read.
     final String javaVmName = System.getProperty("java.vm.name");
+
+    /** Knot's constructor gives this name; the Java 17 version of its superclass passes it on. */
+    private static final String KNOT_NAME = "knot";
 
     // As KnotClassLoader does. HotSpot then takes no monitor of this loader for a caller, so
     // `select` alone decides which loads wait for one.
@@ -333,7 +339,7 @@ final class FabricClassLoader extends ModClassLoader {
                 configKey, pinnedServer, emptyServerArguments, transfer, blockEntities, null);
     }
 
-    FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
+    protected FabricClassLoader(String[] jars, String facts, String[] refused, String[] counted, String[] weaveRefused,
             String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows, String configKey,
             boolean pinnedServer, boolean emptyServerArguments, boolean transfer, boolean blockEntities,
             byte[] clientVersion) throws IOException {
@@ -353,7 +359,7 @@ final class FabricClassLoader extends ModClassLoader {
         boolean versionReader = LatticeVersion.selected(side, mixinRows);
         boolean localOptions = emptyServerArguments && ServerOptions.unguarded(lists, table);
         // Use this loader's immutable snapshot for both the plan and the rewrite cache.
-        super(jars, facts, FabricClassLoader.class.getClassLoader(),
+        super(KNOT_NAME, jars, facts, FabricClassLoader.class.getClassLoader(),
                 tweakContext(Weaving.context(side, mixinRows), table.digest())
                         + "\nside\n" + side // Weaving.context is empty for launches without Mixin.
                         + (pinnedServer ? "\npinned-server" : "")
@@ -1138,6 +1144,11 @@ final class FabricClassLoader extends ModClassLoader {
     @Override
     public boolean lateApplicationCode() {
         return weaving != null && weaving.lateApplicationCode();
+    }
+
+    @Override
+    public boolean knot() {
+        return true;
     }
 
     @Override

@@ -817,7 +817,7 @@ pub(super) fn extensions_spare(env: &mut JNIEnv, session: u64, mixins: &[String]
         .get_static_field(
             "decaf/rt/mixin/impl/Service",
             "loader",
-            "Ljava/net/URLClassLoader;",
+            "Ljava/lang/ClassLoader;",
         )
         .and_then(|v| v.l())
     {
@@ -1217,7 +1217,7 @@ fn verify_audited_target_mixins(
         .get_static_field(
             "decaf/rt/mixin/impl/Service",
             "loader",
-            "Ljava/net/URLClassLoader;",
+            "Ljava/lang/ClassLoader;",
         )
         .and_then(|v| v.l())
     {

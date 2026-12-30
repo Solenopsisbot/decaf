@@ -8,6 +8,13 @@ import java.util.jar.JarFile;
 
 /** Trusted measurement driver. Run in separate JVMs with the two loader builds. */
 public final class Bench {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     // Realpack-r13: this fixture's loaders read an empty, headerless facts file, which is
     // spike mode; it opts in (ModClassLoader.SPIKE_FACTS_PROPERTY).
     static {
@@ -28,7 +35,7 @@ public final class Bench {
         long elapsed = 0;
         int transformed = 0;
         for (int round = 0; round < 7; round++) {
-            try (var loader = new ModClassLoader(new String[] {jar}, facts, Bench.class.getClassLoader())) {
+            try (var loader = new Loader(new String[] {jar}, facts, Bench.class.getClassLoader())) {
                 long start = System.nanoTime();
                 for (byte[] bytes : classes) loader.transform(bytes);
                 if (round >= 2) elapsed += System.nanoTime() - start;
@@ -36,7 +43,7 @@ public final class Bench {
             }
         }
 
-        try (var loader = new ModClassLoader(new String[] {args[2]}, facts, Bench.class.getClassLoader())) {
+        try (var loader = new Loader(new String[] {args[2]}, facts, Bench.class.getClassLoader())) {
             var probe = loader.loadClass("sandboxprobe.Probe");
             System.out.printf(java.util.Locale.ROOT, "classes=%d transformed=%d ms/mod=%.3f",
                     classes.size(), transformed, elapsed / 5e6);

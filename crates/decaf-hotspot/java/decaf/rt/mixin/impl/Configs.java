@@ -234,11 +234,7 @@ final class Configs {
      * served document has, so nothing may be concluded from the served one.
      */
     private void provenance(String path, URL served) {
-        if (!(loader instanceof java.net.URLClassLoader mods)) {
-            misread.put(path, "no class path to look it up on");
-            return;
-        }
-        URL first = mods.findResource(path);
+        URL first = Service.own(loader, path);
         if (first == null || first.toString().equals(served.toString())) return;
         try (InputStream a = Service.open(first); InputStream b = Service.open(served)) {
             if (!java.util.Arrays.equals(a.readAllBytes(), b.readAllBytes())) {
@@ -272,8 +268,7 @@ final class Configs {
                     && !declaredPaths.contains(normParent)) {
                 parentLink.putIfAbsent(path, normParent);
                 if (seenParents.add(normParent)) {
-                    URL parentUrl = loader instanceof java.net.URLClassLoader ucl
-                            ? ucl.findResource(normParent) : loader.getResource(normParent);
+                    URL parentUrl = Service.own(loader, normParent);
                     if (parentUrl != null) {
                         try {
                             addConfig(normParent, modId, compat, read(parentUrl, normParent), true);
@@ -498,16 +493,8 @@ final class Configs {
     private boolean isGameModClass(String target) {
         Boolean cached = gameModCache.get(target);
         if (cached != null) return cached;
-        boolean result;
-        if (loader instanceof java.net.URLClassLoader ucl) {
-            if (ucl.findResource(target.replace('.', '/') + ".class") == null) {
-                result = false;
-            } else {
-                result = ownerOf(target) == Weaving.MOD;
-            }
-        } else {
-            result = ownerOf(target) == Weaving.MOD;
-        }
+        boolean result = Service.own(loader, target.replace('.', '/') + ".class") != null
+                && ownerOf(target) == Weaving.MOD;
         gameModCache.put(target, result);
         return result;
     }

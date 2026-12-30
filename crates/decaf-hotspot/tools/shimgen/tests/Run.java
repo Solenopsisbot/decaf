@@ -9,7 +9,8 @@ public class Run {
         try (var lines = Files.lines(Path.of(args[0]))) {
             lines.filter(s -> s.startsWith("M ") || s.startsWith("F ")).forEach(Bridge.rows::add);
         }
-        try (var loader = new ModClassLoader(new String[]{args[1]}, args[0], Run.class.getClassLoader())) {
+        var loader = new ModClassLoader(new String[]{args[1]}, args[0], Run.class.getClassLoader());
+        try (java.io.Closeable closing = loader::close) {
             loader.loadClass("mod.Probe").getMethod("verify").invoke(null);
             if (Bridge.unknown != 1) throw new AssertionError("count: " + Bridge.unknown);
             // A copied prologue then takes the constructor's own host route, once. A this(...)

@@ -4,6 +4,13 @@ import java.beans.*;
 import java.util.*;
 import java.lang.reflect.Method;
 public class MetadataProbe {
+    /** A loader for {@code try}: the loader itself is not {@code AutoCloseable}, as Knot is not. */
+    private static final class Loader extends ModClassLoader implements AutoCloseable {
+        Loader(String[] jars, String facts, ClassLoader parent) throws java.io.IOException {
+            super(jars, facts, parent);
+        }
+    }
+
     static final String READER = "snownee.kiwi.shadowed.org.yaml.snakeyaml.introspector.MethodProperty";
     static final String BEAN = "snownee.kiwi.KiwiAnnotationData";
     static final String API = "java/beans/Introspector";
@@ -22,8 +29,8 @@ public class MetadataProbe {
     }
     public static void main(String[] argv) throws Exception {
         var parent = MetadataProbe.class.getClassLoader();
-        try (var loader = new ModClassLoader(new String[]{argv[0]},argv[1],parent);
-             var other = new ModClassLoader(new String[]{argv[0]},argv[1],parent)) {
+        try (var loader = new Loader(new String[]{argv[0]},argv[1],parent);
+             var other = new Loader(new String[]{argv[0]},argv[1],parent)) {
             Class<?> reader = loader.loadClass(READER);
             Class<?> bean = loader.loadClass(BEAN);
             Class<?> otherReader = other.loadClass(READER);
