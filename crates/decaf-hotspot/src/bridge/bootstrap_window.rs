@@ -169,6 +169,23 @@ mod tests {
                 .unwrap()
                 .contains("net/minecraft/B")
         );
+        // A routed game call still shows after preLaunch ends, without relying on signs (F3).
+        let mut routed = launch();
+        routed
+            .backend
+            .release_bootstrap_effects("the end of preLaunch");
+        assert_eq!(routed.game_ran_in_pre_launch(), None);
+        routed.backend.note_hooked_member(&member(
+            "net/minecraft/server/MinecraftServer",
+            "getStatus",
+            "()V",
+        ));
+        assert!(
+            routed
+                .game_ran_in_pre_launch()
+                .unwrap()
+                .contains("MinecraftServer#getStatus")
+        );
         let mut state = launch();
         crate::bridge::bootstrap_hold::initialized_by_name("net/minecraft/world/Difficulty");
         let why = state.game_ran_in_pre_launch().unwrap();

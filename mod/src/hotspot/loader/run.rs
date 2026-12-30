@@ -806,8 +806,19 @@ pub(crate) fn run<'vm>(
                 // What it left out is not known.
                 use_the_game("an entrypoint that failed")?;
             }
-            if kind == "preLaunch" && used_from.is_none() {
-                used_from = game_ran()?.map(|why| (index, why));
+            if used_from.is_none() {
+                let watch_outside = kind != "preLaunch"
+                    && members
+                        .as_ref()
+                        .is_some_and(fabric::BootstrapMembers::has_outside);
+                if (kind == "preLaunch" || watch_outside)
+                    && let Some(why) = game_ran()?
+                {
+                    used_from = Some((index, why));
+                    if watch_outside && let Some(members) = members.as_mut() {
+                        members.count_outside(env)?;
+                    }
+                }
             }
         }
         // Also after a `break`, and for a launch that never booted.
@@ -876,15 +887,20 @@ pub(crate) fn run<'vm>(
         let mut first_member = bootstrap_members
             .as_ref()
             .and_then(|members| members.first());
-        if let (Some(member), Some((_, why))) = (&mut first_member, &used_from) {
-            member["game_used_in_pre_launch"] = why.as_str().into();
+        if let (Some(member), Some((from, why))) = (&mut first_member, &used_from) {
+            let key = if started_at.is_some_and(|at| *from >= at) {
+                "game_used_at"
+            } else {
+                "game_used_in_pre_launch"
+            };
+            member[key] = why.as_str().into();
         }
         // From here on the real launch had run code that Decaf counts and does not run.
         let void_from = first_member
             .as_ref()
-            .and_then(|_| used_from.map(|(from, _)| from).or(started_at));
+            .and_then(|_| used_from.as_ref().map(|(from, _)| *from).or(started_at));
         // A failed entrypoint counts as one that used the game. The failure is what is certain.
-        let failed_there = started_at != void_from
+        let failed_there = used_from.is_some()
             && void_from.is_some_and(|from| first_failure["returned_before"] == from);
         let ended = void_from.filter(|_| !failed_there);
         let exact_returns = exact_returns(&first_failure, returned.len(), ended, first_member);

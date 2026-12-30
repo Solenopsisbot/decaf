@@ -23560,3 +23560,101 @@ public class BootExt implements IExtension {
         "F2 negative load-only without app code",
     );
 }
+
+/// F3 (review-bootstrap-jvm-3): a Mixin into a class outside the server bootstrap window is not
+/// counted when nothing uses the game, but when a `main` entrypoint initializes that class, the
+/// outside member is counted and ends `exact_returns` at that entrypoint.
+#[test]
+fn outside_window_mixin_used_in_main_is_counted_and_ends_exact_returns() {
+    let Some(shims) = std::env::var_os("DECAF_GRAPH_SHIMS").map(PathBuf::from) else {
+        eprintln!("F3 end-to-end test skipped: set DECAF_GRAPH_SHIMS");
+        return;
+    };
+    let work = work("bootstrap-f3-outside");
+    let Some(mut rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.facts = shims.with_file_name("facts.txt");
+    assert!(
+        fs::read(&rt.facts).unwrap().starts_with(
+            b"# decaf-shims 1 c7d02f8d9c00c8cf17c54e7efd5bc67dc18f331bb140c76a0ae6fe20b8ec44cd\n"
+        ),
+        "DECAF_GRAPH_SHIMS is not the pinned Fabric surface"
+    );
+    let outside_mixin = game_mixin(
+        "ServerClinit",
+        "net.minecraft.server.MinecraftServer",
+        &at_initializer("onClinit", TAIL, "demo.OutState.ran = true;"),
+    );
+    launch_main_fixture(
+        &rt,
+        &[outside_mixin],
+        &[
+            (
+                "demo/OutState.java",
+                "package demo; public class OutState { public static boolean ran; }",
+            ),
+            (
+                "demo/OutMain.java",
+                r#"package demo; public class OutMain {
+    public static void quiet() { Log.LOG.add("quiet"); }
+    public static void initServer() throws Exception { Class.forName("net.minecraft.server.MinecraftServer"); }
+    public static void read() { Log.LOG.add("ran=" + OutState.ran); }
+}"#,
+            ),
+        ],
+    );
+    let extra = [shims];
+    let launch = |main: &[&str]| {
+        let config = json!({"required": true, "package": "demo.mixin", "mixins": ["ServerClinit"]});
+        let jar = rt.jar(
+            "outside.jar",
+            json!({"schemaVersion":1,"id":"outside","version":"1","mixins":["boot.mixins.json"],
+                   "entrypoints":{"main": main}}),
+            &[
+                "demo/Log",
+                "demo/Run",
+                "demo/OutState",
+                "demo/OutMain",
+                "demo/mixin/ServerClinit",
+            ],
+            vec![("boot.mixins.json", config.to_string().into_bytes())],
+        );
+        rt.launch_output(
+            &rt.work.join("cwd"),
+            &[&jar],
+            "preLaunch,main,server",
+            &extra,
+        )
+        .0
+    };
+    // Positive: main 0 quiet, main 1 initializes MinecraftServer, main 2 reads static.
+    let used = launch(&[
+        "demo.OutMain::quiet",
+        "demo.OutMain::initServer",
+        "demo.OutMain::read",
+    ]);
+    assert_eq!(
+        used["bootstrap_callbacks"]["outside_the_window"], 0,
+        "{used}"
+    );
+    assert_eq!(
+        used["bootstrap_callbacks"]["callbacks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{used}"
+    );
+    assert_void_from(&used, 1, "F3 outside used in main[1]");
+
+    // Negative twin: same Mixin, neither main entrypoint uses the game -> stays exact (2 of 2).
+    let quiet = launch(&["demo.OutMain::quiet", "demo.OutMain::read"]);
+    assert_eq!(
+        quiet["bootstrap_callbacks"]["outside_the_window"], 1,
+        "{quiet}"
+    );
+    assert_eq!(callbacks(&quiet).0, vec![], "{quiet}");
+    assert_eq!(quiet["exact_returns"]["count"], 2, "{quiet}");
+    assert_eq!(quiet["after_counted_bootstrap"], false, "{quiet}");
+}

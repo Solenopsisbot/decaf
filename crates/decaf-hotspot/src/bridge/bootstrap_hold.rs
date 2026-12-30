@@ -134,6 +134,8 @@ pub(super) struct Hold {
     application: Option<Vec<MethodRef>>,
     /// Real Fabric cannot have run it yet for a class that Decaf did not weave.
     application_waits: bool,
+    /// First routed game or Fabric API call seen, even after the file hold has ended.
+    game_called: Option<String>,
 }
 
 impl Hold {
@@ -330,6 +332,9 @@ impl Backend {
         if by_name.is_some() {
             return by_name;
         }
+        if let Some(called) = &self.hold.game_called {
+            return Some(called.clone());
+        }
         if let Some(ledger) = &self.hold.ledger
             && ledger.lock().unwrap_or_else(|e| e.into_inner()).refused
         {
@@ -359,8 +364,12 @@ impl Backend {
 
     /// Before a routed member runs or is answered.
     pub(super) fn use_game(&mut self, owner: &str, name: &str) {
-        if self.waits() && game_owner(owner) {
-            self.release_bootstrap_effects(&format!("a call of {owner}#{name}"));
+        if game_owner(owner) {
+            let why = format!("a call of {owner}#{name}");
+            self.hold.game_called.get_or_insert_with(|| why.clone());
+            if self.waits() {
+                self.release_bootstrap_effects(&why);
+            }
         }
     }
 

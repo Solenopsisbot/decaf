@@ -2460,6 +2460,8 @@ pub struct BootstrapMembers {
     not_applied: Vec<MixinInjectionPlan>,
     /// Members of classes that only counted code could reach before the first `main` entrypoint.
     outside: usize,
+    /// Planned callbacks skipped as outside the window during `settle`.
+    outside_planned: Vec<MixinInjectionPlan>,
 }
 
 struct BootstrapMember {
@@ -2566,6 +2568,7 @@ fn same_callback(planned: &MixinInjectionPlan, selected: &MixinInjectionPlan) ->
 
 const IN_THE_WINDOW: &str = "the game uses the class before the first main entrypoint";
 const USED_EARLY: &str = "a preLaunch entrypoint used the game, and maybe the class";
+const USED_LATER: &str = "an entrypoint used the game, and maybe the class";
 const PLACE_UNKNOWN: &str =
     "whether the game uses the class before the first main entrypoint is not known";
 
@@ -2623,13 +2626,14 @@ impl BootstrapMembers {
             rows: Vec::new(),
             not_applied: Vec::new(),
             outside: 0,
+            outside_planned: Vec::new(),
         };
         let planned = &plan.bootstrap_planned;
         let applies = match selected {
             true => mixins_apply(env, planned)?,
             false => vec![Applies::May; planned.len()],
         };
-        this.rows = this.unlisted(env, false)?;
+        this.rows = this.unlisted(env, None)?;
         for (planned, applies) in planned.iter().zip(applies) {
             let plan = &planned.plan;
             let mut listed = false;
@@ -2664,7 +2668,10 @@ impl BootstrapMembers {
                     turn: planned.turn,
                     why: why.into(),
                 }),
-                None => this.outside += 1,
+                None => {
+                    this.outside += 1;
+                    this.outside_planned.push(plan.clone());
+                }
             }
         }
         this.sort();
@@ -2679,24 +2686,38 @@ impl BootstrapMembers {
         self.rows.sort_by_key(|row| row.place(client));
     }
 
-    /// The members of the selection as it is now that count and that no row has. With `anywhere`
+    /// Whether uncounted members sit outside the window while nothing else has ended the number.
+    pub fn has_outside(&self) -> bool {
+        self.rows.is_empty() && self.outside > 0
+    }
+
+    /// The members of the selection as it is now that count and that no row has. With `outside_why`
     /// those of a class outside the window count too.
     fn unlisted(
         &mut self,
         env: &mut JNIEnv,
-        anywhere: bool,
+        outside_why: Option<&'static str>,
     ) -> Result<Vec<BootstrapMember>, String> {
         if !self.selected {
             return Ok(Vec::new());
         }
         let (found, unknown) = merged_members(env)?;
+        Ok(self.partition_found(found, unknown, outside_why))
+    }
+
+    fn partition_found(
+        &mut self,
+        found: Vec<BootstrapMember>,
+        unknown: Option<String>,
+        outside_why: Option<&'static str>,
+    ) -> Vec<BootstrapMember> {
         let mut seen: std::collections::HashSet<_> =
             self.rows.iter().map(|row| member_key(&row.plan)).collect();
         let mut new = Vec::new();
         self.outside = 0;
         for mut row in found {
             let why = counted_in(self.client, &row.plan.target.owner, self.game_jar);
-            match why.or(anywhere.then_some(USED_EARLY)) {
+            match why.or(outside_why) {
                 None => self.outside += 1,
                 Some(why) if seen.insert(member_key(&row.plan)) => {
                     row.why = why.into();
@@ -2704,6 +2725,21 @@ impl BootstrapMembers {
                 }
                 Some(_) => {}
             }
+        }
+        if let Some(why) = outside_why {
+            for plan in std::mem::take(&mut self.outside_planned) {
+                if seen.insert(member_key(&plan)) {
+                    new.push(BootstrapMember {
+                        plan,
+                        provider: String::new(),
+                        kind: "Inject".into(),
+                        turn: None,
+                        why: why.into(),
+                    });
+                }
+            }
+        } else {
+            self.outside += self.outside_planned.len();
         }
         if let Some(why) = unknown {
             let member = MethodRef {
@@ -2722,17 +2758,32 @@ impl BootstrapMembers {
                 });
             }
         }
-        Ok(new)
+        new
     }
 
     /// The bootstrap begins. A `preLaunch` entrypoint can have added a Mixin config, or changed what
     /// the selection says: count what is new. `used`: one may have used any game class. That matters
     /// here only if nothing else counts, since then the launch is not exact from there on anyway.
     pub fn select_again(&mut self, env: &mut JNIEnv, used: bool) -> Result<(), String> {
-        let mut new = self.unlisted(env, false)?;
+        let mut new = self.unlisted(env, None)?;
         if used && self.rows.is_empty() && new.is_empty() {
-            new = self.unlisted(env, true)?;
+            new = self.unlisted(env, Some(USED_EARLY))?;
         }
+        self.count_new(new)
+    }
+
+    /// A later entrypoint (`main`, `server`, `client`) used the game while uncounted members sit
+    /// outside the bootstrap window: count them now so files, registries and `exact_returns` end
+    /// at that entrypoint.
+    pub fn count_outside(&mut self, env: &mut JNIEnv) -> Result<(), String> {
+        if !self.has_outside() {
+            return Ok(());
+        }
+        let new = self.unlisted(env, Some(USED_LATER))?;
+        self.count_new(new)
+    }
+
+    fn count_new(&mut self, new: Vec<BootstrapMember>) -> Result<(), String> {
         let members: Vec<_> = new.iter().map(|row| row.plan.clone()).collect();
         crate::bridge::try_with(|s| s.count_late_bootstrap_members(&members))
             .map_err(|e| format!("{e:?}"))?;
@@ -5305,5 +5356,50 @@ mod transfer_tests {
             );
         }
         assert_eq!(parse_transfer_digest(&"x".repeat(64)), None);
+    }
+
+    #[test]
+    fn outside_window_members_count_once_a_later_entrypoint_uses_the_game() {
+        let outside_member = || BootstrapMember {
+            plan: MixinInjectionPlan::inject_at_return(
+                MethodRef {
+                    owner: "net/minecraft/server/MinecraftServer".into(),
+                    name: "<clinit>".into(),
+                    descriptor: "()V".into(),
+                },
+                MethodRef {
+                    owner: "demo/mixin/Out".into(),
+                    name: "probe".into(),
+                    descriptor: "()V".into(),
+                },
+            ),
+            provider: "demo".into(),
+            kind: "Inject".into(),
+            turn: None,
+            why: String::new(),
+        };
+        let mut members = BootstrapMembers {
+            client: false,
+            game_jar: Some(crate::loader::builtin_roots::INDEX_GAME_JAR_SHA256),
+            selected: true,
+            rows: Vec::new(),
+            not_applied: Vec::new(),
+            outside: 0,
+            outside_planned: Vec::new(),
+        };
+        // Before any entrypoint uses the game, the outside-window member is not counted.
+        let initial = members.partition_found(vec![outside_member()], None, None);
+        assert!(initial.is_empty());
+        assert!(members.has_outside());
+        assert_eq!(members.outside, 1);
+        assert!(members.first().is_none());
+        // Once a later entrypoint uses the game, partition_found counts it with USED_LATER.
+        let later = members.partition_found(vec![outside_member()], None, Some(USED_LATER));
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].why, USED_LATER);
+        assert_eq!(members.outside, 0);
+        members.rows.extend(later);
+        assert!(!members.has_outside());
+        assert!(members.first().is_some());
     }
 }
