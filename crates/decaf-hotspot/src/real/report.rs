@@ -92,6 +92,7 @@ impl Report {
             Event::Stopped(at) => {
                 self.stopped = true;
                 self.at_stop(at);
+                self.data_packs(at);
                 (json!({"how": "stopped"}), None)
             }
             Event::Returned => (
@@ -173,6 +174,12 @@ impl Report {
         );
     }
 
+    fn data_packs(&mut self, read: &AtStop) {
+        if let Some(measured) = &read.data_packs {
+            self.set("data_pack_measurement", measured.clone());
+        }
+    }
+
     pub fn files_at_end(&mut self, before: &Folder, now: &Folder, name: &str) {
         self.set(name, files::changes(before, now));
         self.set("eula_untouched", json!(files::eula_untouched(before, now)));
@@ -229,16 +236,19 @@ fn recorded(record: &Record, prepared_ms: f64) -> Vec<(&'static str, Value)> {
     let mut main = json!({"checked": !record.main.is_empty()});
     let mut calls = Vec::new();
     let mut after = Vec::new();
+    let mut handlers = Vec::new();
     for row in &record.main {
         match row.split_once(' ') {
             Some(("call", call)) => calls.push(call),
             Some(("after", class)) => after.push(class),
+            Some(("cut-handler", call)) => handlers.push(call),
             Some((name, n)) => main[name] = json!(n.parse::<u64>().ok()),
             None => (),
         }
     }
     main["calls_left"] = json!(calls);
     main["only_after_the_stop"] = json!(after);
+    main["mixin_handlers_after_the_stop"] = json!(handlers);
     vec![
         ("booted", json!(!record.stages.is_empty())),
         (
@@ -257,7 +267,7 @@ fn recorded(record: &Record, prepared_ms: f64) -> Vec<(&'static str, Value)> {
         ("stages", json!(stages)),
         (
             "decaf_changes",
-            json!({"loader_classes": record.changed, "game_main": main}),
+            json!({"changed_classes": record.changed, "game_main": main}),
         ),
         (
             "timing",
@@ -339,9 +349,16 @@ mod tests {
             one("main", "a.D", 0, Outcome::Returned),
             one("server", "a.S", 0, Outcome::Running),
         ];
-        record.main = ["left 7", "cut 9", "hooks 1", "after x/Eula", "call a.b"]
-            .map(String::from)
-            .to_vec();
+        record.main = [
+            "left 7",
+            "cut 9",
+            "hooks 1",
+            "after x/Eula",
+            "cut-handler x/Main.h$1",
+            "call a.b",
+        ]
+        .map(String::from)
+        .to_vec();
         record
     }
 
@@ -376,6 +393,8 @@ mod tests {
         let main = &fields["decaf_changes"]["game_main"];
         assert_eq!((&main["left"], &main["hooks"]), (&json!(7), &json!(1)));
         assert_eq!(main["only_after_the_stop"], json!(["x/Eula"]));
+        assert_eq!(main["mixin_handlers_after_the_stop"], json!(["x/Main.h$1"]));
+        assert_eq!(main["calls_left"], json!(["a.b"]));
     }
 
     fn launch() -> Launch {
@@ -390,6 +409,7 @@ mod tests {
             folder: "/game".into(),
             classes: Vec::new(),
             keys: None,
+            data_packs: None,
         }
     }
 

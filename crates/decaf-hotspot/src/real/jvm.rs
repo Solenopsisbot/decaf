@@ -59,6 +59,7 @@ pub(super) struct Main {
     pub options: Vec<String>,
     pub classes: Vec<(String, Vec<u8>)>,
     pub keys: Option<String>,
+    pub data_packs: Option<super::data::Measure>,
 }
 
 impl Main {
@@ -84,7 +85,7 @@ impl Main {
             env.define_class(name, &JObject::null(), bytes)
                 .map_err(|e| format!("defining {name}: {e}: {}", crate::java_error(&mut env)))?;
         }
-        record::register(&mut env, options::GATE, self.keys)?;
+        record::register(&mut env, options::GATE, self.keys, self.data_packs)?;
         jvmti::install(&vm)?;
         let _ = JVM.set(vm);
         let main = super::LAUNCHER.replace('.', "/");

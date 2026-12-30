@@ -31,9 +31,13 @@ pub(super) struct AtStop {
     pub after_loaded: Vec<String>,
     pub threads: Vec<String>,
     pub stack: Vec<String>,
+    /// [`super::data`]'s measurement, when asked for.
+    pub data_packs: Option<serde_json::Value>,
 }
 
-/// **The seam for what comes next.** Every entrypoint has returned, `env` is the main thread's
+/// **The seam for what comes next.** Every entrypoint has returned and the registries are frozen
+/// (when Fabric API is there to delay the freeze; else they were before the first entrypoint of
+/// `main`). `env` is the main thread's
 /// environment inside `Gate.stop`, and `game` is Knot's class loader. The caller never returns to
 /// Java, so whatever is built from here on (the world in Rust, ticks) runs on this thread instead
 /// of the game's `main`. This milestone only reads.
@@ -41,6 +45,7 @@ pub(super) fn at_stop(
     env: &mut JNIEnv,
     game: &JObject,
     keys: Option<&str>,
+    data_packs: Option<super::data::Measure>,
     reached_ms: f64,
 ) -> Result<AtStop, String> {
     let begun = Instant::now();
@@ -52,11 +57,12 @@ pub(super) fn at_stop(
         ..AtStop::default()
     };
     env.with_local_frame(64, |env| {
-        read.stack = rows(env, "stack", "()[Ljava/lang/String;", &[])?;
-        read.threads = rows(env, "threads", "()[Ljava/lang/String;", &[])?;
+        read.stack = rows(env, READER, "stack", "()[Ljava/lang/String;", &[])?;
+        read.threads = rows(env, READER, "threads", "()[Ljava/lang/String;", &[])?;
         let loaded = jvmti::loaded_classes(env)?;
         let counts = rows(
             env,
+            READER,
             "classes",
             "([Ljava/lang/Class;)[Ljava/lang/String;",
             &[JValue::Object(&loaded)],
@@ -73,6 +79,7 @@ pub(super) fn at_stop(
         let after = crate::jstrings(env, &after)?;
         read.after_loaded = rows(
             env,
+            READER,
             "loaded",
             "([Ljava/lang/Class;[Ljava/lang/String;)[Ljava/lang/String;",
             &[JValue::Object(&loaded), JValue::Object(&after)],
@@ -83,6 +90,7 @@ pub(super) fn at_stop(
         };
         let found = rows(
             env,
+            READER,
             "registries",
             "(Ljava/lang/ClassLoader;Ljava/lang/String;)[Ljava/lang/String;",
             &[JValue::Object(game), JValue::Object(&keys)],
@@ -95,6 +103,9 @@ pub(super) fn at_stop(
     })
     .map_err(|e| e.0)?;
     read.read_ms = begun.elapsed().as_secs_f64() * 1e3;
+    if let Some(what) = data_packs {
+        read.data_packs = Some(super::data::measure(env, game, what)?);
+    }
     Ok(read)
 }
 
@@ -113,9 +124,16 @@ impl From<jni::errors::Error> for Failed {
     }
 }
 
-fn rows(env: &mut JNIEnv, method: &str, sig: &str, args: &[JValue]) -> Result<Vec<String>, String> {
+/// The `String[]` that `class.method` answers.
+pub(super) fn rows(
+    env: &mut JNIEnv,
+    class: &str,
+    method: &str,
+    sig: &str,
+    args: &[JValue],
+) -> Result<Vec<String>, String> {
     let found = env
-        .call_static_method(READER, method, sig, args)
+        .call_static_method(class, method, sig, args)
         .and_then(|v| v.l())
         .map_err(|_| format!("{method} at the stop: {}", crate::java_error(env)))?;
     jvmti::strings(env, found)

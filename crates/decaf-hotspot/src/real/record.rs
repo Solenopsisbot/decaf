@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 /// How a launch ended, or what its shutdown then did.
 pub(super) enum Event {
-    /// The last `server` entrypoint returned and Rust has the main thread.
+    /// The game froze its registries after the last `server` entrypoint and Rust has the main thread.
     Stopped(Box<AtStop>),
     /// `KnotServer.main` returned: the game's own `main` came to an end before the stop, which is
     /// what it does when an entrypoint throws.
@@ -86,13 +86,14 @@ pub(super) struct Record {
     /// The stage each thread ended last.
     ended: HashMap<ThreadId, usize>,
     pub jvm_create: Option<Duration>,
-    /// Classes of the loader whose definition carries Decaf's change.
+    /// Classes whose definition carries Decaf's change.
     pub changed: Vec<&'static str>,
     /// `Patch.main`'s rows about the game's `Main`.
     pub main: Vec<String>,
     /// The game's class loader.
     game: Option<GlobalRef>,
     keys: Option<String>,
+    data_packs: Option<super::data::Measure>,
     pub stopped: bool,
 }
 
@@ -169,8 +170,9 @@ impl Record {
         }
     }
 
-    /// Whether this thread is where Fabric's hook leaves it: its `server` stage has just ended, by
-    /// returning, inside no other stage. `Gate.stop` is public, so its caller is checked.
+    /// Whether this thread is where Fabric's hook leaves the game's `main`: the last stage it ran
+    /// is `server`, which returned, and it is inside no stage. `Gate.stop` is public, and so is the
+    /// game's method that ends in it, so the caller is checked.
     fn may_stop(&self, thread: ThreadId) -> Result<(), String> {
         let open = self.open.get(&thread).is_some_and(|open| !open.is_empty());
         let server = self.ended.get(&thread).is_some_and(|&at| {
@@ -180,7 +182,7 @@ impl Record {
         if self.stopped {
             Err("the stop was reached twice".into())
         } else if open || !server {
-            Err("the stop was reached from another place than Fabric's server hook".into())
+            Err("the stop was reached from another place than the game's main after its server entrypoints".into())
         } else {
             Ok(())
         }
@@ -250,6 +252,11 @@ pub(super) fn is_changed(class: &str) -> bool {
     read(|record| record.changed.contains(&class)).unwrap_or(false)
 }
 
+/// Whether the game's `Main` has been checked.
+pub(super) fn is_checked() -> bool {
+    read(|record| record.game.is_some()).unwrap_or(false)
+}
+
 pub(super) fn checked(rows: Vec<String>, game: GlobalRef) {
     let _ = write(|record, _| {
         record.main = rows;
@@ -279,8 +286,13 @@ pub(super) extern "C" fn exit_hook(code: i32) {
 }
 
 /// Bind `Gate`'s natives.
-pub(super) fn register(env: &mut JNIEnv, gate: &str, keys: Option<String>) -> Result<(), String> {
-    write(|record, _| record.keys = keys)?;
+pub(super) fn register(
+    env: &mut JNIEnv,
+    gate: &str,
+    keys: Option<String>,
+    data_packs: Option<super::data::Measure>,
+) -> Result<(), String> {
+    write(|record, _| (record.keys, record.data_packs) = (keys, data_packs))?;
     let native = |name: &str, sig: &str, function: *mut c_void| NativeMethod {
         name: name.into(),
         sig: sig.into(),
@@ -388,16 +400,16 @@ fn chain(rows: &[String]) -> Vec<Thrown> {
 /// thread, below every frame of the game; then the thread stays.
 extern "system" fn reached_stop(mut env: JNIEnv, _: JClass) {
     guarded(|| {
-        let (game, keys, now) = write(|record, now| {
+        let (game, keys, data, now) = write(|record, now| {
             record.may_stop(me())?;
             record.stopped = true;
             let game = record
                 .game
                 .clone()
                 .ok_or("the game's Main was never checked")?;
-            Ok::<_, String>((game, record.keys.clone(), now))
+            Ok::<_, String>((game, record.keys.clone(), record.data_packs, now))
         })??;
-        let read = stop::at_stop(&mut env, game.as_obj(), keys.as_deref(), now)?;
+        let read = stop::at_stop(&mut env, game.as_obj(), keys.as_deref(), data, now)?;
         send(Event::Stopped(Box::new(read)));
         Ok(())
     });
@@ -448,7 +460,7 @@ mod tests {
         assert!(r2.done(main, Outcome::Returned, 9.0).is_err());
     }
 
-    /// `Gate.stop` works only where Fabric's hook calls it.
+    /// `Gate.stop` works only once the thread's `server` stage is done.
     #[test]
     fn the_stop_needs_a_finished_server_stage() {
         let (main, other) = ids();

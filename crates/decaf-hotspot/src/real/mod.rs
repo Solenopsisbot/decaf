@@ -1,15 +1,17 @@
 //! The real startup (`--fabric-real-startup`, docs/hotspot/real-startup.md): one process that runs
-//! real Fabric Loader, real Mixin and the game's own classes from the user's own jar, up to the
-//! return of the last `server` entrypoint, and there hands the main thread to Rust for good.
+//! real Fabric Loader, real Mixin and the game's own classes from the user's own jar, past
+//! the last `server` entrypoint to the freeze of the registries, and there hands the main thread to
+//! Rust for good.
 //!
 //! It shares nothing with the modelled launch but the command line, the JVM options and the
 //! report's field names: no shim, no host model, no sandbox, no Decaf class on the class path.
-//! What Decaf adds is in `java/decaf/rt/real/launch`: two methods of Fabric Loader get calls into
-//! `Gate` as the JVM defines them ([`jvmti`]), and one of the two then never returns.
+//! What Decaf adds is in `java/decaf/rt/real/launch`: one method of Fabric Loader and one of the
+//! game get calls into `Gate` as the JVM defines them ([`jvmti`]), and the game's never returns.
 //!
 //! Game names here are facts of one game version. They hold for [`GAME`] alone, which the launch
 //! checks by SHA-256 before the JVM exists.
 
+mod data;
 mod files;
 mod game;
 mod jvm;
@@ -39,6 +41,10 @@ pub(super) struct Game {
     pub version: &'static str,
     /// The class whose `main` Knot calls, internal name.
     pub main: &'static str,
+    /// The static method, class and name, whose return is the stop: the last thing that `main`
+    /// calls before it reads `server.properties`. Loader puts its entrypoint hook before this call
+    /// and Fabric API freezes the registries at it (docs/hotspot/real-startup.md, "The stop").
+    pub last: (&'static str, &'static str),
     /// Classes that only code after the stop may name in that `main`: the server settings, the
     /// EULA, the services lookup, the world and the server itself.
     pub after: &'static [&'static str],
@@ -48,6 +54,7 @@ pub(super) struct Game {
 pub(super) const GAME: Game = Game {
     version: "26.3",
     main: "net/minecraft/server/Main",
+    last: ("net/minecraft/util/Util", "startTimerHackThread"),
     after: &[
         "net/minecraft/server/dedicated/DedicatedServerSettings",
         "net/minecraft/server/Eula",
@@ -73,6 +80,7 @@ struct Launch {
     /// Decaf's launch classes: binary name and bytes.
     classes: Vec<(String, Vec<u8>)>,
     keys: Option<String>,
+    data_packs: Option<data::Measure>,
 }
 
 /// The whole command. The process ends here: what is left of the JVM (its threads, among them the
@@ -123,6 +131,7 @@ fn launch(args: &Args, started: Instant) -> Result<(Value, i32), String> {
         options: jvm::launcher_options(&launch.class_path, &launch.options, LAUNCHER),
         classes: launch.classes.clone(),
         keys: launch.keys.clone(),
+        data_packs: launch.data_packs,
     };
     // The process has no Java thread and no second Rust thread yet.
     // SAFETY: nothing else reads or writes the environment at this point.

@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Where Fabric Loader's patched methods report to Rust, and where the launch stops
+ * Where the launch's patched methods report to Rust, and where the launch stops
  * (docs/hotspot/real-startup.md). Rust defines this class in the boot loader through JNI, from the
  * runtime jar it reads itself, so nothing of Decaf is on the launch's class path. Every native is
  * bound in {@code src/real/record.rs}.

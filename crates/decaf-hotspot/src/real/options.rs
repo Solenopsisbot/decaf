@@ -102,6 +102,8 @@ pub(super) fn prepare(args: &Args) -> Result<Launch, String> {
     let keys = std::env::var("DECAF_REAL_REGISTRY_KEYS")
         .ok()
         .filter(|path| !path.is_empty());
+    let data_packs = std::env::var("DECAF_REAL_DATA_PACKS").ok();
+    let data_packs = super::data::Measure::asked(data_packs.as_deref())?;
     Ok(Launch {
         java_home: config.java_home,
         class_path,
@@ -110,11 +112,12 @@ pub(super) fn prepare(args: &Args) -> Result<Launch, String> {
         folder,
         classes,
         keys,
+        data_packs,
     })
 }
 
 /// The class path must be the pinned loader, ASM and Mixin jars, each once and nothing else: the
-/// two methods Decaf changes are facts of that loader build.
+/// method Decaf changes in it, and where it puts its hook, are facts of that loader build.
 fn check_libraries(libraries: &[PathBuf]) -> Result<(), String> {
     let mut missing: Vec<(&str, &str)> = PINNED.iter().copied().chain([MIXIN]).collect();
     for path in libraries {

@@ -1,9 +1,11 @@
-//! The JVM's class file hook, for three classes: the two of Fabric Loader that Decaf changes and
-//! the game's `Main`, which it only checks. The hook is off again before `Main` runs.
+//! The JVM's class file hook, for three classes: the one of Fabric Loader and the one of the game
+//! that Decaf changes, and the game's `Main`, which it only checks. The hook is off again once it
+//! has seen all three.
 //!
 //! The function table is JVMTI's (`jvmti.h`): a pointer to a table of functions, numbered from 1.
-//! Only documented functions that need no capability are used, so the JVM itself runs no
-//! differently: no agent option, no `java.instrument`, no redefinition.
+//! The launch uses only documented functions that need no capability, so the JVM itself runs no
+//! differently: no agent option, no `java.instrument`, no redefinition. The heap walk of the
+//! measurement ([`byte_array_owners`]) asks for one capability, after the launch is over.
 
 use super::{GAME, record};
 use jni::objects::{JByteArray, JObject, JObjectArray, JString, JValue};
@@ -16,7 +18,10 @@ const SET_EVENT_NOTIFICATION_MODE: usize = 2;
 const ALLOCATE: usize = 46;
 const DEALLOCATE: usize = 47;
 const GET_LOADED_CLASSES: usize = 78;
+const SET_TAG: usize = 107;
+const FOLLOW_REFERENCES: usize = 115;
 const SET_EVENT_CALLBACKS: usize = 122;
+const ADD_CAPABILITIES: usize = 142;
 const CLASS_FILE_LOAD_HOOK: sys::jint = 54;
 /// `jvmtiEventCallbacks` is an array of functions that begins with event 50.
 const FIRST_EVENT: sys::jint = 50;
@@ -28,7 +33,17 @@ type Allocate = unsafe extern "C" fn(Env, i64, *mut *mut u8) -> sys::jint;
 type Deallocate = unsafe extern "C" fn(Env, *mut u8) -> sys::jint;
 type GetClasses = unsafe extern "C" fn(Env, *mut sys::jint, *mut *mut sys::jclass) -> sys::jint;
 
-const HOOKS: &str = "net/fabricmc/loader/impl/game/minecraft/Hooks";
+type AddCapabilities = unsafe extern "C" fn(Env, *const [u32; 4]) -> sys::jint;
+type SetTag = unsafe extern "C" fn(Env, sys::jobject, i64) -> sys::jint;
+type FollowReferences = unsafe extern "C" fn(
+    Env,
+    sys::jint,
+    sys::jclass,
+    sys::jobject,
+    *const [*const c_void; 16],
+    *mut c_void,
+) -> sys::jint;
+
 const LOADER: &str = "net/fabricmc/loader/impl/FabricLoaderImpl";
 
 /// The function numbered `at` of `env`'s table.
@@ -118,7 +133,7 @@ unsafe extern "C" fn class_file(
     }
     // SAFETY: the JVM's own nul-terminated name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-    if ![HOOKS, LOADER, GAME.main]
+    if ![LOADER, GAME.last.0, GAME.main]
         .iter()
         .any(|n| n.as_bytes() == name)
     {
@@ -136,18 +151,22 @@ unsafe extern "C" fn class_file(
         };
         let jni = &mut jni;
         if name == GAME.main.as_bytes() {
-            if check_main(jni, &loader, bytes)? {
+            if is_knot(jni, &loader)? {
+                check_main(jni, &loader, bytes)?;
                 // SAFETY: a live environment.
-                unsafe { switch(env, false)? };
+                unsafe { finished(env)? };
             }
             return Ok(());
         }
-        let (class, change) = if name == HOOKS.as_bytes() {
-            (HOOKS, "startServer")
+        let (class, changed) = if name == LOADER.as_bytes() {
+            (LOADER, change_method(jni, "invokeEntrypoints", None, bytes))
+        } else if is_knot(jni, &loader)? {
+            let (class, method) = GAME.last;
+            (class, change_method(jni, "stop", Some(method), bytes))
         } else {
-            (LOADER, "invokeEntrypoints")
+            return Ok(());
         };
-        let changed = change_method(jni, change, bytes).map_err(|e| format!("{class}: {e}"))?;
+        let changed = changed.map_err(|e| format!("{class}: {e}"))?;
         // SAFETY: the bytes go to memory of the JVM's own allocator, as the hook requires.
         unsafe {
             let allocate: Allocate = function(env, ALLOCATE);
@@ -158,62 +177,99 @@ unsafe extern "C" fn class_file(
             *new_length = changed.len() as sys::jint;
         }
         record::changed(class);
-        Ok(())
+        // SAFETY: a live environment.
+        unsafe { finished(env) }
     });
 }
 
 const PATCH: &str = "decaf/rt/real/launch/Patch";
 
-fn change_method(env: &mut JNIEnv, change: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// Turn the hook off once all three classes are defined. The game's `Main` may be defined before
+/// the class it calls last or after it; until then the hook stays on, so none can pass unseen.
+///
+/// # Safety
+/// `env` is a live JVMTI environment.
+unsafe fn finished(env: Env) -> Result<(), String> {
+    if record::is_checked() && record::is_changed(GAME.last.0) {
+        // SAFETY: the caller's contract.
+        unsafe { switch(env, false)? };
+    }
+    Ok(())
+}
+
+/// `Patch.change`, given the class file and, when there is one, the method's name.
+fn change_method(
+    env: &mut JNIEnv,
+    change: &str,
+    method: Option<&str>,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
     let given = env
         .byte_array_from_slice(bytes)
         .map_err(|e| e.to_string())?;
-    let changed = env
-        .call_static_method(PATCH, change, "([B)[B", &[JValue::Object(&given)])
+    let given = JValue::Object(&given);
+    let changed = match method {
+        Some(method) => {
+            let method = env.new_string(method).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                PATCH,
+                change,
+                "([BLjava/lang/String;)[B",
+                &[given, JValue::Object(&method)],
+            )
+        }
+        None => env.call_static_method(PATCH, change, "([B)[B", &[given]),
+    };
+    let changed = changed
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
     env.convert_byte_array(JByteArray::from(changed))
         .map_err(|e| e.to_string())
 }
 
-/// Whether this is Knot's own `Main`. It must be the last of the three: the loader's two methods
-/// are what makes the check's one cut edge true.
-fn check_main(env: &mut JNIEnv, loader: &JObject, bytes: &[u8]) -> Result<bool, String> {
-    let knot = env
-        .call_static_method(
-            PATCH,
-            "isKnot",
-            "(Ljava/lang/ClassLoader;)Z",
-            &[JValue::Object(loader)],
-        )
-        .and_then(|v| v.z())
-        .map_err(|_| crate::java_error(env))?;
-    if !knot {
-        return Ok(false);
-    }
-    for class in [HOOKS, LOADER] {
-        if !record::is_changed(class) {
-            return Err(format!("the game's Main was defined before {class}"));
-        }
+/// Whether `loader` is the one Knot defines the game in.
+fn is_knot(env: &mut JNIEnv, loader: &JObject) -> Result<bool, String> {
+    env.call_static_method(
+        PATCH,
+        "isKnot",
+        "(Ljava/lang/ClassLoader;)Z",
+        &[JValue::Object(loader)],
+    )
+    .and_then(|v| v.z())
+    .map_err(|_| crate::java_error(env))
+}
+
+/// Check Knot's own `Main`, whose bytes stay as they are. The loader's class comes first: without
+/// its record of the stages the stop would refuse later, and with less to say.
+fn check_main(env: &mut JNIEnv, loader: &JObject, bytes: &[u8]) -> Result<(), String> {
+    if !record::is_changed(LOADER) {
+        return Err(format!("the game's Main was defined before {LOADER}"));
     }
     let after: Vec<String> = GAME.after.iter().map(|n| n.to_string()).collect();
     let after = crate::jstrings(env, &after)?;
     let given = env
         .byte_array_from_slice(bytes)
         .map_err(|e| e.to_string())?;
+    let owner = env.new_string(GAME.last.0).map_err(|e| e.to_string())?;
+    let name = env.new_string(GAME.last.1).map_err(|e| e.to_string())?;
     let rows = env
         .call_static_method(
             PATCH,
             "main",
-            "([B[Ljava/lang/String;)[Ljava/lang/String;",
-            &[JValue::Object(&given), JValue::Object(&after)],
+            "([B[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+            &[
+                JValue::Object(&given),
+                JValue::Object(&after),
+                JValue::Object(&owner),
+                JValue::Object(&name),
+            ],
         )
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
     let rows = strings(env, rows)?;
     let game = env.new_global_ref(loader).map_err(|e| e.to_string())?;
     record::checked(rows, game);
-    Ok(true)
+    Ok(())
 }
 
 /// A `String[]` as Rust strings.
@@ -260,4 +316,212 @@ pub(super) fn loaded_classes<'l>(env: &mut JNIEnv<'l>) -> Result<JObjectArray<'l
         ok("Deallocate", free(tool, classes.cast()))?;
     }
     Ok(array)
+}
+
+/// One row of [`byte_array_owners`]: the owner, whether the arrays belong to strings, how many
+/// there are and their bytes.
+pub(super) type Owned = (String, bool, u64, u64);
+
+/// What the walk in [`byte_array_owners`] knows. Class `i` of the JVM's list has tag `i + 1`.
+struct Walk {
+    /// For each class tag: whether it only holds things for another class (arrays, strings,
+    /// collections, references).
+    passes_on: Vec<bool>,
+    bytes: i64,
+    string: i64,
+    class: i64,
+    found: std::collections::HashMap<(i64, bool), (u64, u64)>,
+}
+
+/// Bit 40 marks an object the walk has met; the bits below it are its owner's class tag.
+const MET: i64 = 1 << 40;
+
+/// `jvmtiHeapReferenceCallback`: called once for each reference to an object, from the roots on.
+/// The first reference decides the owner: the class that holds it, or the owner of the holder when
+/// the holder only passes on.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn reference(
+    _kind: sys::jint,
+    _info: *const c_void,
+    class: i64,
+    holder_class: i64,
+    size: i64,
+    tag: *mut i64,
+    holder: *mut i64,
+    _length: sys::jint,
+    walk: *mut c_void,
+) -> sys::jint {
+    const VISIT: sys::jint = 0x100;
+    // SAFETY: the pointer given to FollowReferences, which calls back on its own thread only, and
+    // tags that are valid over this call (`holder` is null for a root).
+    let (walk, tag, holder) = unsafe {
+        (
+            &mut *walk.cast::<Walk>(),
+            &mut *tag,
+            holder.as_ref().copied(),
+        )
+    };
+    // A class object keeps its class's tag, and a met object its owner.
+    if *tag != 0 {
+        return VISIT;
+    }
+    let holder = holder.unwrap_or(0);
+    let passes_on = walk
+        .passes_on
+        .get(holder_class.wrapping_sub(1) as usize)
+        .copied()
+        .unwrap_or(false);
+    let owner = if holder_class == walk.class || passes_on {
+        holder & (MET - 1)
+    } else {
+        holder_class
+    };
+    *tag = MET | owner;
+    if class == walk.bytes {
+        let of = walk
+            .found
+            .entry((owner, holder_class == walk.string))
+            .or_default();
+        of.0 += 1;
+        of.1 += size as u64;
+    }
+    VISIT
+}
+
+/// Which classes the heap's `byte[]`s belong to, the largest share first. A walk of the whole heap
+/// that tags every object, so it takes much native memory and comes after every number is read.
+/// An object two classes hold counts for the one the walk meets first.
+pub(super) fn byte_array_owners(env: &mut JNIEnv) -> Result<Vec<Owned>, String> {
+    let vm = env.get_java_vm().map_err(|e| e.to_string())?;
+    let tool = environment(&vm)?;
+    let loaded = loaded_classes(env)?;
+    let count = env.get_array_length(&loaded).map_err(|e| e.to_string())?;
+    // SAFETY: `can_tag_objects` is the structure's first bit.
+    unsafe {
+        let add: AddCapabilities = function(tool, ADD_CAPABILITIES);
+        ok("AddCapabilities", add(tool, &[1, 0, 0, 0]))?;
+    }
+    let mut names = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let class = env
+            .get_object_array_element(&loaded, i)
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a live local reference.
+        unsafe {
+            let set: SetTag = function(tool, SET_TAG);
+            ok("SetTag", set(tool, class.as_raw(), i64::from(i) + 1))?;
+        }
+        let name = env
+            .call_method(&class, "getName", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let name = JString::from(name);
+        let text: String = env.get_string(&name).map_err(|e| e.to_string())?.into();
+        env.delete_local_ref(name)
+            .and_then(|()| env.delete_local_ref(class))
+            .map_err(|e| e.to_string())?;
+        names.push(text);
+    }
+    let tag = |name: &str| {
+        names
+            .iter()
+            .position(|n| n == name)
+            .map(|at| at as i64 + 1)
+            .ok_or_else(|| format!("{name} is not loaded"))
+    };
+    let mut walk = Walk {
+        passes_on: names.iter().map(|n| passes_on(n)).collect(),
+        bytes: tag("[B")?,
+        string: tag("java.lang.String")?,
+        class: tag("java.lang.Class")?,
+        found: Default::default(),
+    };
+    let mut callbacks = [std::ptr::null::<c_void>(); 16];
+    callbacks[1] = reference as *const c_void;
+    // SAFETY: the documented function; the callbacks and `walk` live over the call.
+    unsafe {
+        let follow: FollowReferences = function(tool, FOLLOW_REFERENCES);
+        let none = std::ptr::null_mut();
+        let data = (&raw mut walk).cast();
+        ok(
+            "FollowReferences",
+            follow(tool, 0, none, none, &callbacks, data),
+        )?;
+    }
+    let mut rows: Vec<Owned> = walk
+        .found
+        .into_iter()
+        .map(|((owner, text), (n, bytes))| {
+            let name = names.get(owner.wrapping_sub(1) as usize);
+            (name.map_or("(a root)", |n| n).to_owned(), text, n, bytes)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    Ok(rows)
+}
+
+fn passes_on(class: &str) -> bool {
+    const HOLDERS: &[&str] = &[
+        "[",
+        "java.lang.String",
+        "java.lang.ref.",
+        "java.util.",
+        "com.google.common.collect.",
+        "it.unimi.dsi.fastutil.",
+    ];
+    HOLDERS.iter().any(|h| class.starts_with(h))
+        && !["java.util.zip.", "java.util.jar."]
+            .iter()
+            .any(|h| class.starts_with(h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A map held by `Owner` (class 5) holds a string that holds the array.
+    #[test]
+    fn a_byte_array_belongs_to_the_first_class_that_does_not_pass_on() {
+        // Tags: 1 byte[], 2 String, 3 Class, 4 HashMap, 5 Owner.
+        let mut walk = Walk {
+            passes_on: vec![true, true, false, true, false],
+            bytes: 1,
+            string: 2,
+            class: 3,
+            found: Default::default(),
+        };
+        let mut meet = |class: i64, holder_class: i64, tag: &mut i64, holder: Option<&mut i64>| {
+            let holder = holder.map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            let walk = (&raw mut walk).cast();
+            // SAFETY: the callback's own contract, with live tags.
+            unsafe {
+                reference(
+                    8,
+                    std::ptr::null(),
+                    class,
+                    holder_class,
+                    24,
+                    tag,
+                    holder,
+                    -1,
+                    walk,
+                )
+            }
+        };
+        let (mut owner, mut map, mut text, mut bytes) = (0, 0, 0, 0);
+        meet(5, 0, &mut owner, None);
+        meet(4, 5, &mut map, Some(&mut owner));
+        meet(2, 4, &mut text, Some(&mut map));
+        meet(1, 2, &mut bytes, Some(&mut text));
+        // A second reference to a met array changes nothing.
+        meet(1, 4, &mut bytes, Some(&mut map));
+        // A static field: the holder is the class object, whose tag is its class.
+        let (mut class, mut other) = (5, 0);
+        meet(1, 3, &mut other, Some(&mut class));
+        assert_eq!(walk.found[&(5, true)], (1, 24));
+        assert_eq!(walk.found[&(5, false)], (1, 24));
+        assert_eq!(walk.found.len(), 2);
+        assert!(passes_on("java.util.HashMap$Node") && passes_on("[Ljava.lang.Object;"));
+        assert!(!passes_on("java.util.zip.ZipFile$Source") && !passes_on("a.B"));
+    }
 }

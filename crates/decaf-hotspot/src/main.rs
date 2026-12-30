@@ -46,8 +46,9 @@ pub use loader::fabric_view;
 mod mixin;
 #[path = "bin/parity.rs"]
 mod parity;
-/// `--fabric-real-startup`: real Fabric Loader and the game's own classes up to the last entrypoint
-/// (docs/hotspot/real-startup.md). Off by default; nothing else here uses it.
+/// `--fabric-real-startup`: real Fabric Loader and the game's own classes, past the last
+/// entrypoint to the freeze of the registries (docs/hotspot/real-startup.md). Off by default;
+/// nothing else here uses it.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod real;
 mod sandbox;

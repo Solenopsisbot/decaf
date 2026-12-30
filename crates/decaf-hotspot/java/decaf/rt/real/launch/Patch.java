@@ -34,8 +34,9 @@ import java.util.Map;
 import java.util.TreeSet;
 
 /**
- * The two methods of Fabric Loader 0.20.1 the launch changes as they are defined, and the check of
- * the game's own {@code Main} that makes the stop a fact about control flow. Rust calls it from
+ * The two methods the launch changes as their classes are defined (one of Fabric Loader 0.20.1, one
+ * of the game), and the check of the game's own {@code Main}, which is not changed, that makes the
+ * stop a fact about control flow. Rust calls it from
  * the JVM's class file hook and refuses the launch when it throws. The loader jar and the game jar
  * are pinned by SHA-256 ({@code src/real/mod.rs}); a shape this class does not know still throws.
  */
@@ -79,12 +80,13 @@ public final class Patch {
     }
 
     /**
-     * {@code Hooks.startServer} with its one {@code return} replaced: {@link Gate#stop}, then a
-     * throw should that ever come back. The method then has no way to complete normally.
+     * The game's {@code static void name()} with every {@code return} replaced: {@link Gate#stop},
+     * then a throw should that ever come back. The method then has no way to complete normally,
+     * and all it did before, Mixins of mods included, it still does.
      */
-    public static byte[] startServer(byte[] bytes) {
+    public static byte[] stop(byte[] bytes, String name) {
         int[] returns = {0};
-        byte[] changed = method(bytes, "startServer", "(Ljava/io/File;Ljava/lang/Object;)V", (code, element) -> {
+        byte[] changed = method(bytes, name, "()V", (code, element) -> {
             if (element instanceof ReturnInstruction) {
                 returns[0]++;
                 code.invokestatic(GATE, "stop", NOTHING).aconst_null().athrow();
@@ -92,7 +94,7 @@ public final class Patch {
                 code.with(element);
             }
         });
-        if (returns[0] != 1) throw new IllegalStateException("startServer returns in " + returns[0] + " places");
+        if (returns[0] == 0) throw new IllegalStateException(name + " never returns");
         return changed;
     }
 
@@ -161,14 +163,16 @@ public final class Patch {
 
     /**
      * What {@code main(String[])} of the game's class {@code bytes}, as Knot defines it (Fabric's
-     * own patches and every Mixin applied), can still run when {@code Hooks.startServer} never
+     * own patches and every Mixin applied), can still run when the game's {@code owner.name} never
      * completes normally. It follows every branch, switch and exception handler from the first
      * instruction and cuts only the edge out of that call. Rows: the instruction counts, the calls
-     * left, and which of the classes {@code after} only cut code names.
+     * left in code order, the calls of handlers that Mixins put into code that is cut, and which of
+     * the classes {@code after} only cut code names.
      *
-     * @throws IllegalStateException when code naming one of them, or no call of the hook, is left
+     * @throws IllegalStateException when code naming one of them is left, when none of it is there
+     *     to cut, or when the call or Fabric's hook is not left
      */
-    public static String[] main(byte[] bytes, String[] after) {
+    public static String[] main(byte[] bytes, String[] after, String owner, String name) {
         ClassModel model = ClassFile.of().parse(bytes);
         CodeModel code = null;
         for (MethodModel method : model.methods()) {
@@ -215,33 +219,44 @@ public final class Patch {
                 }
                 case ReturnInstruction end -> next = false;
                 case ThrowInstruction end -> next = false;
-                default -> next = !calls(instruction, HOOKS, "startServer");
+                default -> next = !calls(instruction, owner, name);
             }
             if (next) work.add(i + 1);
         }
-        int left = 0, cut = 0, hooks = 0;
+        int left = 0, cut = 0, hooks = 0, stops = 0;
         TreeSet<String> kept = new TreeSet<>(), dropped = new TreeSet<>();
-        List<String> leftCalls = new ArrayList<>();
+        List<String> leftCalls = new ArrayList<>(), cutHandlers = new ArrayList<>();
+        String self = model.thisClass().asInternalName();
         for (int i = 0; i < reached.length; i++) {
             if (!(elements.get(i) instanceof Instruction instruction)) continue;
             if (reached[i]) left++; else cut++;
             String text = instruction.toString();
             if (instruction instanceof InvokeInstruction call) {
                 text += " " + call.owner().asInternalName() + "." + call.name().stringValue() + call.type().stringValue();
-                if (reached[i]) leftCalls.add(call.owner().asInternalName() + "." + call.name().stringValue());
-                if (reached[i] && calls(call, HOOKS, "startServer")) hooks++;
+                String called = call.owner().asInternalName() + "." + call.name().stringValue();
+                if (reached[i]) {
+                    leftCalls.add(called);
+                    if (calls(call, HOOKS, "startServer")) hooks++;
+                    if (calls(call, owner, name)) stops++;
+                } else if (call.owner().asInternalName().equals(self) && called.contains("$")) {
+                    cutHandlers.add(called);
+                }
             }
-            for (String name : after) {
-                if (names(text, name)) (reached[i] ? kept : dropped).add(name);
+            for (String late : after) {
+                if (names(text, late)) (reached[i] ? kept : dropped).add(late);
             }
         }
         if (hooks == 0) throw new IllegalStateException("the game's main does not call Fabric's hook");
+        if (stops == 0) throw new IllegalStateException("the game's main does not call " + owner + "." + name);
+        if (dropped.isEmpty()) throw new IllegalStateException("the game's main names nothing after the stop");
         if (!kept.isEmpty()) throw new IllegalStateException("the game's main reaches " + kept + " without passing the stop");
         List<String> rows = new ArrayList<>();
         rows.add("left " + left);
         rows.add("cut " + cut);
         rows.add("hooks " + hooks);
-        for (String name : dropped) rows.add("after " + name);
+        rows.add("stops " + stops);
+        for (String late : dropped) rows.add("after " + late);
+        for (String handler : cutHandlers) rows.add("cut-handler " + handler);
         for (String call : leftCalls) rows.add("call " + call);
         return rows.toArray(new String[0]);
     }

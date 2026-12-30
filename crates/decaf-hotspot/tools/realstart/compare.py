@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Compare one `--fabric-real-startup` launch with launches of the real Fabric server.
+
+    compare.py REPORT KEPT_FOLDER --reference RUN [--reference RUN ...] [--outcomes TABLE] [--json OUT]
+
+REPORT is Decaf's report. KEPT_FOLDER is the game folder it left, without mods, libraries, versions
+and .fabric. A RUN is a folder of the reference rig (docs/hotspot/real-startup.md): `entries.jsonl`
+(what each entrypoint did), `registry.tsv` (every key of every registry when the JVM ended) and
+`game` (the folder it left, kept the same way). TABLE is a tab separated table of outcomes with the
+columns `stage`, `class` and `real_without_loadLate`.
+
+Nothing is excused by name. What two real launches write or order differently is found by
+comparing the reference runs with each other, and Decaf's may then differ from a real one in the
+same way and no other. Exit code 0 means every outcome, registry and file is equal in that sense.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+# The real server goes on past the stop until it has read the EULA and ends. These it writes there.
+AFTER_THE_STOP = ("eula.txt", "server.properties")
+LEFT_OUT = ("mods", "libraries", "versions", ".fabric")
+MASKS = (
+    ("date", re.compile(r"^#\w{3} \w{3} \d\d? \d\d:\d\d:\d\d \w+ \d{4}$", re.M)),
+    ("uuid", re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")),
+)
+
+
+def digest(keys):
+    return hashlib.sha256("".join(key + "\n" for key in keys).encode()).hexdigest()
+
+
+def outcome(returned, thrown):
+    """An entrypoint's outcome as one comparable value: what it threw, not where."""
+    return "returned" if returned else tuple((t["class"], t.get("message") or "") for t in thrown)
+
+
+def reported_outcomes(report):
+    return [
+        ((r["stage"], r["class"]), outcome(r["returned"], r.get("thrown") or []))
+        for r in report.get("entrypoint_results") or []
+    ]
+
+
+def reference_outcomes(run):
+    rows = [json.loads(line) for line in (run / "entries.jsonl").read_text().splitlines()]
+    return [
+        ((r["stage"], r["definition"].split("::")[0]), outcome(r["returned"], r.get("throws") or []))
+        for r in rows
+        if r["ev"] == "entry" and r["depth"] == 0
+    ]
+
+
+def table_outcomes(path):
+    lines = path.read_text().splitlines()
+    names = lines[0].split("\t")
+    at = [names.index(name) for name in ("stage", "class", "real_without_loadLate")]
+    return [tuple(line.split("\t")[i] for i in at) for line in lines[1:]]
+
+
+def compare_outcomes(ours, reference):
+    """How many outcomes are equal, how many come before the first difference, and the differences."""
+    differences, before = [], None
+    for i in range(max(len(ours), len(reference))):
+        a = ours[i] if i < len(ours) else None
+        b = reference[i] if i < len(reference) else None
+        if a != b:
+            before = i if before is None else before
+            differences.append({"index": i, "decaf": a, "reference": b})
+    return {
+        "reference": len(reference),
+        "equal": len(reference) - sum(1 for d in differences if d["reference"] is not None),
+        "equal_before_first_difference": len(reference) if before is None else before,
+        "differences": differences,
+    }
+
+
+def reference_registries(run):
+    found = defaultdict(list)
+    with open(run / "registry.tsv") as rows:
+        for row in rows:
+            parts = row.rstrip("\n").split("\t")
+            if parts[0] == "all":
+                found[parts[1]].append(parts[3])
+    return {name: (len(keys), digest(keys), digest(sorted(keys))) for name, keys in found.items()}
+
+
+def compare_registries(report, references):
+    ours = {
+        r["registry"]: (r["size"], r["sha256_ordered"], r["sha256_sorted"])
+        for r in report.get("registries") or []
+    }
+    empty = (0, digest([]), digest([]))
+    names = set(ours).union(*references)
+    result = {"registries": len(names), "keys": sum(r[0] for r in ours.values()), "equal": 0}
+    moved, different = [], []
+    for name in sorted(names):
+        # The rig writes a row per key, so an empty registry has none there.
+        real = [reference.get(name, empty) for reference in references]
+        mine = ours.get(name)
+        if mine in real:
+            result["equal"] += 1
+        elif mine and len(set(real)) > 1 and all(mine[2] == r[2] for r in real):
+            moved.append(name)
+        else:
+            different.append({"registry": name, "decaf": mine and mine[0], "reference": [r[0] for r in real]})
+    result["same_keys_in_an_order_real_launches_vary"] = moved
+    result["order_varies_between_real_launches"] = sorted(
+        name for name in names if len({r.get(name, empty)[1] for r in references}) > 1
+    )
+    result["different"] = different
+    return result
+
+
+def folder(root):
+    found = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root)
+        if path.is_file() and name.parts[0] not in LEFT_OUT:
+            found[name.as_posix()] = path.read_bytes()
+    return found
+
+
+def kinds(a, b):
+    """In what ways two texts differ: a set of `date`, `uuid` and `order`, or `content`."""
+    if a == b:
+        return frozenset()
+    try:
+        a, b = a.decode(), b.decode()
+    except UnicodeDecodeError:
+        return frozenset(["content"])
+    found = set()
+    for kind, mask in MASKS:
+        if mask.findall(a) != mask.findall(b):
+            found.add(kind)
+        a, b = mask.sub(kind, a), mask.sub(kind, b)
+    if a != b:
+        words = [Counter(re.findall(r"[^\s,\[\]]+", text)) for text in (a, b)]
+        found.add("order" if words[0] == words[1] else "content")
+    return frozenset(found)
+
+
+def compare_files(ours, references):
+    names = set(ours).union(*references)
+    result = {"equal": 0, "varies_between_real_launches": {}, "logs": [], "after_the_stop": [], "different": []}
+    for name in sorted(names):
+        real = [reference.get(name) for reference in references]
+        mine = ours.get(name)
+        if name in AFTER_THE_STOP and mine is None:
+            result["after_the_stop"].append(name)
+        elif mine is None or None in real:
+            result["different"].append(
+                {"file": name, "decaf": mine is not None, "reference": [r is not None for r in real]}
+            )
+        elif name.split("/")[0] == "logs":
+            result["logs"].append(name)
+        elif mine in real:
+            result["equal"] += 1
+        else:
+            seen = frozenset().union(*(kinds(a, b) for a in real for b in real))
+            differs = min((kinds(mine, r) for r in real), key=lambda k: ("content" in k, len(k)))
+            # Free text that no rule reads never passes, however much real launches vary in it.
+            if differs <= seen - {"content"}:
+                result["varies_between_real_launches"][name] = sorted(differs)
+            else:
+                result["different"].append({"file": name, "how": sorted(differs), "real_vary_in": sorted(seen)})
+    result["files"] = len(names)
+    return result
+
+
+def reported_files_agree(report, ours):
+    """Whether the report's own digests are those of the folder that was kept."""
+    return [
+        row["file"]
+        for row in (report.get("files") or {}).get("files", [])
+        if row["file"].split("/")[0] not in LEFT_OUT
+        and row["sha256"]
+        and row["sha256"] != hashlib.sha256(ours.get(row["file"], b"")).hexdigest()
+    ]
+
+
+def compare(report, kept, runs, table=None):
+    result = {"verdict": report.get("verdict"), "error": report.get("error")}
+    reference = reference_outcomes(runs[0])
+    result["reference_outcomes_agree"] = all(reference_outcomes(run) == reference for run in runs)
+    ours = reported_outcomes(report)
+    result["outcomes"] = compare_outcomes(ours, reference)
+    if table:
+        rows = table_outcomes(table)
+        found = {key: "returned" if what == "returned" else "threw" for key, what in ours}
+        equal = sum(1 for stage, name, what in rows if found.get((stage, name)) == what.split(" ")[0])
+        result["table"] = {"rows": len(rows), "equal": equal}
+    result["registries"] = compare_registries(report, [reference_registries(run) for run in runs])
+    files = folder(kept)
+    result["files"] = compare_files(files, [folder(run / "game") for run in runs])
+    result["reported_digests_wrong"] = reported_files_agree(report, files)
+    result["eula_untouched"] = report.get("eula_untouched")
+    result["equal"] = (
+        report.get("verdict") == "real-startup-stopped"
+        and result["reference_outcomes_agree"]
+        and not result["outcomes"]["differences"]
+        and ("table" not in result or result["table"]["equal"] == result["table"]["rows"])
+        and not result["registries"]["different"]
+        and not result["files"]["different"]
+        and not result["reported_digests_wrong"]
+        and result["eula_untouched"] is True
+    )
+    return result
+
+
+def summary(result):
+    o, r, f = result["outcomes"], result["registries"], result["files"]
+    moved = r["same_keys_in_an_order_real_launches_vary"]
+    varied = f["varies_between_real_launches"]
+    return (
+        f"{'EQUAL' if result['equal'] else 'DIFFERENT'}: outcomes {o['equal']} of {o['reference']}, "
+        f"{o['equal_before_first_difference']} before the first difference; registries "
+        f"{r['equal']} of {r['registries']} equal in order ({r['keys']} keys), {len(moved)} in an order real "
+        f"launches vary, {len(r['different'])} different; files {f['equal']} of {f['files']} equal, "
+        f"{len(varied)} differ as real launches do, {len(f['logs'])} logs not compared, "
+        f"{len(f['after_the_stop'])} written after the stop, {len(f['different'])} different"
+    )
+
+
+def main(words):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("report", type=Path)
+    parser.add_argument("kept", type=Path)
+    parser.add_argument("--reference", type=Path, action="append", required=True)
+    parser.add_argument("--outcomes", type=Path)
+    parser.add_argument("--json", type=Path)
+    args = parser.parse_args(words)
+    result = compare(json.loads(args.report.read_text()), args.kept, args.reference, args.outcomes)
+    if args.json:
+        args.json.write_text(json.dumps(result, indent=1) + "\n")
+    print(summary(result))
+    for part in ("outcomes", "registries", "files"):
+        for one in result[part].get("differences", result[part].get("different"))[:20]:
+            print(f"  {part}: {json.dumps(one)[:600]}")
+    if result["reported_digests_wrong"]:
+        print("  the report's digests are not the folder's:", result["reported_digests_wrong"][:10])
+    return 0 if result["equal"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
