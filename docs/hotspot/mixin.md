@@ -1331,26 +1331,35 @@ the launch class's hooks and before the first entrypoint that is not `preLaunch`
 
 ### Mods' code inside the game's bootstrap
 
-Mixins put code of mods into classes that the game uses between the last `preLaunch` entrypoint and
-the first `main` entrypoint: the launch class, `Bootstrap`, the registries, blocks and items, data
-components, data fixers. Real Fabric runs it there. Decaf has none of those classes' code, so a
-`decaf-hotspot run` launch (`FabricConfig::count_bootstrap`) **counts all of it and runs none**.
+Mixins and class tweakers put code of mods into classes that the game uses between the last
+`preLaunch` entrypoint and the first `main` entrypoint: the launch class, `Bootstrap`, the
+registries, blocks and items, data components, data fixers. Real Fabric runs it there. Decaf has
+none of those classes' code, so a `decaf-hotspot run` launch (`FabricConfig::count_bootstrap`,
+including `run --facts-json`) **counts all of it and runs none**.
 
 Running a part of it was tried and removed. A callback run alone, outside the method it belongs to,
 finds statics, registries and files as the game never has them, and what it does then is not what the
 real launch does. No check of the callback's own code shows that. An embedded start and `ticks` still
 run the two kinds of hook above.
 
-**What is counted.** Everything a selected Mixin merges into such a class (`MergedMembers.java`), by
-Mixin's own selection and with its refmaps:
+**What is counted.** Everything a selected Mixin or class tweaker merges into such a class
+(`MergedMembers.java`, `FabricClassLoader.mergedMembers`), by Mixin's own selection and with its
+refmaps:
 
 - a handler of any injector: Mixin's, MixinExtras's, or one Decaf does not know, into a static
   method, an instance method, a constructor or a static initializer
 - an `@Overwrite`, a method without an annotation, a lambda, an `@Accessor`, an `@Invoker`
 - the Mixin's static and instance initializers, if they have code, and a field with a constant
 - an interface of a mod that the Mixin adds, since the class then has its default methods
+- Mixin application code (`applicationCode`: a config plugin's `preApply`/`postApply`, a Mixin
+  extension, an error handler, or custom injector/selector code) whenever a selected Mixin with no
+  merged members of its own targets a non-mod class (`kind: "application code"`)
+- a class tweaker's `inject-interface` (for any non-JDK, non-Minecraft interface) or `extend-enum`
+  on a non-mod class, even when the launch has no Mixin configs (`kind: "inject-interface"` /
+  `"extend-enum"`)
 
-A `@Shadow`, an abstract method and an empty initializer add nothing. The Mixin's class is read from
+A `@Shadow`, an abstract method and an empty initializer add nothing when no Mixin application code
+exists. The Mixin's class is read from
 the mod's jar, not from a shim that replaces it. What the merged code calls in turn is not listed: the
 count of the member stands for it.
 
@@ -1390,14 +1399,31 @@ thrown. So:
 - No later entrypoint's result is exact. `exact_returns` and `after_counted_bootstrap` say so
   ([fabric.md](fabric.md)).
 
-A `preLaunch` entrypoint that uses the game initializes the class there, and what is merged into it
-runs then. From the first such entrypoint on, itself included, nothing is exact
-(`State::game_ran_in_pre_launch`). A use need not cross the bridge: an enum constant, `Class.forName`
-or a mod's subclass initializes a class silently, and JVMTI tells. A refused call, or a counted one
-that is not known to leave the game alone, is taken for a use. It may have been of a class outside
-the lists, so if nothing else is counted, what is merged into those counts then.
+Four rules determine when the marks start before or after the bootstrap boundary:
 
-So with one member counted, only `preLaunch` entrypoints can be exact, never one of `main`.
+1. **Parent library targets:** when a selected Mixin (or a class tweaker's `inject-interface` /
+   `extend-enum`) targets a parent-loaded library class that Decaf cannot weave, `exact_returns`
+   ends at entrypoint 0 (`preLaunch` included), because any earlier or `preLaunch` use of that
+   library runs woven code in real Fabric (`Sign::Library`).
+2. **Application code on a shim load:** when Mixin application code exists (or is registered late),
+   a mere load of a shim class in `preLaunch` (or during selection) runs those hooks in real Fabric,
+   so `Sign::Load` / `Sign::LateLoad` ends `exact_returns` there too.
+3. **Game use in `preLaunch`:** a `preLaunch` entrypoint that initializes or calls the game runs
+   what is merged into it then (`State::game_ran_in_pre_launch`). From the first such entrypoint on,
+   itself included, nothing is exact. A use need not cross the bridge: an enum constant,
+   `Class.forName` or a mod's subclass initializes a class silently, and JVMTI tells. A refused
+   call, or a counted one that is not known to leave the game alone, is taken for a use. If nothing
+   else is counted, outside-window members count then too.
+4. **Outside-window targets used in later entrypoints:** when only `outside_the_window` members
+   exist and nothing has ended `exact_returns` yet, the driver keeps checking `game_ran` after each
+   `main`/`server`/`client` entrypoint (using routed calls, `Class.forName`, refusals, counted calls
+   and JVMTI, without relying on `hold-signs` signs). On the first use it counts the outside-window
+   members immediately (`BootstrapMembers::count_outside`) and ends `exact_returns` at that
+   entrypoint.
+
+So with one window or unknown-place member counted, only `preLaunch` entrypoints can be exact, never
+one of `main` (and none of `preLaunch` either if a parent library is targeted or a shim loads while
+application code exists).
 
 The report's `bootstrap_callbacks.callbacks` has a row for each member, in the order the launch gets
 to the classes: `mod`, `target`, `mixin`, `handler` (the member), `kind`, `turn` and why it is

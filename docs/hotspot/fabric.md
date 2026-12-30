@@ -624,17 +624,26 @@ whether any such row exists. Rows after either failed stage carry
 `hypothetical: true`. Their `returned` flag still records the diagnostic
 call's outcome. Exclude those rows when measuring progress through startup.
 
-Mixins put code of mods into the game's own bootstrap, between the two stages. Decaf counts it and
-does not run it (mixin.md, "Mods' code inside the game's bootstrap"). If there is any, every row of a
-later stage has `after_counted_bootstrap: true` and `hypothetical: true`: the real launch had run code
-by then that this one had not. If a `preLaunch` entrypoint may have used the game, the marks start at
-its own row. The top level has `after_counted_bootstrap` as well.
+Mixins, Mixin application code (`preApply`/`postApply`, extensions, custom injectors/selectors) and
+class tweakers (`inject-interface`, `extend-enum`) put code of mods into the game's own bootstrap,
+between the two stages. Decaf counts all of it and does not run it (mixin.md, "Mods' code inside the
+game's bootstrap"; this applies to `run --facts-json` as well). If there is any, every row of a
+later stage has `after_counted_bootstrap: true` and `hypothetical: true`: the real launch had run
+code by then that this one had not. The marks start earlier — at entrypoint 0 if a Mixin or class
+tweaker targets a parent library class, or at the first `preLaunch` entrypoint that uses the game
+(or merely loads a shim while Mixin application code exists) — and when only outside-the-window
+members exist, at the first `main`/`server`/`client` entrypoint that uses the game. The top level
+has `after_counted_bootstrap` as well.
 
-`exact_returns` is how far the launch is known to go as the real one does. `count` is the number of
-entrypoints that returned before the first failure and before the first counted code of that kind, in
-launch order. `ended_by` is what ended it, or null: `stage` (`bootstrap` for counted code), `class`
-(the Mixin), `member`, `target` and `reason`, or the failure's `stage`, `class` and `reason`. With
-`game_used_in_pre_launch` it says why the marks start in `preLaunch`.
+`exact_returns` is how many entrypoints returned before the first failure and before the first
+counted bootstrap/library/application-code/tweaker break in launch order (note: entrypoints before
+that point may still have made ordinary counted calls that did not break startup; it counts returns
+before the first known break). `ended_by` is what ended it, or null: `stage` (`bootstrap` for
+counted code), `class` (the Mixin, plugin/extension, injected interface, or extended enum),
+`member`, `target` and `reason`, or the failure's `stage`, `class` and `reason`. With
+`game_used_in_pre_launch` it says why the marks start in `preLaunch` (or at entrypoint 0 for a
+library target or selection-time shim load); with `game_used_at` it says why outside-the-window
+members ended the number at a later entrypoint.
 
 `first_failure` has the failures alone. It is the first thing in launch order that failed, or null:
 `stage` (`open` or an entrypoint's stage), `class`, `reason`, and `returned_before`, how many

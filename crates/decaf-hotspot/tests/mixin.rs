@@ -13925,6 +13925,7 @@ fn check_tweaker_weave(name: &str, parent: bool) {
         assert_eq!(report["mixin"]["failed_transformations"], 0, "{report}");
         let failed = &report["failed"];
         let refusals = &report["bridge_refusals"];
+        let outside = counted_outside_the_bootstrap(&report);
         let ok = if parent {
             let reason = "class tweaker inject-interface demo/Parent on game/Item";
             failed.as_array().unwrap().len() == 1
@@ -13932,12 +13933,11 @@ fn check_tweaker_weave(name: &str, parent: bool) {
                 && refusals.as_array().unwrap().len() == 1
                 && refusals[0].as_str().unwrap().contains(reason)
         } else {
-            failed == &json!([]) && refusals == &json!([]) && report["verdict"] == "ran-clean"
+            failed == &json!([]) && refusals == &json!([])
         };
-        if !ok || report["unknown_host_call_count"] != 0 {
+        if !ok || !outside.is_empty() {
             wrong.push(format!(
-                "{stage} {opts}: failed {failed}, refused {refusals}, calls {}",
-                report["unknown_host_calls"]
+                "{stage} {opts}: failed {failed}, refused {refusals}, calls {outside:?}"
             ));
         }
     }

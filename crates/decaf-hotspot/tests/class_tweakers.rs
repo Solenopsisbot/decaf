@@ -435,10 +435,9 @@ fn class_tweaker_sites_are_counted_or_refused() {
             );
             let report = hotspot(s, &jar);
             assert_eq!(report["booted"], true, "{name}: {report}");
-            let counted = counts(&report);
+            let (counted, total) = counted_outside_the_bootstrap(&report);
             let failed = report["failed"].as_array().unwrap();
-            let ok_counts = counted == expect.counted
-                && report["unknown_host_call_count"] == expect.counted.len();
+            let ok_counts = counted == expect.counted && total == expect.counted.len();
             let ok_failed = match expect.failed {
                 None => failed.is_empty(),
                 Some(text) => failed.len() == 1 && failed[0].as_str().unwrap().contains(text),
@@ -505,7 +504,8 @@ fn bound_enum_suppliers_check_the_captured_class_only_when_invoked() {
                     "{r}"
                 );
             } else {
-                assert_eq!(r["verdict"], "ran-clean", "{name}: {r}");
+                let (outside, total) = counted_outside_the_bootstrap(&r);
+                assert!(outside.is_empty() && total == 0, "{name}: {r}");
                 assert!(failed.is_empty() && refusals.is_empty(), "{r}");
             }
         }
@@ -650,6 +650,7 @@ fn extension_queries_only_refuse_changed_answers() {
             let refusals = r["bridge_refusals"].as_array().unwrap();
             let failed = r["failed"].as_array().unwrap();
             let expected = reason.filter(|_| tweaked);
+            let (outside, total) = counted_outside_the_bootstrap(&r);
             let ok = match expected {
                 Some(text) => {
                     r["verdict"] == "refused"
@@ -657,14 +658,10 @@ fn extension_queries_only_refuse_changed_answers() {
                         && refusals.len() == 1
                         && refusals[0].as_str().unwrap().contains(text)
                 }
-                None => r["verdict"] == "ran-clean" && failed.is_empty() && refusals.is_empty(),
+                None => failed.is_empty() && refusals.is_empty(),
             };
-            if !ok
-                || r["booted"] != true
-                || r["unknown_host_call_count"] != 0
-                || !counts(&r).is_empty()
-            {
-                wrong.push(format!("{name} tweaked={tweaked} expected={expected:?} verdict={} count={} refusals={refusals:?} failed={failed:?}",r["verdict"],r["unknown_host_call_count"]));
+            if !ok || r["booted"] != true || total != 0 || !outside.is_empty() {
+                wrong.push(format!("{name} tweaked={tweaked} expected={expected:?} verdict={} count={total} refusals={refusals:?} failed={failed:?}",r["verdict"]));
             }
         }
     }
@@ -808,6 +805,7 @@ fn inherited_tweaker_members() {
             let expected = if tweaked { inherited } else { "clean" };
             let failures = r["failed"].as_array().unwrap();
             let refusals = r["bridge_refusals"].as_array().unwrap();
+            let (outside, total) = counted_outside_the_bootstrap(&r);
             let ok = match expected {
                 "count" | "implementation" | "override" | "mod_default" => {
                     let key = match expected {
@@ -820,10 +818,7 @@ fn inherited_tweaker_members() {
                             "game/Item#andThen(Ljava/util/function/Function;)Ljava/util/function/Function;"
                         }
                     };
-                    counts(&r) == [key]
-                        && r["unknown_host_call_count"] == 1
-                        && failures.is_empty()
-                        && refusals.is_empty()
+                    outside == [key] && total == 1 && failures.is_empty() && refusals.is_empty()
                 }
                 "refuse" => {
                     r["verdict"] == "refused"
@@ -833,16 +828,10 @@ fn inherited_tweaker_members() {
                             .as_str()
                             .unwrap()
                             .contains("class tweaker extend-enum game/Mode")
-                        && r["unknown_host_call_count"] == 0
-                        && counts(&r).is_empty()
+                        && total == 0
+                        && outside.is_empty()
                 }
-                _ => {
-                    r["verdict"] == "ran-clean"
-                        && failures.is_empty()
-                        && refusals.is_empty()
-                        && r["unknown_host_call_count"] == 0
-                        && counts(&r).is_empty()
-                }
+                _ => failures.is_empty() && refusals.is_empty() && total == 0 && outside.is_empty(),
             };
             eprintln!(
                 "{name} tweaked={tweaked} expected={expected} verdict={} counts={:?} failed={failures:?} refusals={refusals:?}",
@@ -939,8 +928,10 @@ fn an_already_open_surface_needs_no_tweaker_counts() {
         Some(fixture().join("mod.classtweaker")),
     );
     let report = run_report(command_with_cp(s, &jar, "opened:runtime:shims/shims.jar"));
-    assert_eq!(report["verdict"], "ran-clean", "{report}");
-    assert_eq!(report["unknown_host_call_count"], 0);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["bridge_refusals"], serde_json::json!([]), "{report}");
+    let (outside, total) = counted_outside_the_bootstrap(&report);
+    assert!(outside.is_empty() && total == 0, "{report}");
 }
 
 #[test]
@@ -953,7 +944,10 @@ fn an_overload_does_not_observe_enum_extension() {
         Some(fixture().join("mod.classtweaker")),
     );
     let report = run_report(command_with_cp(s, &jar, "game:runtime:shims/shims.jar"));
-    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(report["bridge_refusals"], serde_json::json!([]), "{report}");
+    let (outside, total) = counted_outside_the_bootstrap(&report);
+    assert!(outside.is_empty() && total == 0, "{report}");
 }
 
 #[test]
@@ -967,7 +961,8 @@ fn catching_the_injection_refusal_still_affects_the_verdict() {
     );
     let report = hotspot(s, &jar);
     assert_eq!(report["booted"], true);
-    assert_eq!(report["unknown_host_call_count"], 0);
+    let (outside, total) = counted_outside_the_bootstrap(&report);
+    assert!(outside.is_empty() && total == 0, "{report}");
     assert_eq!(
         report["bridge_refusals"].as_array().unwrap().len(),
         1,
@@ -1346,6 +1341,29 @@ fn counts(report: &Value) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// `counts` and their total without what `inject-interface` / `extend-enum` add to classes of
+/// unknown bootstrap place (docs/hotspot/mixin.md, "Mods' code inside the game's bootstrap").
+fn counted_outside_the_bootstrap(report: &Value) -> (Vec<String>, usize) {
+    let members: Vec<&str> = report["bootstrap_callbacks"]["callbacks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["target"].as_str())
+        .collect();
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for row in report["unknown_host_calls"].as_array().unwrap() {
+        let key = row[0].as_str().unwrap();
+        if members.contains(&key) {
+            continue;
+        }
+        out.push(key.to_owned());
+        total += row[1].as_u64().unwrap() as usize;
+    }
+    out.sort();
+    (out, total)
 }
 
 fn write(path: &Path, text: &str) -> PathBuf {
