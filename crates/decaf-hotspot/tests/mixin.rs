@@ -24850,6 +24850,11 @@ public class B2V6 {
             new Class<?>[]{ Runnable.class },
             (p, m, a) -> null);
         r.run();
+        Runnable p = (Runnable) Proxy.newProxyInstance(
+            org.objectweb.asm.Opcodes.class.getClassLoader(),
+            new Class<?>[]{ Runnable.class },
+            (pr, m, a) -> null);
+        p.run();
     }
     public static void read() { if (ran) sum += 10; }
 }"#,

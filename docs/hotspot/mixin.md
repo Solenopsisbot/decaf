@@ -1413,26 +1413,32 @@ Five fail-closed rules determine when `exact_returns` ends (with no dependence o
      null `CodeSource`, or named dynamic module `jdk.MHProxy*` + `Class.isHidden` — never matched
      by name on `--cp`);
    - **Verified proven-inert** (parent loader, on the short list, AND verified by `CodeSource` /
-     pinned jar SHA-256 / exact marker shape): `decaf/rt/*` and `MixinServiceKnot`, pinned ASM
-     9.10.1 (`org/objectweb/asm/*`), pinned Sponge Mixin (`org/spongepowered/*`), pinned MixinExtras
-     (`com/llamalad7/mixinextras/*`), the three property-free Log4j API types (`Level`,
-     `spi/StandardLevel`, `util/Strings` from pinned `log4j-api-2.26.0.jar`), and Fabric Loader
-     public API markers or modelled `net/fabricmc/api/*` / `net/fabricmc/loader/api/*` shims in
-     `facts.txt` (excluding `net/fabricmc/loader/impl/*`).
+     pinned jar SHA-256 / registered shim source + strict marker/enum shape): `decaf/rt/*` and
+     `MixinServiceKnot`, pinned ASM 9.10.1 (`org/objectweb/asm/*`), pinned Sponge Mixin
+     (`org/spongepowered/*`), pinned MixinExtras (`com/llamalad7/mixinextras/*`), the three
+     `javap`-audited Log4j API types (`Level`, `spi/StandardLevel`, `util/Strings` from pinned
+     `log4j-api-2.26.0.jar`), and Fabric Loader public API markers or modelled `net/fabricmc/api/*`
+     / `net/fabricmc/loader/api/*` shims in `facts.txt` (excluding `net/fabricmc/loader/impl/*`,
+     verified from pinned `fabric-loader-0.20.1.jar`, Decaf's registered shim source, or
+     `RUNTIME_LOCATION`, plus strict single-method interface / final two-constant enum shape).
    Anything else — including game shims, Fabric API, `org/apache/logging/log4j/core/*` and other
    property-reading Log4j types (whose static field reads also count), real parent libraries, and
    classes from unknown jars on `--cp` — ends `exact_returns`, even with zero Mixin configs.
    Internal parent loads by logging setup and Sponge Mixin during `open` (`is_open_internal_parent`,
    excluding `com/google/common/io/` and `com/google/common/util/concurrent/`) are permitted strictly
-   while `PLUGIN_WINDOW_DEPTH == 0`, verified against pinned jar digests, snapshotted for
-   initialization at `finish_open_watch` (so post-`open` `<clinit>` marks the run), and blocked on
-   any mod or plugin access via `RealLoads.checkParentClass`. A process-wide taint latch prevents a
-   later run in the same JVM from starting clean after an `Outside` class loaded.
+   while `PLUGIN_WINDOW_DEPTH == 0`, verified against pinned jar digests and allowed package
+   prefixes, snapshotted for initialization at `finish_open_watch` (so post-`open` `<clinit>` marks
+   the run), and blocked on any mod or plugin access via `FabricClassLoader.lookUp`,
+   `RealLoads.checkParentResult` at `Boundary.Site.publicCallSite()`, and `Rewrite`'s post-call
+   `RealLoads.checkParent*` checks on `Action.PASS` class-carrying JDK/library calls. A process-wide
+   taint latch prevents a later run in the same JVM from starting clean after an `Outside` class
+   loaded.
 2. **Parent library targets and absent server classpath lookups:** when a selected Mixin (or a class
    tweaker's `inject-interface` / `extend-enum`) targets any parent-loaded non-shim library class
    that Knot transforms (decided by `PlatformClassLoader.getResource`, not `jdk.`/`javax.`/`sun.`
    prefixes), or any absent target provided by the declared 26.3 server classpath
-   (`data/server-26.3-classpath.txt`, derived from the 48 declared jars and SHA-256 digests in
+   (`data/server-26.3-classpath.txt`, generated and verified by
+   `tools/generate_server_classpath.py --check` from the 48 declared jars and SHA-256 digests in
    `data/fabric-api-preinit-26.3.txt`), `exact_returns` ends at entrypoint 0 (`Sign::Library`). Any
    caught or uncaught `ClassNotFoundException` for a class provided by a declared 26.3 server jar
    absent from `--cp` likewise counts and ends `exact_returns`.

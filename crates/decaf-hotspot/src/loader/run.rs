@@ -841,12 +841,21 @@ pub(crate) fn run<'vm>(
                             members.count_outside(env)?;
                         }
                     }
-                } else if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
-                    && let Some((from, why)) = &mut used_from
-                    && watch_ep < *from
-                {
-                    *from = watch_ep;
-                    *why = watch_why;
+                } else {
+                    if let Some((from, _)) = &used_from
+                        && *from > 0
+                        && game_init_trace::has_pending_proxy_checks()
+                        && let Some(facts) = bridge::active_facts()
+                    {
+                        let _ = game_init_trace::exact_class_outside(env, &facts);
+                    }
+                    if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
+                        && let Some((from, why)) = &mut used_from
+                        && watch_ep < *from
+                    {
+                        *from = watch_ep;
+                        *why = watch_why;
+                    }
                 }
             }
         }
@@ -913,6 +922,13 @@ pub(crate) fn run<'vm>(
                     members.select_again(env, true)?;
                     members.count_outside(env)?;
                 }
+            }
+            if let Some((from, _)) = &used_from
+                && *from > 0
+                && game_init_trace::has_pending_proxy_checks()
+                && let Some(facts) = bridge::active_facts()
+            {
+                let _ = game_init_trace::exact_class_outside(env, &facts);
             }
             if let Some((watch_ep, watch_why)) = game_init_trace::first_outside_event()
                 && let Some((from, why)) = &mut used_from

@@ -647,13 +647,16 @@ loaded or initialized during the launch (observed via JVMTI `ClassLoad` events a
    with `Class.isHidden` — never matched by class name on `--cp`);
 4. **Verified proven-inert** (defined by `ClassLoader.getSystemClassLoader()`, on the short list in
    `game_init_trace::is_proven_inert`, AND verified live by `RealLoads.isVerifiedInertClass` against
-   `Driver.class`'s `CodeSource`, pinned jar SHA-256 digests, or exact marker shape): Decaf's own
-   runtime (`decaf/rt/*` and `MixinServiceKnot`), pinned ASM 9.10.1 (`org/objectweb/asm/*`), pinned
-   Sponge Mixin (`org/spongepowered/*`), pinned MixinExtras (`com/llamalad7/mixinextras/*`), the
-   three property-free Log4j API types (`org/apache/logging/log4j/Level`, `spi/StandardLevel`,
-   `util/Strings` from pinned `log4j-api-2.26.0.jar`), and Fabric Loader's entrypoint/environment
-   markers or modelled public API shims (`net/fabricmc/api/*`, `net/fabricmc/loader/api/*` in
-   `facts.txt`, excluding `net/fabricmc/loader/impl/*`).
+   `Driver.class`'s `CodeSource`, pinned jar SHA-256 digests, or Decaf's registered shim source plus
+   strict marker/enum shape): Decaf's own runtime (`decaf/rt/*` and `MixinServiceKnot`), pinned ASM
+   9.10.1 (`org/objectweb/asm/*`), pinned Sponge Mixin (`org/spongepowered/*`), pinned MixinExtras
+   (`com/llamalad7/mixinextras/*`), the three `javap`-audited Log4j API types
+   (`org/apache/logging/log4j/Level`, `spi/StandardLevel`, `util/Strings` from pinned
+   `log4j-api-2.26.0.jar`), and Fabric Loader's entrypoint/environment markers or modelled public
+   API shims (`net/fabricmc/api/*`, `net/fabricmc/loader/api/*` in `facts.txt`, excluding
+   `net/fabricmc/loader/impl/*`, verified from pinned `fabric-loader-0.20.1.jar`, Decaf's registered
+   shim source `META-INF/decaf/shims/<digest>`, or `RUNTIME_LOCATION`, with exact marker interface
+   method shape and final two-constant `EnvType` shape as additional conditions).
 
 Anything else — including game shims, Fabric API, `org/apache/logging/log4j/core/*` and other
 property-reading Log4j classes (whose static field reads also count), real parent libraries such as
@@ -661,15 +664,23 @@ property-reading Log4j classes (whose static field reads also count), real paren
 `exact_returns` even when the launch has zero Mixin configs. Internal parent loads by logging setup
 and Sponge Mixin during `open` (`is_open_internal_parent`, excluding `com/google/common/io/` and
 `com/google/common/util/concurrent/`) are permitted strictly while `PLUGIN_WINDOW_DEPTH == 0`,
-verified against pinned jar SHA-256s, snapshotted for initialization at `finish_open_watch` (so
-post-`open` `<clinit>` marks the run), and blocked on any mod or Mixin-plugin access via
-`FabricClassLoader.lookUp` / `RealLoads.checkParentClass`. A process-wide latch carries any
-`Outside` load into subsequent runs in the same JVM.
+verified against pinned jar SHA-256s and allowed package prefixes, snapshotted for initialization at
+`finish_open_watch` (so post-`open` `<clinit>` marks the run), and blocked on any mod or
+Mixin-plugin access via `FabricClassLoader.lookUp`, `RealLoads.checkParentResult` at the single
+`Boundary.Site.publicCallSite()` exit point (all `GUARD`/`MODEL`/`SELECT`/`COUNT` calls), and
+`Rewrite`'s post-call `RealLoads.checkParent*` hooks on `Action.PASS` JDK/library calls returning
+class-carrying descriptors (`Class`, `Class[]`, `MethodType`, `MethodHandle`, `VarHandle`,
+`java.lang.reflect.*`, `Annotation`, `java.lang.constant.*`, `Enum`, `Object`, and watched
+`Optional`/`Collection`/`Map`/`Stream` returns, failing closed on uninspectable containers/streams).
+VM no-call resolution routes (`ldc` class/array/`MethodType`, `invokedynamic` static args, verifier
+descriptors, `catch` types, lazy generics, lazy annotations) resolve through `FabricClassLoader.lookUp`
+or return through the guarded/passed reflection hooks. A process-wide latch carries any `Outside`
+load into subsequent runs in the same JVM.
 
 Absent-class lookups (`ClassNotFoundException`) and unwoven Mixin targets are checked against the
-digest-verified 26.3 server classpath index (`data/server-26.3-classpath.txt`, derived from the 48
-declared jars and SHA-256 digests in `data/fabric-api-preinit-26.3.txt`, minus jars whose SHA-256
-is present on `--cp`): a miss for any class the real server's classpath would provide counts and
+digest-verified 26.3 server classpath index (`data/server-26.3-classpath.txt`, generated and checked
+by `tools/generate_server_classpath.py --check` from the 48 declared jars and SHA-256 digests in
+`data/fabric-api-preinit-26.3.txt`, minus jars whose SHA-256 is present on `--cp`): a miss for any class the real server's classpath would provide counts and
 ends `exact_returns`. The marks also start at entrypoint 0 if a selected Mixin or class tweaker
 targets a parent library class (with JDK exclusion decided by `PlatformClassLoader.getResource`,
 not package name), or at the entrypoint that calls `Mixins.addConfiguration` / `addConfigurations`.

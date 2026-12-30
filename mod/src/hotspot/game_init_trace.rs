@@ -760,17 +760,18 @@ pub(crate) fn is_proven_inert(name: &str, facts: Option<&Facts>) -> bool {
         return true;
     }
     // 2-4. Knot-excluded Mixin framework on the parent loader (code-source-verified against
-    //      pinned ASM 9.10.1 / sponge-mixin 0.17.0+mixin.0.8.7 / MixinExtras 0.5.4 jars).
+    //      pinned ASM 9.10.1 / sponge-mixin 0.17.5+mixin.0.8.7 / MixinExtras 0.5.5 jars).
     if name.starts_with("org/objectweb/asm/")
         || name.starts_with("org/spongepowered/")
         || name.starts_with("com/llamalad7/mixinextras/")
     {
         return true;
     }
-    // 5. Three `javap`-verified pure constant/utility classes from pinned `log4j-api-2.26.0.jar`
-    //    whose `<clinit>` reads zero host system properties, environment variables, files, or
-    //    threads (B4: all of `log4j/core/*`, `log4j/util/Constants`, `PropertiesUtil`,
-    //    `StackLocator`, `status/*`, `spi/*` except `StandardLevel` are excluded).
+    // 5. Three `javap`-verified constant/utility classes from pinned `log4j-api-2.26.0.jar`
+    //    (Level and StandardLevel read zero host properties; Strings.<clinit> calls
+    //    System.lineSeparator(), matching SystemProperties' intrinsic snapshot; B4 excludes
+    //    all of `log4j/core/*`, `log4j/util/Constants`, `PropertiesUtil`, `StackLocator`,
+    //    `status/*`, and `spi/*` except `StandardLevel`).
     if matches!(
         name,
         "org/apache/logging/log4j/Level"
@@ -950,9 +951,14 @@ impl ExactClassWatch {
     }
 
     fn record_outside(&mut self, reason: String, ep: usize) {
-        self.first_outside.get_or_insert_with(|| reason.clone());
-        let earliest = self.first_outside_ep.map_or(ep, |prev| prev.min(ep));
-        self.first_outside_ep = Some(earliest);
+        let earlier = self.first_outside_ep.is_none_or(|prev| ep < prev);
+        if earlier {
+            self.first_outside = Some(reason.clone());
+            self.first_outside_ep = Some(ep);
+        } else {
+            self.first_outside.get_or_insert_with(|| reason.clone());
+        }
+        let earliest = self.first_outside_ep.unwrap_or(ep);
         self.jvm_tainted_by_prior_run.get_or_insert(reason);
         if earliest == 0 {
             WATCH_DONE.store(true, Ordering::Release);
@@ -967,6 +973,11 @@ fn watch() -> MutexGuard<'static, ExactClassWatch> {
         .get_or_init(|| Mutex::new(ExactClassWatch::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether JVMTI `ClassLoad` queued any proxy-named candidates not yet verified live (NB1).
+pub(crate) fn has_pending_proxy_checks() -> bool {
+    !watch().pending_proxy_checks.is_empty()
 }
 
 /// Earliest entrypoint index and reason recorded by JVMTI `ClassLoad` / proxy verification (B1).
