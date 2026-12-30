@@ -97,6 +97,8 @@ public final class Rewriter {
     static final AtomicLong nanos = new AtomicLong();
     /** World methods whose code is not the game's own, by key. */
     static final Set<String> woven = ConcurrentHashMap.newKeySet();
+    /** Marked game classes with a constructor that is not the game's own code. */
+    static final Set<String> wovenInits = ConcurrentHashMap.newKeySet();
     static final Set<String> hiddenSeen = ConcurrentHashMap.newKeySet();
 
     private Rewriter() {}
@@ -152,6 +154,7 @@ public final class Rewriter {
         m.put("world methods that ask the host", methods.get());
         m.put("of these changed by Mixin", wovenMethods.get());
         m.put("of these added by Mixin", addedMethods.get());
+        m.put("classes with a constructor changed by Mixin", (long) wovenInits.size());
         m.put("bytes in", bytesIn.get());
         m.put("bytes out", bytesOut.get());
         m.put("transform ms", nanos.get() / 1_000_000);
@@ -162,6 +165,11 @@ public final class Rewriter {
 
     public static Set<String> woven() {
         return Set.copyOf(woven);
+    }
+
+    /** Marked game classes whose constructors do work a Mixin put there. */
+    public static Set<String> wovenConstructors() {
+        return Set.copyOf(wovenInits);
     }
 
     static byte[] hidden(byte[] b) {
@@ -368,7 +376,7 @@ public final class Rewriter {
         byte[] run() {
             ClassModel m = CF.parse(bytes);
             handles(m);
-            if (asks) original = original();
+            if (asks || type != null && selfMarked) original = original();
             byte[] out = CF.transformClass(m, (cb, e) -> {
                 if (e instanceof MethodModel mm && mm.code().isPresent()) {
                     cb.transformMethod(mm, (mb, me) -> {
@@ -488,6 +496,10 @@ public final class Rewriter {
                     c.aload(0).getstatic(GUARD, "epoch", ConstantDescs.CD_int)
                         .putfield(self, Guard.MARK, ConstantDescs.CD_int);
                     changed = true;
+                }
+                if (init && original != null
+                    && !shape((CodeModel) code).equals(original.get("<init>" + method.methodType().stringValue()))) {
+                    wovenInits.add(name);
                 }
                 if (asks && !isStatic && !init && !methodName.startsWith("lambda$")) ask(c);
             }

@@ -37,6 +37,7 @@ final class Trials {
     /** The host answers a level's next entity id itself. The bridge has no such route today. */
     private static boolean givesIds;
     private static int ids = 1 << 30;
+    private static final java.util.Set<String> owed = new java.util.TreeSet<>();
 
     /** What a host does when a mod hands it an object to keep. */
     private static void adopt(Object o) {
@@ -71,6 +72,13 @@ final class Trials {
             if (v == RUN) v = routed(self, method.substring(method.indexOf('#') + 1, method.indexOf(')') + 1));
             ask((woven ? "call (woven) " : "call ") + method + (v == RUN ? " body" : " ROUTED"));
             return v;
+        }
+
+        /** Not true of any host yet: it is written down, so that a trace shows what is owed. */
+        @Override public boolean weaves(String method) {
+            if (!method.endsWith("#<init>")) return false;
+            if (owed.add(method)) out("owed: what Mixins do in " + method);
+            return true;
         }
 
         @Override public boolean borrows(Object self, String member, Object given) {

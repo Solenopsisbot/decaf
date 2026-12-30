@@ -127,13 +127,21 @@ public final class Guard {
     /**
      * An object of the real class {@code c} that stands for the host's {@code handle}. No
      * constructor runs and every field is asked for. A class without a mark is refused: nothing
-     * could tell its fields from real ones.
+     * could tell its fields from real ones. So is a class whose constructor a Mixin changed,
+     * unless {@link Host#weaves} says for {@code Class#<init>} that the host did that work: here
+     * it never runs, and no later access would show that it is missing.
      */
     public static Object allocate(Class<?> c, int handle) throws InstantiationException {
         if (epoch != REAL) throw new IllegalStateException("not stopped");
         if (handle <= REAL) throw new IllegalArgumentException("handle " + handle);
         long at = markOffset(c);
         if (at < 0) throw count("allocate " + c.getName() + ": its fields are not checked", null);
+        for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+            String n = k.getName().replace('.', '/');
+            if (Rewriter.wovenInits.contains(n) && !host.weaves(n + "#<init>")) {
+                throw count("allocate " + c.getName() + ": Mixins changed the constructor of " + k.getName(), null);
+            }
+        }
         Object o = U.allocateInstance(c);
         U.putInt(o, at, handle);
         return o;

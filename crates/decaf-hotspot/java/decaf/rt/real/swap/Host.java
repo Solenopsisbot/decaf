@@ -55,7 +55,11 @@ public interface Host {
      */
     Object call(Object self, int handle, String method, boolean woven, Object[] args);
 
-    /** Whether the host's answer to a woven method includes what the Mixins do. */
+    /**
+     * Whether the host's answer to a woven method includes what the Mixins do. Asked with {@code
+     * Class#<init>} before an object is {@link Guard#allocate allocated} whose constructor a
+     * Mixin changed.
+     */
     default boolean weaves(String method) {
         return false;
     }

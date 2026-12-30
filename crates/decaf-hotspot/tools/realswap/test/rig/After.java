@@ -209,6 +209,12 @@ public final class After {
         ANSWERS.clear();
         // A class whose fields nobody checks cannot stand for the host.
         check(of(() -> Guard.allocate(Stone.class, 9)) == THREW, "allocating an unchecked class");
+        for (Class<?> w : new Class<?>[] {g.Loom.class, g.Loom.Big.class}) {
+            check(of(() -> Guard.allocate(w, 11)) == THREW, "allocating past a constructor a Mixin changed: " + w);
+            weaves = true;
+            check(of(() -> Guard.allocate(w, 11)) instanceof g.Loom, "unless the host did that work");
+            weaves = false;
+        }
         check(of(() -> ((Store) Guard.allocate(Store.class, 10)).limit) == THREW, "a state class, final field");
     }
 
