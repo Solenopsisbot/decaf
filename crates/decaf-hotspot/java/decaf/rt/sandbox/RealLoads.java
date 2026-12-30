@@ -100,6 +100,13 @@ public final class RealLoads {
                 || underModLoader(requested, mods)) {
             return false;
         }
+        // Without a proven side, Decaf does not know whether the application loader is a server's
+        // or a client's; a mod's own ClassLoader subclass is still checked, while direct lookups
+        // through the parent loader are left to RealLoads.named.
+        if (requested == Boundary.class.getClassLoader()
+                && mods.referenceSide() == decaf.rt.ModClassLoader.ReferenceSide.UNKNOWN) {
+            return false;
+        }
         Class<?> element = DecafNames.element(answer);
         if (element.isPrimitive() || element.getClassLoader() != Boundary.class.getClassLoader()) {
             return false;
