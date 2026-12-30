@@ -43,6 +43,11 @@ const PARENT_FIRST: &[&str] = &[
 /// the real launch has on the launcher's class path beside Loader and ASM.
 const MIXIN_SHA256: &str = "03f0065023bfc3045d71bfb99872451d9ad5a0800a5a0dac34ab8c7d5c134f5d";
 
+/// A modular jar's descriptor, at its root. It names no class that is ever defined, the JVM does
+/// not read it of a class path jar, and nearly every modular jar has one, so two holders of it
+/// refuse nothing.
+const MODULE_DESCRIPTOR: &str = "module-info.class";
+
 /// The entries `McLibrary.LOGGING` names, one row per constant (Loader 0.20.1's bytecode).
 /// `MinecraftGameProvider` adds the first jar holding one of a row to Knot before any mod.
 const BEFORE_MODS: &[&[&str]] = &[
@@ -292,7 +297,10 @@ pub fn refuse_shadowed_mods(
                 if parent_first(class) {
                     classes.entry(class.to_owned()).or_insert(path);
                 }
-            } else if !name.ends_with('/') && !name.starts_with("META-INF/") {
+            } else if !name.ends_with('/')
+                && !name.starts_with("META-INF/")
+                && name != MODULE_DESCRIPTOR
+            {
                 files.entry(name).or_insert(path);
             }
         }

@@ -461,7 +461,8 @@ jar or folder of the class path holds too, unless:
 
 The same holds for a file outside `META-INF` that is not a class, in a jar that is not Loader, ASM
 or Mixin and has no `fabric.mod.json`: the library would read the mod's copy. `META-INF` is left
-out because every jar has it.
+out because every jar has it, and so is a modular jar's `module-info.class`: a library that looked
+its own descriptor up by name would read the mod's in real Fabric and is not caught.
 
 ### What the launch is known to lack
 
