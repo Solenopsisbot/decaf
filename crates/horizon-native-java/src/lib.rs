@@ -29,7 +29,6 @@ pub(crate) fn take_test_stdout() -> String {
 
 mod annotation_proxy;
 mod annotation_values;
-mod apply_code;
 mod array_alias;
 mod array_copy;
 mod array_data;
@@ -345,7 +344,6 @@ pub use live_menu::{
 };
 mod method_handles;
 mod mixin_class_loading;
-pub use apply_code::ApplyCode;
 pub use array_alias::{ArrayAccessor, PackScan};
 pub use game_mixin_gate::{
     CAPTURED_GAME_VERSION, GameMixins, SelectedMixin, SelectedRow, Selection,

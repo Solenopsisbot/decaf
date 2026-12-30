@@ -1632,6 +1632,16 @@ public class ModClassLoader extends URLClassLoader {
         return fullFields != null ? fullFields.isShim(name) : shims.containsKey(name);
     }
 
+    /** {@link decaf.rt.mixin.Weaving#lateApplicationCode}, where Mixin runs. */
+    public boolean lateApplicationCode() {
+        return false;
+    }
+
+    /** Whether this loader is known to serve a client's launch. */
+    public boolean client() {
+        return false;
+    }
+
     /** A Class query learns its target at execution time. Use the calling mod's own index. */
     public final String missingInjection(String iface) {
         return tweaks.missingInjection(iface);

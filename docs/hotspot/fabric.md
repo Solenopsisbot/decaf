@@ -331,7 +331,9 @@ report only. The hold below asks the JVM itself and needs no flag.
 
 The bootstrap pass's two effects on the files (its counted handlers make the root unknown, and so may
 the listeners of what it registered) wait until the game may have been used, because real Fabric runs
-those handlers when their game class is initialized. The conditions and the proof are the module
+those handlers when their game class is initialized. The mods' own code that Mixin runs when it
+applies Mixins to a game class waits with them, and makes the root unknown at the first load of one
+(`docs/hotspot/mixin.md`, "Mods' code that runs as Mixins are applied"). The conditions and the proof are the module
 documentation of `crates/decaf-hotspot/src/bridge/bootstrap_hold.rs`. They end at the first sign of a
 use, at a failed entrypoint, or at the end of `preLaunch`. Every report has `fabric_bootstrap_hold`:
 
@@ -341,10 +343,7 @@ use, at a failed entrypoint, or at the end of `preLaunch`. Every report has `fab
 | `not_held` | Why they did not |
 | `released_by` | The first use found, or the end of `preLaunch` |
 | `counted_before_release` | Calls counted while the loader was open and the effects waited. Each is one whose skipped code cannot use the game, except the one that released them |
-| `mixin_application.folders_unknown` | Folders in the game directory that mod code run while Mixins are applied may change. They are unknown from selection on |
-| `mixin_application.open_files_unknown` | Files a mod still had open for writing after selection, unknown from then on |
-| `mixin_application.reflection_not_followed` | Methods of that code that call by reflection. What they call is not known, so with one of them nothing waits |
-| `mixin_application.callables_not_followed` | Methods of that code that take or call a callable other code may have made, such as a stored `Runnable`. The same holds |
+| `application_code` | The mods' code that Mixin runs when it applies Mixins to a game class, one member for each type. While there is any, a load of a game class counts as a use. Null when it is not known, which counts as some |
 
 The embedded client path still applies both effects right after selection.
 

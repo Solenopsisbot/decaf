@@ -21341,9 +21341,83 @@ public class Main {
     }
 }
 
+/// The hooks of a plugin run for a mod class, in the sandbox: a file `postApply` writes is there
+/// when the class is used, and nothing is left to count.
+#[test]
+fn a_file_a_plugin_writes_as_a_mod_class_is_woven_is_in_the_file_model() {
+    let work = work("hook-writes-file");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let writes = plugin("", "return true;").replace(
+        "void postApply(String t, ClassNode n, String m, IMixinInfo i) {",
+        r#"void postApply(String t, ClassNode n, String m, IMixinInfo i) {
+        try { java.nio.file.Files.writeString(java.nio.file.Path.of("config/hook.toml"), m); }
+        catch (java.io.IOException failed) { throw new AssertionError(failed); }
+    "#,
+    );
+    assert!(writes.contains("hook.toml"));
+    rt.compile(&[
+        ("demo/Plug.java", &writes),
+        (
+            "demo/Target.java",
+            "package demo; public class Target { public static int value() { return 1; } }",
+        ),
+        (
+            "demo/mixin/TargetMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(demo.Target.class)
+public class TargetMixin {
+    @Inject(method = "value", at = @At("HEAD"), cancellable = true, remap = false)
+    private static void two(CallbackInfoReturnable<Integer> ci) { ci.setReturnValue(2); }
+}"#,
+        ),
+        (
+            "demo/Main.java",
+            r#"package demo;
+import java.nio.file.*;
+public class Main {
+    public static void run() throws Exception {
+        Path hook = Path.of("config/hook.toml");
+        if (Files.exists(hook)) throw new AssertionError("too early");
+        if (Target.value() != 2) throw new AssertionError("not woven");
+        if (!Files.readString(hook).equals("demo.mixin.TargetMixin")) throw new AssertionError("no file");
+    }
+}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "hook.jar",
+        json!({"schemaVersion":1,"id":"hook","version":"1","mixins":["hook.mixins.json"],
+               "entrypoints":{"main":["demo.Main::run"]}}),
+        &["demo/Main", "demo/Plug", "demo/Target", "demo/mixin/TargetMixin"],
+        vec![(
+            "hook.mixins.json",
+            br#"{"required":true,"package":"demo.mixin","plugin":"demo.Plug","mixins":["TargetMixin"]}"#.to_vec(),
+        )],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let report = rt.run(&rt.work, &[&jar], "main", &parent, "");
+    assert_eq!(
+        report["entrypoint_results"][0]["returned"], true,
+        "{report}"
+    );
+    assert_eq!(
+        report["fabric_bootstrap_hold"]["application_code"],
+        json!([]),
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_call_count"], 0, "{report}");
+}
+
 /// A game class only loaded has run nothing: the write before its initializer is answered, the one
-/// after it is counted under the bootstrap pass's mark (`bridge/bootstrap_hold.rs`). A Mixin's
-/// `postApply` that writes a file runs at the load in real Fabric, so then neither is answered.
+/// after it is counted under the bootstrap pass's mark (`bridge/bootstrap_hold.rs`). A plugin's
+/// `postApply` runs at the load in real Fabric, whatever it does, so then neither is answered.
+/// The same holds from any other point on where the real launch runs code that this one cannot.
 /// `fabric_game_initialization` places the initializer between the two and changes nothing.
 #[test]
 fn the_epoch_ladder_places_a_silent_game_initializer_between_two_writes() {
@@ -21402,6 +21476,26 @@ public class Boot {
     }
 }"#,
             ),
+            // Mixin finds an injection point by its class, and exports a class when a Mixin asks.
+            (
+                "demo/mixin/Pointed.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(targets = "net.minecraft.world.Difficulty")
+public class Pointed {
+    @Inject(method = "<clinit>", at = @At("demo.Point"), remap = false)
+    private static void at(CallbackInfo ci) {}
+}"#,
+            ),
+            (
+                "demo/mixin/Exported.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.*;
+@Debug(export = true) @Mixin(targets = "net.minecraft.world.Difficulty")
+public class Exported {}"#,
+            ),
             (
                 "demo/Main.java",
                 r#"package demo;
@@ -21424,17 +21518,63 @@ public class Main {
         if (net.minecraft.world.Difficulty.EASY == null) throw new AssertionError();
         open("after.toml");
     }
+    // Each has one write before and one after what it does.
+    public static void parent() throws Exception {
+        open("before.toml");
+        Class.forName("net.minecraft.world.Difficulty", false,
+                net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
+        open("after.toml");
+    }
+    public static void library() {
+        open("before.toml");
+        try { Class.forName("oshi.SystemInfo"); throw new AssertionError(); }
+        catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    public static void unknown() {
+        open("before.toml");
+        try { Class.forName("some.other.Library"); throw new AssertionError(); }
+        catch (ClassNotFoundException expected) {}
+        open("after.toml");
+    }
+    // Mixin gets code to run only now, from an entrypoint.
+    public static void late() {
+        open("before.toml");
+        org.spongepowered.asm.mixin.Mixins.registerErrorHandlerClass("demo.Late");
+        open("between.toml");
+        if (net.minecraft.world.Difficulty.class == null) throw new AssertionError();
+        open("after.toml");
+    }
+    public static void look() {
+        open("before.toml");
+        try { Main.class.getClassLoader().getClass().getDeclaredField("delegate"); throw new AssertionError(); }
+        catch (NoSuchFieldException expected) {}
+        open("after.toml");
+    }
+    public static void reflected() throws Exception {
+        var fields = Class.class.getMethod("getDeclaredFields");
+        open("before.toml");
+        fields.invoke(Main.class.getClassLoader().getClass());
+        open("after.toml");
+    }
 }"#,
             ),
         ],
         std::slice::from_ref(&rt.classes),
     );
-    let jar = |name: &str, plugin: &str| {
+    let entry = |name: &str, plugin: &str, method: &str| {
         rt.jar(
             name,
             json!({"schemaVersion":1,"id":"status","version":"1","mixins":["boot.mixins.json"],
-                   "entrypoints":{"preLaunch":["demo.Main::run"]}}),
-            &["demo/Main", "demo/Plug", "demo/Stored", "demo/mixin/Boot"],
+                   "entrypoints":{"preLaunch":[format!("demo.Main::{method}")]}}),
+            &[
+                "demo/Main",
+                "demo/Plug",
+                "demo/Stored",
+                "demo/mixin/Boot",
+                "demo/mixin/Pointed",
+                "demo/mixin/Exported",
+            ],
             vec![(
                 "boot.mixins.json",
                 format!(r#"{{"required":true,"package":"demo.mixin",{plugin}"mixins":["Boot"]}}"#)
@@ -21442,6 +21582,7 @@ public class Main {
             )],
         )
     };
+    let jar = |name: &str, plugin: &str| entry(name, plugin, "run");
     let (jar, hooked, stored) = (
         jar("status.jar", ""),
         jar("hooked.jar", r#""plugin":"demo.Plug","#),
@@ -21480,13 +21621,78 @@ public class Main {
         (&stored, "demo/Stored#postApply"),
     ] {
         let hooked = launch(jar, &["--fabric-epoch-ladder"]);
-        let why = hooked["fabric_bootstrap_hold"]["not_held"].as_str();
-        assert!(why.is_some_and(|why| why.contains(hook)), "{hooked}");
+        let hold = &hooked["fabric_bootstrap_hold"];
+        assert_eq!(hold["held"], true, "{hooked}");
+        assert_eq!(
+            hold["released_by"], "a load of net/minecraft/world/Difficulty",
+            "{hooked}"
+        );
+        assert!(
+            hold["application_code"][0]
+                .as_str()
+                .unwrap()
+                .starts_with(hook),
+            "{hooked}"
+        );
+        // What it does to the game class is lost, so it is counted.
+        let counts = hooked["unknown_host_calls"].to_string();
+        assert!(counts.contains(&format!("\"{hook}(")), "{hooked}");
         let writes = &hooked["fabric_game_initialization"]["pre_launch_output_streams"];
         let writes = writes.as_array().unwrap();
         assert_eq!(writes.len(), 2, "{hooked}");
         for row in writes {
             assert_eq!(row["counted"], true, "{hooked}");
+        }
+    }
+    let plug = r#""plugin":"demo.Plug","#;
+    let load = Some("a load of net/minecraft/world/Difficulty");
+    for (at, (method, plugin, released_by)) in [
+        // A lookup through another loader is a load too, if there is code to run at one.
+        ("parent", plug, load),
+        ("parent", "", None),
+        ("parent", r#""server":["Pointed"],"#, load),
+        ("parent", r#""server":["Exported"],"#, load),
+        ("late", "", load),
+        // A library of the real server, and a class nobody has.
+        (
+            "library",
+            "",
+            Some("a lookup of oshi/SystemInfo, which Decaf lacks"),
+        ),
+        ("unknown", plug, None),
+        ("look", "", Some("Class#getDeclaredField on the mod loader")),
+        (
+            "reflected",
+            "",
+            Some("Class#getDeclaredFields on the mod loader"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("{method}-{at}.jar");
+        let report = launch(&entry(&name, plugin, method), &["--fabric-epoch-ladder"]);
+        let hold = &report["fabric_bootstrap_hold"];
+        assert_eq!(hold["held"], true, "{method}: {report}");
+        let end = json!(released_by.unwrap_or("the end of the entrypoints"));
+        assert_eq!(hold["released_by"], end, "{method}: {report}");
+        let writes = &report["fabric_game_initialization"]["pre_launch_output_streams"];
+        let counted: Vec<_> = writes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["counted"].as_bool().unwrap())
+            .collect();
+        let mut expected = vec![false; counted.len()];
+        *expected.last_mut().unwrap() = released_by.is_some();
+        assert_eq!(counted, expected, "{method}: {report}");
+        // Knot's loader has other members, so the answer is not exact either.
+        if matches!(method, "look" | "reflected") {
+            let counts = report["unknown_host_calls"].to_string();
+            assert!(
+                counts.contains("\"java/lang/Class#getDeclaredField"),
+                "{report}"
+            );
         }
     }
 

@@ -814,7 +814,8 @@ public final class Boundary {
     }
 
     private static boolean classReflectionPasses(String name, Class<?> target) {
-        return !classReflectionDenied(name, target) && !classReflectionPluginGameShape(name, target);
+        return !classReflectionDenied(name, target) && !classReflectionPluginGameShape(name, target)
+                && !RealLoads.loaderShape(name, target);
     }
 
     private static boolean noUnverifiedHidden() {
@@ -1653,7 +1654,7 @@ public final class Boundary {
             if (!isStatic && decaf.rt.Placeholders.isPlaceholder(args[0])) {
                 throw decaf.rt.Placeholders.used(args[0], owner + "#" + name + desc);
             }
-            if (GameTouch.on()) noteNames(args);
+            if (namesClasses()) noteNames(args);
             // realpack-r16 (AsyncFiles): a deferred nightconfig write handler runs at the first
             // mod call site where this thread holds nothing it could need; `Object.wait()` on its
             // own guard runs it as the real wait would (released, notified), and its own
@@ -1757,22 +1758,34 @@ public final class Boundary {
             };
         }
 
+        /** Whether {@link #noteNames} has anything to read here: 0 is not asked yet, 1 no, 2 yes. */
+        private byte names;
+
+        private boolean namesClasses() {
+            if (names == 0) {
+                names = (byte) (name.equals("resolveConstantDesc")
+                        || name.equals("fromMethodDescriptorString") && owner.equals("java/lang/invoke/MethodType")
+                        || LibraryPolicy.classLookup(owner, name, desc) ? 2 : 1);
+            }
+            return names == 2;
+        }
+
         /**
-         * Diagnostic only ({@link GameTouch}): the classes this call names, before its plan answers,
-         * counts or refuses it. Through a parent loader such a call never asks the mod loader. It
-         * reads strings and JDK values and runs no mod code.
+         * The classes this call names, before its plan answers, counts or refuses it. Through a
+         * parent loader such a call never asks the mod loader, so {@link RealLoads} is told here. It
+         * reads strings and JDK values and runs no mod code. {@link GameTouch} only reports.
          */
         private void noteNames(Object[] args) {
             Class<?> caller = lookup.lookupClass();
             String door = owner + "#" + name;
             if (name.equals("fromMethodDescriptorString") && owner.equals("java/lang/invoke/MethodType")) {
-                if (args[0] instanceof String descriptor) GameTouch.described(door, caller, descriptor);
+                if (args[0] instanceof String descriptor) described(door, caller, descriptor);
             } else if (name.equals("resolveConstantDesc")) {
                 String descriptor = isStatic ? null
                         : args[0] instanceof java.lang.constant.ClassDesc cd ? cd.descriptorString()
                         : args[0] instanceof java.lang.constant.MethodTypeDesc md ? md.descriptorString()
                         : args[0] instanceof Enum.EnumDesc<?> ed ? ed.constantType().descriptorString() : null;
-                GameTouch.described(door, caller, descriptor);
+                described(door, caller, descriptor);
             } else if (LibraryPolicy.classLookup(owner, name, desc)) {
                 // Class.forName, ClassLoader's and Lookup's lookups, Mixin's class provider and the
                 // library wrappers: every member that answers a class.
@@ -1787,11 +1800,21 @@ public final class Boundary {
             }
         }
 
+        private static void described(String door, Class<?> caller, String descriptor) {
+            GameTouch.described(door, caller, descriptor);
+            RealLoads.described(caller, descriptor);
+        }
+
+        private static void unread() {
+            GameTouch.unread();
+            RealLoads.unread();
+        }
+
         /** The names in a list, unless reading it could run mod code. */
         private void noteNames(String door, Class<?> caller, Object list) {
             if (!(list instanceof java.util.Collection<?> names)
                     || !PURE_JDK_CONTAINERS.contains(list.getClass().getName())) {
-                GameTouch.unread();
+                unread();
                 return;
             }
             Object[] copy;
@@ -1799,7 +1822,7 @@ public final class Boundary {
                 copy = names.toArray();
             } catch (RuntimeException changed) {
                 // Another thread is writing it. The call itself will meet that too.
-                GameTouch.unread();
+                unread();
                 return;
             }
             for (Object each : copy) {
@@ -1814,6 +1837,7 @@ public final class Boundary {
                 while (className.endsWith("[]")) className = className.substring(0, className.length() - 2);
             }
             GameTouch.named(door, caller, className);
+            RealLoads.named(caller, className);
         }
 
         private Object guarded(Object[] args) throws Throwable {
@@ -2071,7 +2095,9 @@ public final class Boundary {
                                 && member instanceof Method selected && !Modifier.isStatic(selected.getModifiers())
                                 && target instanceof Class<?> cls
                                 && !classReflectionDenied(selected.getName(), cls)
-                                && classReflectionPluginGameShape(selected.getName(), cls)) {
+                                && (classReflectionPluginGameShape(selected.getName(), cls)
+                                    || RealLoads.loaderShape(selected.getName(), cls))) {
+                            if (RealLoads.loaderShape(selected.getName(), cls)) RealLoads.loaderRead(selected.getName());
                             countInert("java/lang/Class", selected.getName(), descriptor(selected));
                         } else {
                             // A counted reflective call may be any member: it sets the epoch
@@ -2335,7 +2361,10 @@ public final class Boundary {
                 if (classReflectionDenied(name, target)) {
                     return counted(owner, name, desc, result, operandTier(owner, name, desc, args));
                 }
-                if (classReflectionPluginGameShape(name, target)) {
+                if (RealLoads.loaderShape(name, target)) {
+                    RealLoads.loaderRead(name);
+                    countInert(owner, name, desc);
+                } else if (classReflectionPluginGameShape(name, target)) {
                     countInert(owner, name, desc);
                 }
             } else if (owner.startsWith("java/util/logging/")) {
@@ -3776,6 +3805,9 @@ public final class Boundary {
      * is. In the real game its initializer runs now ({@code bridge/bootstrap_hold.rs}).
      */
     static native void initializedByName(String internal);
+
+    /** {@link RealLoads}. Like {@link #initializedByName}, it takes no lock but its own. */
+    static native void realLaunchSign(int kind, String what);
 
     /**
      * P2-3: whether {@code internal} is in a game or Fabric API package whose real classes live in

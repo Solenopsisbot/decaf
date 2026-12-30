@@ -114,6 +114,12 @@ public final class MixinWeaver implements Weaving {
     private boolean h5aExtensionCounted;
     /** N1: whether {@link #readSelection} saw any selected mixin with a game or parent target. */
     private boolean selectedNonModTarget;
+    /** The configs of the mixins that set {@link #selectedNonModTarget}. */
+    private final Set<String> nonModCompanions = new java.util.HashSet<>();
+    /** {@link #applicationCode}, read when selection ended. */
+    private volatile String[] applicationCode = {"?"};
+    /** Whether {@link #counts} has the rows of {@link #applicationCode}. */
+    private boolean applicationCounted;
     private int woven, generated, failed;
 
     /** Count key recorded once when a non-builtin IExtension is active alongside H5a mixins. */
@@ -479,8 +485,12 @@ public final class MixinWeaver implements Weaving {
                 }
             }
             // A parent library can use the class without going through the mod loader.
-            for (String target : configs.unwovenParents) count(target);
+            for (String target : configs.unwovenParents) {
+                count(target);
+                decaf.rt.sandbox.RealLoads.library(target);
+            }
             started = true;
+            applicationCode = readApplicationCode();
         }
     }
 
@@ -498,6 +508,54 @@ public final class MixinWeaver implements Weaving {
         if (hasNonBuiltinExtension()) {
             h5aExtensionCounted = true;
             counts.add(H5A_EXTENSION_COUNT);
+        }
+    }
+
+    @Override
+    public String[] applicationCode() {
+        return applicationCode.clone();
+    }
+
+    /** What was registered with Mixin when selection ended, whether or not a game Mixin can use it. */
+    private volatile Set<String> registeredCode;
+
+    @Override
+    public boolean lateApplicationCode() {
+        Set<String> before = registeredCode;
+        // During selection the list is still to be read. A failed one supplies no class.
+        if (!started) return false;
+        if (before == null || selectedLate) return true;
+        try {
+            var now = new java.util.HashSet<String>();
+            List<Object> live = liveExtensions(false);
+            if (live == null) return true;
+            ApplicationCode.registered(live, true, now);
+            return !before.containsAll(now);
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            return true;
+        }
+    }
+
+    private String[] readApplicationCode() {
+        List<Object> live = liveExtensions(false);
+        if (live == null || !configs.misread.isEmpty()) return new String[]{"?"};
+        try {
+            var registered = new java.util.HashSet<String>();
+            ApplicationCode.registered(live, true, registered);
+            registeredCode = registered;
+            var rows = new java.util.LinkedHashSet<String>();
+            Set<String> game = new java.util.HashSet<>(nonModCompanions);
+            for (var row : configs.leftOut) game.add(row.config());
+            for (Object selected : selectedConfigs()) {
+                var config = (IMixinConfig) selected;
+                if (config.getPlugin() == null || !game.contains(Configs.normalizePath(config.getName()))) continue;
+                ApplicationCode.plugin(config.getPlugin().getClass(), rows);
+            }
+            ApplicationCode.registered(live, !game.isEmpty(), rows);
+            rows.addAll(configs.applicationCode);
+            return rows.toArray(String[]::new);
+        } catch (ReflectiveOperationException | RuntimeException unknown) {
+            return new String[]{"?"};
         }
     }
 
@@ -688,6 +746,7 @@ public final class MixinWeaver implements Weaving {
                     if (owner != Weaving.MOD && (Configs.isGame(name) || owner == Weaving.PARENT)) {
                         partial = true;
                         selectedNonModTarget = true;
+                        nonModCompanions.add(Configs.normalizePath(config.getName()));
                         if (Configs.isGame(name)) {
                             configs.gameTarget(configs.auditMixins.get(mixin.getClassName()).getKey(),
                                     mixin.getClassName(), name);
@@ -1597,6 +1656,19 @@ public final class MixinWeaver implements Weaving {
     @Override
     public synchronized String[] counts() {
         checkH5aExtension();
+        // The code of these never ran for a game class. The extensions among them, and a list
+        // that cannot be read, have the count above.
+        if (!applicationCounted && started && (configs.excluded > 0 || selectedNonModTarget)) {
+            applicationCounted = true;
+            for (String row : applicationCode) {
+                if (!row.equals("?")) {
+                    if (!row.endsWith(ApplicationCode.EXTENSION)) counts.add(row);
+                } else if (!h5aExtensionCounted) {
+                    h5aExtensionCounted = true;
+                    counts.add(H5A_EXTENSION_COUNT);
+                }
+            }
+        }
         return counts.toArray(String[]::new);
     }
 

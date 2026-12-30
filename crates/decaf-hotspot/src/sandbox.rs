@@ -179,6 +179,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: initialized_by_name as *mut c_void,
             },
             NativeMethod {
+                name: "realLaunchSign".into(),
+                sig: "(ILjava/lang/String;)V".into(),
+                fn_ptr: real_launch_sign as *mut c_void,
+            },
+            NativeMethod {
                 name: "countValueNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
                 fn_ptr: count_value as *mut c_void,
@@ -999,6 +1004,19 @@ extern "system" fn initialized_by_name<'l>(
     bridge::worker_boundary(&mut env, (), |env| {
         let name = env.get_string(&internal).map(String::from);
         bridge::bootstrap_hold::initialized_by_name(name.as_deref().unwrap_or("net/minecraft/?"));
+    });
+}
+
+/// `Boundary.realLaunchSign` (`bridge/bootstrap_hold.rs`). It borrows no state either.
+extern "system" fn real_launch_sign<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    kind: i32,
+    what: JString<'l>,
+) {
+    bridge::worker_boundary(&mut env, (), |env| {
+        let what = env.get_string(&what).map(String::from);
+        bridge::bootstrap_hold::real_launch_sign(kind, what.unwrap_or_else(|_| "unread".into()));
     });
 }
 

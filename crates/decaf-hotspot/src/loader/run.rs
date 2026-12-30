@@ -642,6 +642,13 @@ pub(crate) fn run<'vm>(
             horizon_native_java::epoch_ladder::stage("bootstrap effects after Mixin selection");
             let pass = plan.bootstrap_pass;
             let selected = opened.is_ok();
+            // Without a selection the rows are not known, and nothing waits.
+            let code = match selected {
+                true => crate::mixin::strings(env, "applicationCode")?,
+                false => vec!["?".into()],
+            };
+            bridge::try_with(|s| s.backend.set_application_code(&code))
+                .map_err(|e| format!("{e:?}"))?;
             bridge::try_with(|s| s.backend.settle_bootstrap_effects(pass, selected))
                 .map_err(|e| format!("{e:?}"))?;
             opened?;

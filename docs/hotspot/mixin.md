@@ -1269,6 +1269,26 @@ not a counted call, as before: nothing yet counts a selected Mixin whose target 
 elsewhere in `main` are not listed. Class transformers other than Mixin (libjf's `libjf:asm`) are not
 read.
 
+### Mods' code that runs as Mixins are applied
+
+Mixin runs code of mods while it applies Mixins to a class: `preApply` and `postApply` of config
+plugins, extensions, error handlers, and injectors, injection points and dynamic selectors that are
+not Mixin's own. For a class Decaf weaves it runs here too, in the sandbox, so what it writes and
+registers is seen. Decaf has no real game class, so for a game target it does not run:
+
+- `ApplicationCode.java` lists it when selection ends (`fabric_bootstrap_hold.application_code`). A
+  plugin's hook that always returns at once is left out. What the others do is not read.
+- Each is counted once when a selected Mixin targets a game class. An extension has the count it
+  always had (`Extensions#preApply`).
+- It may change any file, so from the first load of a game class on the root is unknown
+  (`bridge/bootstrap_hold.rs`). `RealLoads.java` notes the load. JVMTI cannot tell it, since the
+  shim may have been loaded before by Decaf itself.
+
+Knot hands every class it defines to its transformer, and a mod can replace that one: it reads
+Knot's loader by reflection. Decaf's loader has other members, so `Class.getDeclaredField` and its
+kind are counted on it, and end the wait like a use of the game. So does a lookup of a class that
+the server's own libraries have and Decaf's class path lacks: the mod goes on another way there.
+
 ### The end of the game's bootstrap
 
 After `main` starts, Fabric's game runs `Bootstrap.bootStrap()`, then reaches the first `main`

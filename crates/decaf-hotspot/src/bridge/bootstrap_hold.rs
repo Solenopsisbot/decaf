@@ -6,19 +6,20 @@
 //! initialized. The launch class's `main` starts that after `preLaunch`, unless a mod uses the game
 //! earlier. Until then nothing of it has touched a file, so a file answer that ignores it is exact.
 //!
+//! The mods' own code that runs while Mixins are applied waits with them (`Backend::application`):
+//! `preApply` and `postApply` of config plugins, Mixin extensions, error handlers, injectors and
+//! selectors a mod registered. Real Fabric runs it whenever Knot loads a class with a Mixin. Decaf
+//! runs it for the classes it weaves, which are the mods', and not for a game class. So from the
+//! first load it does not run it for, any file may be changed, and the root becomes unknown.
+//!
 //! # The proof
 //!
-//! The two effects wait ([`Backend::settle_bootstrap_effects`]) only when all of this holds:
+//! The pass's two effects wait ([`Backend::settle_bootstrap_effects`]) only when all of this holds:
 //!
 //! - the pass changed no file and nothing registered since ([`BootstrapPass`]). What a handler
 //!   really wrote is in the model already and cannot wait;
 //! - the root is known, and the selection succeeded;
-//! - code of the mods' that runs while Mixins are applied can neither run game code nor change a
-//!   file outside folders it names (horizon-native-java `apply_code.rs`). Real Fabric runs it
-//!   for every class it loads, Decaf does not for a game class. Those folders become unknown, and
-//!   so do the files a mod has open for writing. Code there that calls by reflection, or a callable
-//!   other code may have made, can do anything, so with it nothing waits ([`application_unproven`]);
-//! - the game was not used yet.
+//! - nothing below happened yet.
 //!
 //! JVMS 5.5: a class's code first runs when it is initialized. Loading and linking it run none. So
 //! the game was not used while each of these holds ([`Backend::game_use`]):
@@ -29,26 +30,63 @@
 //!   initializer (JVMTI's `GetClassStatus`, `game_init_trace.rs`). What JVMTI cannot say is a use;
 //! - no lookup that initializes was answered without initializing ([`initialized_by_name`]);
 //! - no call was refused, and none was counted whose skipped code might use the game
-//!   ([`uses_no_game_code`]).
+//!   ([`uses_no_game_code`]);
+//! - no Mixin targets a library class, no class of the server's libraries that Decaf lacks was
+//!   asked for, and no mod looked into Knot's class loader, where it can put a transformer of its
+//!   own ([`Sign::Differs`], `RealLoads.java`). From there the real launch may run code that Decaf
+//!   does not.
+//!
+//! And while mods have code that runs at a Mixin's application, a load is a use as well:
+//!
+//! - no class that Decaf answers from a shim was asked for ([`Sign::Load`]). Every load of a game
+//!   class by a mod's class goes through the mod loader: its supertypes, what its verification
+//!   compares, what its code names, and lookups by name. A game class can only load another once it
+//!   is loaded itself. Mixin applies nothing to a class loaded while it selects, but that class may
+//!   be linked later, and its verification can load more. So a load during selection counts too.
 //!
 //! Every file decision asks again before it answers, through
-//! [`Backend::settle_registration_effects`]. The first use applies both effects, in the order and
-//! with the causes they always had. So does an entrypoint that fails, and the end of `preLaunch`.
+//! [`Backend::settle_registration_effects`]. The first use applies all that waits, the pass's
+//! effects first, in the order and with the causes they always had. So does an entrypoint that
+//! fails, and the end of `preLaunch`.
 //!
-//! Not proven here: what mod code run at Mixin application writes to a stream that an entrypoint
-//! opened and left open, and what an object of a mod's class does that this code knows only as a
-//! JDK type such as `List`.
+//! Not proven here: that the root stays unknown once application code may run. It is marked once,
+//! at the first load, and a file a mod writes later is known again. Code that an entrypoint
+//! registers with Mixin itself is asked for at every load, but not when a class loaded before that
+//! is linked after it.
 
 use super::{Backend, SessionLedger, State};
 use horizon_native_java::cow_io::FilesChange;
-use horizon_native_java::{ApplyCode, GameMixins, StdHost};
+use horizon_native_java::{MethodRef, OperandTier, StdHost};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-/// The first lookup by name that initializes a game class in the real game. Set from Java, where
-/// the bridge state may be borrowed.
-static BY_NAME: Mutex<Option<String>> = Mutex::new(None);
+/// What Java saw that only the real launch does. Set where the bridge state may be borrowed and
+/// loader monitors are held, so it takes this lock alone.
+static SIGNS: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+
+/// The kinds of [`SIGNS`]. `RealLoads.java` has the same numbers.
+#[derive(Clone, Copy)]
+enum Sign {
+    /// Real Fabric loads a class through Mixin that Decaf has a shim for.
+    Load = 0,
+    /// Other code runs in the real launch: a use of the game for all this can tell.
+    Differs = 1,
+}
+
+fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 2]> {
+    SIGNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `RealLoads.sign`: the first of each kind is kept.
+pub(crate) fn real_launch_sign(kind: i32, what: String) {
+    let kind = if kind == Sign::Load as i32 {
+        Sign::Load
+    } else {
+        Sign::Differs
+    };
+    signs()[kind as usize].get_or_insert(what);
+}
 
 /// What the bootstrap pass left in the host, read right after it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,28 +122,10 @@ pub(super) struct Hold {
     released_by: Option<String>,
     /// What was counted while the effects waited, for the report.
     counted: BTreeMap<String, usize>,
-    apply_folders: Vec<String>,
-    open_files: Vec<String>,
-    apply_reflective: Vec<String>,
-    apply_callbacks: Vec<String>,
-}
-
-/// Why the mods' code that runs while Mixins are applied may change a file or use the game, if it
-/// may. A folder it names is no reason: that folder alone becomes unknown.
-fn application_unproven(apply: &ApplyCode) -> Option<String> {
-    let why: Vec<String> = [
-        ("", &apply.unproven),
-        ("calls by reflection in ", &apply.reflective),
-        ("a callable made elsewhere in ", &apply.callbacks),
-    ]
-    .into_iter()
-    .filter(|(_, methods)| !methods.is_empty())
-    .map(|(what, methods)| {
-        let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
-        format!("{what}{}", methods.join(", "))
-    })
-    .collect();
-    (!why.is_empty()).then(|| format!("applying Mixins: {}", why.join("; ")))
+    /// The mods' code that runs while Mixins are applied, or `None` when that is not known.
+    application: Option<Vec<MethodRef>>,
+    /// Real Fabric cannot have run it yet for a class that Decaf did not weave.
+    application_waits: bool,
 }
 
 /// Whether code of `owner` is, or may start, the game's: anything but the JDK's and the Loader's.
@@ -126,10 +146,10 @@ pub(crate) fn game_owner(owner: &str) -> bool {
 pub(crate) fn initialized_by_name(internal: &str) {
     let shim = super::active_facts().is_none_or(|facts| facts.contains_class(internal));
     if game_owner(internal) && (shim || internal.starts_with("net/minecraft/")) {
-        BY_NAME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| internal.to_owned());
+        real_launch_sign(
+            Sign::Differs as i32,
+            format!("a lookup of {internal} by name"),
+        );
     }
 }
 
@@ -174,7 +194,7 @@ fn uses_no_game_code(key: &str) -> bool {
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
-        BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).take();
+        *signs() = [None, None];
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
         let looked_at = host.unknown_host_call_count();
@@ -188,32 +208,37 @@ impl State {
 }
 
 impl Backend {
+    /// The mods' code that runs while Mixins are applied, as Java read it after the selection
+    /// (`owner#name` and descriptor). A row that is no member stands for code nobody could read.
+    pub(crate) fn set_application_code(&mut self, rows: &[String]) {
+        self.hold.application = rows
+            .iter()
+            .map(|row| {
+                let (owner, rest) = row.split_once('#')?;
+                let at = rest.find('(')?;
+                Some(MethodRef {
+                    owner: owner.into(),
+                    name: rest[..at].into(),
+                    descriptor: rest[at..].into(),
+                })
+            })
+            .collect();
+    }
+
     /// Mixin's selection is over (`selected`: without an error). Apply the pass's two file
     /// effects, or let them wait (module docs).
     pub(crate) fn settle_bootstrap_effects(&mut self, pass: BootstrapPass, selected: bool) {
-        let why = self.not_held(pass, selected);
-        if why.is_some() {
-            self.hold.not_held = why;
+        self.hold.application_waits =
+            !matches!(&self.hold.application, Some(code) if code.is_empty());
+        let used = self.game_use();
+        self.hold.not_held = self.not_held(pass, selected).or_else(|| used.clone());
+        self.hold.active = self.hold.not_held.is_none();
+        if !self.hold.active {
             self.apply_bootstrap_effects();
-            return;
         }
-        self.mark_apply_folders();
-        self.hold.active = true;
-    }
-
-    /// What applying Mixins may change is unknown from now on: the folders its code names, and
-    /// the files the mods hold open.
-    fn mark_apply_folders(&mut self) {
-        let folders = self.hold.apply_folders.clone();
-        let mut context = self.session().enter();
-        for folder in folders {
-            context.mark_path_unknown(&format!("/horizon/game/{folder}"));
+        if let Some(why) = used {
+            self.release_bootstrap_effects(&why);
         }
-        let open = context.files_open_for_writing();
-        for path in &open {
-            context.mark_path_unknown(path);
-        }
-        self.hold.open_files = open;
     }
 
     fn not_held(&mut self, pass: BootstrapPass, selected: bool) -> Option<String> {
@@ -229,21 +254,16 @@ impl Backend {
         if self.host().registrations().len() != pass.registrations {
             return Some("something was registered during selection".into());
         }
-        let apply = match self.host().game_mixins() {
-            GameMixins::Selected(selection) => selection.apply_code().clone(),
-            _ => return Some("the selected Mixins are not known".into()),
-        };
-        let unproven = application_unproven(&apply);
-        self.hold.apply_folders = apply.folders.into_iter().collect();
-        self.hold.apply_reflective = apply.reflective.into_iter().collect();
-        self.hold.apply_callbacks = apply.callbacks.into_iter().collect();
-        unproven.or_else(|| self.game_use())
+        None
     }
 
     /// The first sign that game code may have run, if any (module docs).
     fn game_use(&mut self) -> Option<String> {
-        if let Some(name) = &*BY_NAME.lock().unwrap_or_else(|e| e.into_inner()) {
-            return Some(format!("a lookup of {name} by name"));
+        let [load, differs] = &*signs();
+        // Without such code a load runs nothing.
+        let load = load.as_ref().filter(|_| self.hold.application_waits);
+        if let Some(sign) = differs.as_ref().or(load) {
+            return Some(sign.clone());
         }
         if let Some(ledger) = &self.hold.ledger
             && ledger.lock().unwrap_or_else(|e| e.into_inner()).refused
@@ -274,7 +294,7 @@ impl Backend {
 
     /// Before a routed member runs or is answered.
     pub(super) fn use_game(&mut self, owner: &str, name: &str) {
-        if self.hold.active && game_owner(owner) {
+        if self.waits() && game_owner(owner) {
             self.release_bootstrap_effects(&format!("a call of {owner}#{name}"));
         }
     }
@@ -282,15 +302,19 @@ impl Backend {
     /// Whether dispatching a member of `owner` can observe no file and use no game class, so that
     /// nothing need be asked. Only the Loader's members and its collections get this far.
     pub(super) fn bootstrap_effects_wait_for(&self, owner: &str) -> bool {
-        self.hold.active
+        self.waits()
             && ["net/fabricmc/loader/", "net/fabricmc/api/", "java/util/"]
                 .iter()
                 .any(|own| owner.starts_with(own))
     }
 
-    /// Before a file decision: whether the effects still wait.
+    fn waits(&self) -> bool {
+        self.hold.active || self.hold.application_waits
+    }
+
+    /// Before a file decision: whether the pass's effects still wait.
     pub(super) fn bootstrap_effects_wait(&mut self) -> bool {
-        if self.hold.active
+        if self.waits()
             && let Some(why) = self.game_use()
         {
             self.release_bootstrap_effects(&why);
@@ -300,9 +324,23 @@ impl Backend {
 
     /// Apply what waits, if anything does.
     pub(crate) fn release_bootstrap_effects(&mut self, why: &str) {
+        if !self.waits() {
+            return;
+        }
+        self.hold.released_by = Some(why.to_owned());
         if std::mem::take(&mut self.hold.active) {
-            self.hold.released_by = Some(why.to_owned());
             self.apply_bootstrap_effects();
+        }
+        if std::mem::take(&mut self.hold.application_waits) && self.session.is_some() {
+            let code = self.hold.application.as_ref().and_then(|code| code.first());
+            let code = code.cloned().unwrap_or_else(|| MethodRef {
+                owner: "org/spongepowered/asm/mixin/transformer/ext/Extensions".into(),
+                name: "preApply".into(),
+                descriptor: "()V".into(),
+            });
+            self.session()
+                .enter()
+                .note_counted_call(&code, OperandTier::Other);
         }
     }
 
@@ -323,12 +361,11 @@ impl Backend {
             "not_held": hold.not_held,
             "released_by": hold.released_by,
             "counted_before_release": hold.counted,
-            "mixin_application": {
-                "folders_unknown": hold.apply_folders,
-                "open_files_unknown": hold.open_files,
-                "reflection_not_followed": hold.apply_reflective,
-                "callables_not_followed": hold.apply_callbacks,
-            },
+            "application_code": hold.application.as_ref().map(|code| {
+                code.iter()
+                    .map(|m| format!("{}#{}{}", m.owner, m.name, m.descriptor))
+                    .collect::<Vec<_>>()
+            }),
         })
     }
 }
@@ -339,9 +376,17 @@ mod tests {
     use super::*;
     use crate::bridge::{RouteKind, RouteSpec};
     use crate::facts::Facts;
-    use horizon_native_java::{Host, MethodRef, OperandTier, PackScan, PluginConfigs, Selection};
+    use horizon_native_java::{GameMixins, Host, MethodRef, OperandTier, Selection};
 
     const HANDLER: &str = "demo/mixin/BlockMixin";
+    const HOOK: &str = "demo/Plugin#postApply(Ljava/lang/String;)V";
+
+    /// The signs are one set for the process.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn member(owner: &str, name: &str) -> MethodRef {
         MethodRef {
@@ -351,34 +396,16 @@ mod tests {
         }
     }
 
-    /// `demo/Empty`, a class file with nothing in it.
-    fn empty_class() -> Vec<u8> {
-        let mut out = b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x05".to_vec();
-        for (text, class) in [("demo/Empty", 1), ("java/lang/Object", 3)] {
-            out.extend([1, 0, text.len() as u8]);
-            out.extend(text.as_bytes());
-            out.extend([7, 0, class]);
-        }
-        out.extend(b"\0\x21\0\x02\0\x04\0\0\0\0\0\0\0\0");
-        out
-    }
-
     /// A launch whose bootstrap pass counted one handler and did `also`, up to the end of a
-    /// selection during which `selection` ran. `proven`: applying Mixins is known to do nothing.
-    fn launch(also: fn(&mut StdHost), selection: fn(&mut State), proven: bool) -> State {
+    /// selection during which `selection` ran. `code`: the mods' code that Mixin would run.
+    fn launch(also: fn(&mut StdHost), selection: fn(&mut State), code: &[&str]) -> State {
         let mut host = StdHost::new();
         let before = host.files_snapshot();
         host.set_file_epoch(&member(HANDLER, "onInit"), OperandTier::Other);
         also(&mut host);
         let pass = BootstrapPass::of(&host, &before.changed_since(&host.files_snapshot()));
         assert!(host.defer_file_epoch_past_selection(false));
-        let mut selected = Selection::default();
-        if proven {
-            let mut scan = PackScan::new([]);
-            scan.add("demo/Empty.class", &empty_class());
-            selected.judge_apply_code(&PluginConfigs::default(), &|_| None, &scan);
-        }
-        host.install_game_mixins(GameMixins::Selected(Arc::new(selected)));
+        host.install_game_mixins(GameMixins::Selected(Arc::new(Selection::default())));
         let mut state = State::new(host, Facts::default())
             .with_routes(
                 [
@@ -395,6 +422,8 @@ mod tests {
         state.ensure_models_bound().unwrap();
         state.begin_bootstrap_hold();
         selection(&mut state);
+        let code: Vec<String> = code.iter().map(|row| (*row).to_owned()).collect();
+        state.backend.set_application_code(&code);
         state.backend.settle_bootstrap_effects(pass, true);
         state
     }
@@ -419,11 +448,11 @@ mod tests {
     }
 
     /// The effects wait through what uses no game code, and end at the first thing that does.
-    /// One test, because the name a lookup asked for is one for the process.
     #[test]
     fn the_bootstrap_effects_wait_for_the_first_use_of_the_game() {
+        let _alone = alone();
         let nothing: fn(&mut State) = |_| {};
-        let mut idle = launch(|_| {}, nothing, true);
+        let mut idle = launch(|_| {}, nothing, &[]);
         assert_eq!(idle.backend.hold.not_held, None);
         enter(&mut idle, 2);
         count(&mut idle, "gone/Class", "<load>");
@@ -435,7 +464,7 @@ mod tests {
         count(&mut idle, "java/nio/file/Files", "exists");
         // A store that ran is counted alone. One that did not is noted too, as every such call,
         // and makes the root unknown by itself.
-        let mut stored = launch(|_| {}, nothing, true);
+        let mut stored = launch(|_| {}, nothing, &[]);
         count(&mut stored, "java/util/Properties", "store");
         assert_eq!(cause(&mut stored), None);
         stored
@@ -453,7 +482,7 @@ mod tests {
             "the end"
         );
 
-        let uses: [(&str, fn(&mut State)); 7] = [
+        let uses: [(&str, fn(&mut State)); 8] = [
             ("a game route", |s| enter(s, 0)),
             ("a Fabric API route", |s| enter(s, 1)),
             ("an answer without a route", |s| {
@@ -472,10 +501,13 @@ mod tests {
             ("a lookup by name", |_| {
                 initialized_by_name("net/minecraft/world/level/block/Block");
             }),
+            ("a look into Knot's loader", |_| {
+                real_launch_sign(Sign::Differs as i32, "a look".into());
+            }),
         ];
         for (what, used) in uses {
             // While the effects wait.
-            let mut state = launch(|_| {}, nothing, true);
+            let mut state = launch(|_| {}, nothing, &[]);
             assert_eq!(cause(&mut state), None, "{what}");
             used(&mut state);
             assert_eq!(cause(&mut state).as_deref(), Some(HANDLER), "{what}");
@@ -483,67 +515,87 @@ mod tests {
         }
         for (what, used) in &uses[3..] {
             // And already during selection.
-            let mut state = launch(|_| {}, *used, true);
+            let mut state = launch(|_| {}, *used, &[]);
             assert!(state.backend.hold.not_held.is_some(), "{what}");
             assert_eq!(cause(&mut state).as_deref(), Some(HANDLER), "{what}");
         }
-        BY_NAME.lock().unwrap().take();
     }
 
-    /// What the pass really did to the files, or left to a Mixin's application, cannot wait.
+    /// What the pass really did to the files cannot wait.
     #[test]
     fn only_the_mark_of_a_known_pass_waits() {
+        let _alone = alone();
         let wrote: fn(&mut StdHost) = |host| {
             host.mark_presented_paths_unknown(["/horizon/game/config/a.toml"]);
         };
-        for (also, proven, held) in [
-            ((|_| {}) as fn(&mut StdHost), true, true),
-            (wrote, true, false),
-            (|_| {}, false, false),
-        ] {
-            let mut state = launch(also, |_| {}, proven);
+        for (also, held) in [((|_| {}) as fn(&mut StdHost), true), (wrote, false)] {
+            let mut state = launch(also, |_| {}, &[]);
             assert_eq!(state.backend.hold.not_held.is_none(), held);
             assert_eq!(cause(&mut state).is_none(), held);
         }
     }
 
-    /// One call that may lead anywhere is enough. A folder that is named is not.
+    const LOAD: fn(&mut State) = |_| real_launch_sign(Sign::Load as i32, "a load of G".into());
+
+    /// A load runs what mods registered with Mixin, whether that is known or not. It runs nothing
+    /// where there is none.
     #[test]
-    fn code_that_may_call_anything_while_mixins_are_applied_is_unproven() {
-        let known = ApplyCode {
-            unproven: Default::default(),
-            folders: ["tool".to_owned()].into(),
-            ..ApplyCode::default()
-        };
-        assert_eq!(application_unproven(&known), None);
-        let method = || ["demo/Plugin#postApply".to_owned()].into();
-        for apply in [
-            ApplyCode {
-                unproven: method(),
-                ..known.clone()
-            },
-            ApplyCode {
-                reflective: method(),
-                ..known.clone()
-            },
-            ApplyCode {
-                callbacks: method(),
-                ..known.clone()
-            },
-        ] {
-            let why = application_unproven(&apply);
-            assert!(why.is_some_and(|why| why.contains("demo/Plugin#postApply")));
+    fn a_game_class_load_is_a_use_when_mods_have_code_that_mixin_runs() {
+        let _alone = alone();
+        for code in [&[HOOK][..], &["?"], &[HOOK, "?"]] {
+            let mut state = launch(|_| {}, |_| {}, code);
+            assert_eq!(state.backend.hold.not_held, None);
+            assert_eq!(cause(&mut state), None, "{code:?}");
+            LOAD(&mut state);
+            assert_eq!(cause(&mut state).as_deref(), Some(HANDLER), "{code:?}");
+            assert_eq!(
+                state.backend.hold.released_by.as_deref(),
+                Some("a load of G")
+            );
+            // And already during selection.
+            let mut state = launch(|_| {}, LOAD, code);
+            assert_eq!(state.backend.hold.not_held.as_deref(), Some("a load of G"));
+            assert!(cause(&mut state).is_some(), "{code:?}");
         }
+        let mut state = launch(|_| {}, LOAD, &[]);
+        assert_eq!(state.backend.hold.not_held, None);
+        LOAD(&mut state);
+        assert_eq!(cause(&mut state), None);
     }
 
-    /// A folder that Mixin's application may change is unknown at once, and only that one.
+    /// The hooks are unknown code of their own: a launch whose bootstrap pass left nothing to
+    /// wait for loses the root to them, with the hook as the cause.
     #[test]
-    fn a_folder_that_applying_mixins_changes_is_unknown() {
-        let mut state = launch(|_| {}, |_| {}, true);
-        state.backend.hold.apply_folders = vec!["tool".into()];
-        state.backend.mark_apply_folders();
-        let context = state.backend.model_context();
-        assert!(context.file_unknown("/horizon/game/tool/out/a.class"));
-        assert!(!context.file_unknown("/horizon/game/config/a.toml"));
+    fn code_that_mixin_runs_makes_the_root_unknown_by_itself() {
+        let _alone = alone();
+        let settle = |code: &[&str]| {
+            let mut state = State::new(StdHost::new(), Facts::default());
+            state.ensure_models_bound().unwrap();
+            state.begin_bootstrap_hold();
+            let code: Vec<String> = code.iter().map(|row| (*row).to_owned()).collect();
+            state.backend.set_application_code(&code);
+            let pass = BootstrapPass {
+                registrations: 0,
+                only_root_mark: true,
+            };
+            state.backend.settle_bootstrap_effects(pass, true);
+            assert_eq!(cause(&mut state), None);
+            state
+        };
+        for (code, owner) in [
+            (HOOK, "demo/Plugin"),
+            (
+                "?",
+                "org/spongepowered/asm/mixin/transformer/ext/Extensions",
+            ),
+        ] {
+            let mut state = settle(&[code]);
+            LOAD(&mut state);
+            assert!(!state.backend.bootstrap_effects_wait());
+            assert_eq!(cause(&mut state).as_deref(), Some(owner));
+        }
+        let mut state = settle(&[]);
+        state.backend.release_bootstrap_effects("the end");
+        assert_eq!(cause(&mut state), None);
     }
 }

@@ -558,12 +558,10 @@ fn build_or_load<'a>(
         &plugins,
         paths,
         cache_state.is_some(),
-        // `judge_apply_code` follows the pack's code for every launch with a Mixin.
-        selection.needs_remainder_scan() || selection.mixin_count() > 0,
+        selection.needs_remainder_scan(),
         &mut names,
     );
     let edits = selection.judge_plugins(&plugins, lookup, &scan);
-    selection.judge_apply_code(&plugins, lookup, &scan);
     if !accessors.is_empty() {
         report_arrays(&mut selection, &accessors, &scan);
     }
@@ -1004,7 +1002,7 @@ fn scan_pack(
     plugins: &PluginConfigs,
     paths: &[String],
     need_manifests: bool,
-    need_hierarchy: bool,
+    need_remainder: bool,
     names: &mut Option<NameScan>,
 ) -> (PackScan, Option<Vec<ManifestClassPath>>) {
     let started = std::time::Instant::now();
@@ -1013,7 +1011,7 @@ fn scan_pack(
         .filter_map(|a| a.array().map(str::to_owned))
         .collect();
     let empty = || PackScan::new(arrays.iter().cloned()).watch(plugins.watched());
-    if !need_hierarchy
+    if !need_remainder
         && names.is_none()
         && accessors.is_empty()
         && plugins.watched().next().is_none()

@@ -95,6 +95,22 @@ public interface Weaving {
     String[] counts();
 
     /**
+     * The mods' code that Mixin runs when it applies Mixins to a game class, as the selection left
+     * it: {@code Owner#name} and descriptor. Decaf does not run it there. {@code ?}: not known.
+     */
+    default String[] applicationCode() {
+        return new String[]{"?"};
+    }
+
+    /**
+     * Whether Mixin has such code now that {@link #applicationCode} does not list: a mod registered
+     * it after the selection, or added a config then. True also when that cannot be read.
+     */
+    default boolean lateApplicationCode() {
+        return true;
+    }
+
+    /**
      * Every class a mixin given to Mixin targets (binary names), each with a digest of the
      * mixin classes that target it. The rewrite cache keys a rewrite that read such a class by
      * this value, which does not depend on whether the class was woven yet.

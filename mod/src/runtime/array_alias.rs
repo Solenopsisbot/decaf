@@ -116,11 +116,9 @@ pub struct PackScan {
     /// Every class some Mixin of the pack targets.
     mixed: BTreeSet<String>,
     /// Direct non-`java/lang/Object` superclasses and superinterfaces of every class in the pack,
-    /// so [`Self::check_hierarchy_in_pack`] can find pack implementors that inherit a watched
-    /// method from outside the pack without declaring it, and `apply_code.rs` every override.
+    /// populated when [`Self::watched`] is non-empty so [`Self::check_hierarchy_in_pack`] can find
+    /// pack implementors that inherit a watched method from outside the pack without declaring it.
     parents: BTreeMap<String, BTreeSet<String>>,
-    /// A class whose parents could not be read.
-    parents_unread: Option<String>,
     /// Classes read, for the launch's log.
     seen: usize,
     /// Why the scan cannot prove anything: a class or jar that could not be read.
@@ -146,7 +144,6 @@ impl PackScan {
             classes: Vec::new(),
             mixed: BTreeSet::new(),
             parents: BTreeMap::new(),
-            parents_unread: None,
             seen: 0,
             unread: None,
             bootstrap: None,
@@ -154,19 +151,6 @@ impl PackScan {
             language_store: None,
             brush_write: None,
             remainder_write: None,
-        }
-    }
-
-    /// The direct parents of every class of the pack, `java/lang/Object` left out. An error when the
-    /// scan is not complete or read nothing.
-    pub(crate) fn hierarchy(&self) -> Result<&BTreeMap<String, BTreeSet<String>>, String> {
-        match &self.unread {
-            Some(why) => Err(why.clone()),
-            None if self.seen == 0 => Err("no class of the pack was read".into()),
-            None => match &self.parents_unread {
-                Some(class) => Err(format!("unreadable parents in {class}")),
-                None => Ok(&self.parents),
-            },
         }
     }
 
@@ -281,13 +265,14 @@ impl PackScan {
         if !bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
             return;
         }
+        let need_hierarchy = !self.watched.is_empty();
         let (mut mixin, mut names_array, mut names_watched) = (false, false, false);
         let (mut names_bootstrap, mut names_start) = (false, false);
         let mut source = crate::runtime::source_silent::Names::default();
         let mut language = crate::runtime::default_language::Names::default();
         let mut brush = crate::runtime::dispenser_brush::Names::default();
         let mut remainder = crate::runtime::potion_remainder::Names::default();
-        let read = scan_pool_and_hierarchy(bytes, |text| {
+        let read = scan_pool_and_hierarchy(bytes, need_hierarchy, |text| {
             mixin |= text == MIXIN.as_bytes();
             // A class reference, or the name `Class.forName` takes. A Mixin's `@Mixin` value
             // is a descriptor, which is neither.
@@ -310,14 +295,6 @@ impl PackScan {
             self.fail(format!("unreadable constant pool in {name}"));
             return;
         };
-        if hierarchy.is_none() {
-            // Only these two ask for it.
-            if !self.watched.is_empty() {
-                self.fail(format!("unreadable parents in {name}"));
-                return;
-            }
-            self.parents_unread.get_or_insert_with(|| name.to_owned());
-        }
         if names_bootstrap && names_start {
             self.bootstrap.get_or_insert_with(|| name.to_owned());
         }
@@ -378,9 +355,6 @@ impl PackScan {
         self.lambdas.extend(other.lambdas);
         for (class, supers) in other.parents {
             self.parents.entry(class).or_default().extend(supers);
-        }
-        if let Some(class) = other.parents_unread {
-            self.parents_unread.get_or_insert(class);
         }
         self.seen += other.seen;
         if let Some(class) = other.bootstrap {
@@ -1047,11 +1021,12 @@ fn step(
 }
 
 /// Call `each` with every `CONSTANT_Utf8` of a class file's constant pool (JVMS 4.4), or `None`
-/// for a pool this cannot walk to its end. Also answers the class and its direct parents
-/// (`java/lang/Object` left out), read right after the pool without parsing fields, methods or
-/// code, or `None` when they cannot be read.
+/// for a pool this cannot walk to its end. When `need_hierarchy` is true, also reads `this_class`,
+/// `super_class` (excluding `java/lang/Object`) and `interfaces` right after the pool without
+/// parsing fields, methods or code.
 fn scan_pool_and_hierarchy(
     bytes: &[u8],
+    need_hierarchy: bool,
     mut each: impl FnMut(&[u8]),
 ) -> Option<Option<(String, Vec<String>)>> {
     let u2 = |at: usize| {
@@ -1061,8 +1036,16 @@ fn scan_pool_and_hierarchy(
         ])))
     };
     let count = u2(8)?;
-    let mut utf8: Vec<Option<&[u8]>> = vec![None; count];
-    let mut classes: Vec<usize> = vec![0; count];
+    let mut utf8: Vec<Option<&[u8]>> = if need_hierarchy {
+        vec![None; count]
+    } else {
+        Vec::new()
+    };
+    let mut classes: Vec<usize> = if need_hierarchy {
+        vec![0; count]
+    } else {
+        Vec::new()
+    };
     let (mut index, mut at) = (1, 10);
     while index < count {
         at += match *bytes.get(at)? {
@@ -1070,7 +1053,9 @@ fn scan_pool_and_hierarchy(
                 let len = u2(at + 1)?;
                 let text = bytes.get(at + 3..at + 3 + len)?;
                 each(text);
-                utf8[index] = Some(text);
+                if need_hierarchy {
+                    utf8[index] = Some(text);
+                }
                 3 + len
             }
             3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 5,
@@ -1080,7 +1065,9 @@ fn scan_pool_and_hierarchy(
                 9
             }
             7 => {
-                classes[index] = u2(at + 1)?;
+                if need_hierarchy {
+                    classes[index] = u2(at + 1)?;
+                }
                 3
             }
             8 | 16 | 19 | 20 => 3,
@@ -1092,23 +1079,9 @@ fn scan_pool_and_hierarchy(
     if at > bytes.len() {
         return None;
     }
-    Some(direct_parents(bytes, at, &utf8, &classes))
-}
-
-/// The class at `at`, right behind its constant pool, and its direct parents but
-/// `java/lang/Object`. `utf8` and `classes` are the pool's texts and class entries.
-fn direct_parents(
-    bytes: &[u8],
-    at: usize,
-    utf8: &[Option<&[u8]>],
-    classes: &[usize],
-) -> Option<(String, Vec<String>)> {
-    let u2 = |at: usize| {
-        Some(usize::from(u16::from_be_bytes([
-            *bytes.get(at)?,
-            *bytes.get(at + 1)?,
-        ])))
-    };
+    if !need_hierarchy {
+        return Some(None);
+    }
     let class_name = |pool_idx: usize| -> Option<String> {
         let name_idx = *classes.get(pool_idx)?;
         let raw = (*utf8.get(name_idx)?)?;
@@ -1133,7 +1106,7 @@ fn direct_parents(
         cursor += 2;
         parents.push(class_name(iface_idx)?);
     }
-    Some((this_class, parents))
+    Some(Some((this_class, parents)))
 }
 
 #[cfg(test)]

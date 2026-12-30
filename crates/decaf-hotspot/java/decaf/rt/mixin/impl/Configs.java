@@ -460,6 +460,7 @@ final class Configs {
         unwovenRequired.clear();
         unwovenParents.clear();
         filteredGame.clear();
+        applicationCode.clear();
         missing.clear();
         targetedMarks.clear();
         syncedMarks.clear();
@@ -547,6 +548,8 @@ final class Configs {
 
     final Map<String, Map<String, Set<String>>> filteredGame = new LinkedHashMap<>();
     final List<GameMixins.Missing> missing = new ArrayList<>();
+    /** What the game-target mixins themselves name of {@link ApplicationCode}. */
+    final Set<String> applicationCode = new LinkedHashSet<>();
 
     void gameTarget(String modId, String name, String target) {
         // Every target is recorded before anything below can fail, except an accessor-only
@@ -566,6 +569,7 @@ final class Configs {
         Set<String> interfaces = new LinkedHashSet<>();
         try {
             ClassModel model = CLASS_FILE.parse(Service.classBytes(name));
+            ApplicationCode.named(model, applicationCode);
             if (touchesSyncedData(model)) {
                 GameMixins.markSyncedData(target);
                 syncedMarks.add(target);

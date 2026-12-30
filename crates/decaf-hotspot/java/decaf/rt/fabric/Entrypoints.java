@@ -251,6 +251,12 @@ public final class Entrypoints {
         return weaving == null ? new String[0] : weaving.counts();
     }
 
+    /** {@link decaf.rt.mixin.Weaving#applicationCode}: none without a selected Mixin config. */
+    public static String[] applicationCode() {
+        var weaving = ((FabricClassLoader) Driver.loader).weaving;
+        return weaving == null ? new String[0] : weaving.applicationCode();
+    }
+
     /** H7: the weave's JSON summary, or null when the real Mixin does not run. */
     public static String mixinSummary() {
         var weaving = ((FabricClassLoader) Driver.loader).weaving;

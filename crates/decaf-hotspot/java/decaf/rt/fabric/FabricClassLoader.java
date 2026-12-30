@@ -158,6 +158,7 @@ final class FabricClassLoader extends ModClassLoader {
     private final int pluginStart;
     /** H7: the real Mixin weave for this mod set, or null when the Mixin libraries are absent. */
     final Weaving weaving;
+    private final boolean client;
     /** The class whose {@code main} starts the game on this side. */
     private final String launchClass;
     private final boolean checkGameFiles;
@@ -378,6 +379,7 @@ final class FabricClassLoader extends ModClassLoader {
         serverMaps = "SERVER".equals(side) && hasSurface(FABRIC_26_3);
         indigo = clientPlugin && hasSurface(FABRIC_26_3);
         lattice = versionReader && hasSurface(FABRIC_26_3) && !cacheResourceVisible;
+        client = !"SERVER".equals(side);
         launchClass = "SERVER".equals(side) ? "net.minecraft.server.Main" : "net.minecraft.client.main.Main";
         checkGameFiles = configKey.startsWith("game-file-effects-v2:");
         gameFileTweaks = table;
@@ -1134,6 +1136,16 @@ final class FabricClassLoader extends ModClassLoader {
     }
 
     @Override
+    public boolean lateApplicationCode() {
+        return weaving != null && weaving.lateApplicationCode();
+    }
+
+    @Override
+    public boolean client() {
+        return client;
+    }
+
+    @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
         // H9: this loader's own lookup (guards, the resource search) is LOOKUP; the parent's
         // load and findClass are timed inside it and charged to their own phases.
@@ -1161,7 +1173,16 @@ final class FabricClassLoader extends ModClassLoader {
             decaf.rt.sandbox.PluginCalls.counted(name.replace('.', '/') + "#<load>()V");
             if (refuses[index]) throw new Refused("Mixin transformation of " + name + " failed");
         }
-        Class<?> type = select(name, resolve);
+        Class<?> type;
+        try {
+            type = select(name, resolve);
+        } catch (ClassNotFoundException absent) {
+            decaf.rt.sandbox.RealLoads.absent(name.replace('.', '/'), client);
+            throw absent;
+        }
+        if (type.getClassLoader() != this && isShim(name.replace('.', '/'))) {
+            decaf.rt.sandbox.RealLoads.shim(this, name.replace('.', '/'));
+        }
         // H7: a class whose weave is uncertain counts on every load, a parent library's too.
         if (weaving != null) weaving.loaded(name);
         return type;
