@@ -42,6 +42,7 @@ final class Trials {
 
         @Override public Object read(Object self, int handle, String field) {
             Object v = answers.getOrDefault(field, COUNT);
+            if (v == COUNT) v = fact(self, field);
             if (v == COUNT && probe) v = invent(field);
             ask("get " + field + (v == COUNT ? " COUNT" : ""));
             return v;
@@ -60,8 +61,9 @@ final class Trials {
         }
 
         @Override public boolean current(Object self, String field) {
-            ask((self == null ? "static " : "left ") + field + (probe ? "" : " COUNT"));
-            return probe;
+            boolean leased = field.startsWith("net/minecraft/server/level/ServerLevel#ENTITY_COUNTER:");
+            ask((self == null ? "static " : "left ") + field + (leased ? " LEASED" : probe ? "" : " COUNT"));
+            return probe || leased;
         }
     }
 
@@ -111,13 +113,14 @@ final class Trials {
                 default -> Host.RUN;
             };
         }
-        if (levels.contains(self)) {
+        int at = levelAt(self);
+        if (at >= 0) {
             return switch (member) {
                 case "getServer()" -> server;
                 case "getGameTime()", "getDayTime()" -> 1L;
                 case "isClientSide()" -> false;
-                case "dimension()" -> dimensions.get(levels.indexOf(self));
-                case "players()" -> self == levels.get(0) ? List.of(player) : List.of();
+                case "dimension()" -> dimensions.get(at);
+                case "players()" -> at == 0 ? List.of(player) : List.of();
                 case "getDataStorage()" -> savedData == null ? Host.RUN : savedData;
                 default -> Host.RUN;
             };
@@ -135,6 +138,39 @@ final class Trials {
             };
         }
         return Host.RUN;
+    }
+
+    /** Which level it is, by identity: a host must never call a method of an object it answers for. */
+    private static int levelAt(Object o) {
+        for (int i = 0; i < levels.size(); i++) if (levels.get(i) == o) return i;
+        return -1;
+    }
+
+    /** Fields whose getter {@link #routed} answers: the same fact under another name. */
+    private static Object fact(Object self, String field) {
+        String name = field.substring(field.indexOf('#') + 1, field.indexOf(':'));
+        int at = levelAt(self);
+        if (self == server && name.equals("tickCount")) return 1;
+        if (self == server && name.equals("playerList")) return players;
+        if (self == players && name.equals("server")) return server;
+        if (at >= 0) {
+            switch (name) {
+                case "server" -> {
+                    return server;
+                }
+                case "isClientSide" -> {
+                    return false;
+                }
+                case "dimension" -> {
+                    return dimensions.get(at);
+                }
+                case "players" -> {
+                    return at == 0 ? List.of(player) : List.of();
+                }
+                default -> { }
+            }
+        }
+        return self == player && name.equals("uuid") ? WHO : Host.COUNT;
     }
 
     /** A value of the field's type. Nonsense, for the probe only. */
@@ -269,6 +305,9 @@ final class Trials {
                 states.put(b, type("net.minecraft.world.level.block.Block").getMethod("defaultBlockState").invoke(block));
             }
             homes();
+            // The host lends this JVM a block of entity ids that it will not use itself.
+            ((java.util.concurrent.atomic.AtomicInteger) field(null, type("net.minecraft.server.level.ServerLevel"), "ENTITY_COUNTER"))
+                .set(1 << 30);
             for (String s : new String[] {"END_SERVER_TICK", "START_SERVER_TICK", "END_LEVEL_TICK", "START_LEVEL_TICK"}) {
                 find("ServerTickEvents", s);
             }
@@ -284,6 +323,7 @@ final class Trials {
             return;
         }
         part(() -> listen("strict"));
+        part(Trials::show);
         part(() -> {
             savedData = storage();
             listen("strict, with real saved data");
@@ -425,15 +465,24 @@ final class Trials {
         out("# " + holder + "." + event + ": " + all.length + " listeners");
     }
 
+    /** What a listener left behind: {@code realswap.show=class#static field#field} of a mod. */
+    static void show() throws Exception {
+        String what = System.getProperty("realswap.show");
+        if (what == null) return;
+        String[] p = what.split("#");
+        out("left behind: " + what + " = " + field(field(null, type(p[0]), p[1]), type(p[0]), p[2]) + ", the player is " + WHO);
+    }
+
     static void listen(String way) {
         out("");
         Map<String, Integer> ends = new TreeMap<>();
         for (Listener l : listeners) {
             Object on = l.event.contains("LEVEL") ? levels.get(0) : server;
             String end = trial(l.event + " " + l.name + ", " + way, true, () -> l.fire.invoke(l.it, on));
-            boolean clean = end.startsWith("returned") && Guard.counts().isEmpty();
-            ends.merge(l.event + ": " + (clean ? asked.isEmpty() ? "returned, asked nothing" : "returned, every ask answered"
-                : end.startsWith("returned") ? "returned after a count it caught" : end.startsWith("COUNTED") ? "counted" : "threw"), 1, Integer::sum);
+            boolean back = end.startsWith("returned");
+            boolean counted = !Guard.counts().isEmpty();
+            ends.merge(l.event + ": " + (counted ? back ? "counted, and the mod caught it" : "counted"
+                : !back ? "threw" : asked.isEmpty() ? "returned, asked nothing" : "returned, every ask answered"), 1, Integer::sum);
         }
         ends.forEach((k, v) -> out("# " + way + " " + k + ": " + v));
     }
@@ -443,7 +492,7 @@ final class Trials {
         out("");
         Object registry = type("net.minecraft.core.registries.BuiltInRegistries").getField("ENTITY_TYPE").get(null);
         Class<?> level = type("net.minecraft.world.level.Level");
-        Object host = level();
+        Object host = levels.get(0);
         Map<String, Integer> ends = new TreeMap<>();
         int n = 0;
         for (Object t : named(registry)) {
@@ -495,7 +544,7 @@ final class Trials {
         Class<?> state = type("net.minecraft.world.level.block.state.BlockState");
         Class<?> pos = type("net.minecraft.core.BlockPos");
         Object zero = pos.getField("ZERO").get(null);
-        Object host = level();
+        Object host = levels.get(0);
         Map<String, Integer> ends = new TreeMap<>();
         int n = 0;
         for (Object t : named(registry)) {
@@ -515,7 +564,11 @@ final class Trials {
             if (held[1] == null) continue;
             Method getTicker = type("net.minecraft.world.level.block.EntityBlock").getMethod("getTicker",
                 type("net.minecraft.world.level.Level"), state, beType);
-            Method tick = type("net.minecraft.world.level.block.entity.BlockEntityTicker").getMethods()[0];
+            Method tick = null;
+            for (Method m : type("net.minecraft.world.level.block.entity.BlockEntityTicker").getMethods()) {
+                if (java.lang.reflect.Modifier.isAbstract(m.getModifiers())) tick = m;
+            }
+            Method fire = tick;
             for (int way = 0; way < 2; way++) {
                 probe = way == 1;
                 String did = trial("tick " + id + (probe ? ", PROBE" : ", strict"), true, () -> {
@@ -523,7 +576,7 @@ final class Trials {
                         .invoke(held[1], host);
                     Object ticker = getTicker.invoke(block, host, held[0], t);
                     if (ticker == null) return "no ticker";
-                    tick.invoke(ticker, host, zero, held[0], held[1]);
+                    fire.invoke(ticker, host, zero, held[0], held[1]);
                     return "ticked";
                 });
                 ends.merge((probe ? "probe tick: " : "tick: ") + did.replaceAll(" on a .*|\\[.*|'.*", ""), 1, Integer::sum);

@@ -36,11 +36,19 @@ abstract class Memory {
 
     abstract void putDouble(Object o, long at, double v);
 
+    abstract Object getReference(Object o, long at);
+
     abstract void putReference(Object o, long at, Object v);
 
     abstract long objectFieldOffset(Field f);
 
     abstract long objectFieldOffset(Class<?> c, String name);
+
+    abstract Object staticFieldBase(Field f);
+
+    abstract long staticFieldOffset(Field f);
+
+    abstract void ensureClassInitialized(Class<?> c);
 
     abstract Object allocateInstance(Class<?> c) throws InstantiationException;
 

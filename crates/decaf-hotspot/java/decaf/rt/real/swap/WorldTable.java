@@ -104,8 +104,18 @@ public final class WorldTable {
     /** Fields the version file declares true at the stop, with the reason. */
     public final Map<String, String> current;
     final Map<String, Type> types;
+    /** Fields that hold containers inside a container or value ({@link FieldUse}). */
+    final java.util.Set<String> nested;
+    /** A hash of every method the jar declares, sorted. */
+    private final long[] methods;
 
-    private WorldTable(Version version, Map<String, Type> types) {
+    /** What is read from a jar or from the cache. */
+    private record Parsed(Map<String, Type> types, java.util.Set<String> nested, long[] methods) {}
+
+    private WorldTable(Version version, Parsed parsed) {
+        Map<String, Type> types = parsed.types;
+        this.nested = parsed.nested;
+        this.methods = parsed.methods;
         this.version = version.name;
         this.gameSha256 = version.sha256;
         this.roots = version.roots;
@@ -124,6 +134,18 @@ public final class WorldTable {
 
     public Iterable<Type> types() {
         return types.values();
+    }
+
+    /** Whether the jar declares this method. Another method of a game class came from a Mixin. */
+    boolean declares(String owner, String nameAndType) {
+        return java.util.Arrays.binarySearch(methods, hash(owner, nameAndType)) >= 0;
+    }
+
+    private static long hash(String owner, String nameAndType) {
+        long h = 0xcbf29ce484222325L;
+        String s = owner + "#" + nameAndType;
+        for (int i = 0; i < s.length(); i++) h = (h ^ s.charAt(i)) * 0x100000001b3L;
+        return h;
     }
 
     private boolean isWorld(Type t) {
@@ -188,12 +210,12 @@ public final class WorldTable {
         if (!sha.equals(v.sha256)) {
             throw new IOException("refused: " + versionFile.getFileName() + " is for another game jar than " + sha);
         }
-        String head = "decaf-world-table 4 " + sha;
+        String head = "decaf-world-table 7 " + sha;
         if (cache != null && Files.isRegularFile(cache)) {
-            Map<String, Type> types = decode(Files.readString(cache), head);
+            Parsed types = decode(Files.readString(cache), head);
             if (types != null) return new WorldTable(v, types);
         }
-        Map<String, Type> types = build(classes(Files.readAllBytes(gameJar)));
+        Parsed types = build(classes(Files.readAllBytes(gameJar)));
         if (cache != null) {
             Path tmp = Files.createTempFile(cache.toAbsolutePath().getParent(), "world", ".tmp");
             Files.writeString(tmp, encode(types, head));
@@ -226,9 +248,10 @@ public final class WorldTable {
         return nested.isEmpty() ? out : classes(nested.getFirst());
     }
 
-    static Map<String, Type> build(List<byte[]> classes) {
-        FieldUse use = new FieldUse();
+    private static Parsed build(List<byte[]> classes) {
         Map<String, Type> types = new TreeMap<>();
+        java.util.Set<String> nested = new java.util.TreeSet<>();
+        List<Long> methods = new ArrayList<>();
         for (byte[] b : classes) {
             ClassModel m = ClassFile.of().parse(b);
             String name = m.thisClass().asInternalName();
@@ -241,22 +264,23 @@ public final class WorldTable {
                 String key = f.fieldName().stringValue() + ":" + f.fieldType().stringValue();
                 (f.flags().has(AccessFlag.STATIC) ? t.statics : t.fields).put(key, Kind.FIXED);
             }
-            use.read(m);
+            FieldUse.nested(m, nested);
+            for (var mm : m.methods()) {
+                methods.add(hash(name, mm.methodName().stringValue() + mm.methodType().stringValue()));
+            }
         }
+        // An instruction may name a subclass as the owner of a field.
+        FieldUse use = new FieldUse(nested, key -> {
+            int h = key.indexOf('#');
+            Type t = declaring(types, key.substring(0, h), key.substring(h + 1));
+            return t == null ? key : t.name + key.substring(h);
+        });
+        for (byte[] b : classes) use.read(ClassFile.of().parse(b));
         for (Type t : types.values()) {
             t.fields.replaceAll((f, k) -> use.kind(t.name + "#" + f));
             t.statics.replaceAll((f, k) -> use.kind(t.name + "#" + f));
         }
-        // An instruction may name a subclass as the owner: move what it did to the declaring class.
-        for (String key : use.changed()) {
-            int h = key.indexOf('#');
-            String f = key.substring(h + 1);
-            Type t = declaring(types, key.substring(0, h), f);
-            if (t == null) continue;
-            Kind k = use.kind(key);
-            (t.fields.containsKey(f) ? t.fields : t.statics).merge(f, k, (a, b) -> a.compareTo(b) >= 0 ? a : b);
-        }
-        return types;
+        return new Parsed(types, nested, methods.stream().mapToLong(Long::longValue).sorted().toArray());
     }
 
     /** Where the JVM resolves a field reference (JVMS 5.4.3.2), as far as game classes go. */
@@ -275,9 +299,11 @@ public final class WorldTable {
         return declaring(types, owner, field);
     }
 
-    private static String encode(Map<String, Type> types, String head) {
+    private static String encode(Parsed p, String head) {
         StringBuilder out = new StringBuilder(head).append('\n');
-        for (Type t : types.values()) {
+        for (String n : p.nested) out.append("N ").append(n).append('\n');
+        for (long h : p.methods) out.append("M ").append(Long.toHexString(h)).append('\n');
+        for (Type t : p.types.values()) {
             out.append("C ").append(t.name).append(' ').append(t.superName).append(' ')
                 .append(t.isInterface ? 'i' : t.isRecord ? 'r' : 'c');
             t.interfaces.forEach(i -> out.append(' ').append(i));
@@ -288,13 +314,17 @@ public final class WorldTable {
         return out.append("end\n").toString();
     }
 
-    private static Map<String, Type> decode(String text, String head) throws IOException {
+    private static Parsed decode(String text, String head) throws IOException {
         Map<String, Type> types = new TreeMap<>();
+        java.util.Set<String> nested = new java.util.HashSet<>();
+        List<Long> methods = new ArrayList<>();
         try (BufferedReader in = new BufferedReader(new StringReader(text))) {
             if (!head.equals(in.readLine())) return null;
             Type t = null;
             for (String line; (line = in.readLine()) != null; ) {
-                if (line.equals("end")) return types;
+                if (line.equals("end")) {
+                    return new Parsed(types, nested, methods.stream().mapToLong(Long::longValue).toArray());
+                }
                 String[] p = line.split(" ");
                 switch (p[0]) {
                     case "C" -> {
@@ -302,6 +332,8 @@ public final class WorldTable {
                         t.interfaces.addAll(List.of(p).subList(4, p.length));
                         types.put(p[1], t);
                     }
+                    case "N" -> nested.add(p[1]);
+                    case "M" -> methods.add(Long.parseUnsignedLong(p[1], 16));
                     case "F" -> t.fields.put(p[1], Kind.valueOf(p[2]));
                     case "S" -> t.statics.put(p[1], Kind.valueOf(p[2]));
                     default -> {

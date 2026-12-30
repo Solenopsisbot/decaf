@@ -85,6 +85,7 @@ public final class Rewriter {
     static final AtomicLong reads = new AtomicLong();
     static final AtomicLong writes = new AtomicLong();
     static final AtomicLong statics = new AtomicLong();
+    static final AtomicLong lentReads = new AtomicLong();
     static final AtomicLong indirect = new AtomicLong();
     static final AtomicLong methods = new AtomicLong();
     static final AtomicLong wovenMethods = new AtomicLong();
@@ -114,6 +115,22 @@ public final class Rewriter {
         return t != null && t.name.equals(t.markRoot);
     }
 
+    /** A class of the game jar: its changeable fields are checked, or it has none. */
+    static boolean game(Class<?> c) {
+        return table.type(c.getName().replace('.', '/')) != null;
+    }
+
+    /** The id of a static field of the game that this class has or inherits, or -1. */
+    static int staticField(Class<?> c, String field) {
+        Site s = staticWrite(c.getName().replace('.', '/'), field, c.getClassLoader());
+        return s == null ? -1 : s.id;
+    }
+
+    /** Whether what this field of a game class refers to can change behind it. */
+    static boolean followed(String key) {
+        return table.type(key.substring(0, key.indexOf('#'))) != null && FieldUse.followed(key, table.nested);
+    }
+
     /** The id of a field that reflection or a handle names. */
     static int field(String owner, String name, String desc) {
         Site s = site(owner, name + desc, null, true);
@@ -128,6 +145,7 @@ public final class Rewriter {
         m.put("instance reads checked", reads.get());
         m.put("instance writes checked", writes.get());
         m.put("static accesses checked", statics.get());
+        m.put("reads that lend a game container to a mod", lentReads.get());
         m.put("reflective, handle, offset and updater sites", indirect.get());
         m.put("writes before super() left alone", beforeSuper.get());
         m.put("classes given the mark", marked.get());
@@ -228,12 +246,23 @@ public final class Rewriter {
         if (d == null) {
             // Declared by a mod's subclass or added by a Mixin. A host-backed object has it unset.
             if (!o.world && !o.game) return null;
+            if (o.game) return new Site(Guard.added(owner, name, desc), false);
             return new Site(Guard.member(owner, name, desc, false, false), false);
         }
         WorldTable.Kind k = d.fields.get(field);
         if (k == null) return null;
         boolean stale = k != WorldTable.Kind.FIXED && !table.current.containsKey(d.name + "#" + field);
+        if (stale && k != WorldTable.Kind.WRITTEN) return new Site(Guard.setOnce(d.name, name, desc), false);
         return new Site(Guard.member(d.name, name, desc, stale, false), false);
+    }
+
+    /** A static field of the game that code outside its class initializer writes, whatever the jar does with it. */
+    private static Site staticWrite(String owner, String field, ClassLoader loader) {
+        WorldTable.Type d = declaring(loader, owner, field);
+        if (d == null || !d.statics.containsKey(field)) return null;
+        int colon = field.indexOf(':');
+        boolean stale = d.statics.get(field) != WorldTable.Kind.FIXED && !table.current.containsKey(d.name + "#" + field);
+        return new Site(Guard.member(d.name, field.substring(0, colon), field.substring(colon), stale, false), true);
     }
 
     private static WorldTable.Type declaring(ClassLoader loader, String owner, String field) {
@@ -439,6 +468,8 @@ public final class Rewriter {
             /** Still before super() or this(). */
             boolean raw;
             int pendingNew;
+            /** Game fields whose container this method changes or lets go of. */
+            private Set<String> lent;
 
             Body(ClassModel m, MethodModel method, CodeModel code) {
                 this.method = method;
@@ -580,10 +611,71 @@ public final class Rewriter {
                 }
             }
 
+            /**
+             * Whether code of a mod gets hold of a container the game made. The game may only ever
+             * read it: then no other check stands in the way, and what the mod does to it would
+             * reach nobody. Returns the field's member, or -1.
+             */
+            int lends(FieldInstruction f, String field) {
+                if (f.opcode() != Opcode.GETFIELD && f.opcode() != Opcode.GETSTATIC) return -1;
+                String owner = f.owner().asInternalName();
+                WorldTable.Type d = Rewriter.declaring(loader, owner, field);
+                if (d == null) return -1;
+                String key = d.name + "#" + field;
+                if (!FieldUse.followed(key, table.nested)) return -1;
+                WorldTable.Kind k = (d.fields.containsKey(field) ? d.fields : d.statics).get(field);
+                boolean mods = Work.this.type == null || k == WorldTable.Kind.FIXED || k == WorldTable.Kind.SHARED
+                    || !table.declares(name, methodName + method.methodType().stringValue()) || merged(method);
+                if (!mods) return -1;
+                if (lent == null) {
+                    FieldUse use = new FieldUse(table.nested, x -> {
+                        int h = x.indexOf('#');
+                        WorldTable.Type t = Rewriter.declaring(loader, x.substring(0, h), x.substring(h + 1));
+                        return t == null ? x : t.name + x.substring(h);
+                    });
+                    use.read(name, method);
+                    lent = use.changed();
+                }
+                if (!lent.contains(key)) return -1;
+                boolean stale = k != WorldTable.Kind.FIXED && !table.current.containsKey(key);
+                int colon = field.indexOf(':');
+                return Guard.member(d.name, field.substring(0, colon), field.substring(colon), stale, false);
+            }
+
+            /** An {@code @Overwrite} has the name of the game's own method. */
+            static boolean merged(MethodModel m) {
+                return m.findAttribute(Attributes.runtimeVisibleAnnotations()).stream().flatMap(a -> a.annotations().stream())
+                    .anyMatch(a -> a.className().stringValue().endsWith("/MixinMerged;"));
+            }
+
             void field(CodeBuilder c, FieldInstruction f) {
                 boolean isStaticField = f.opcode() == Opcode.GETSTATIC || f.opcode() == Opcode.PUTSTATIC;
                 String owner = f.owner().asInternalName();
-                Site s = site(owner, f.name().stringValue() + ":" + f.type().stringValue(), loader, isStaticField);
+                String field = f.name().stringValue() + ":" + f.type().stringValue();
+                boolean making = isStaticField && methodName.equals("<clinit>") && owner.equals(name);
+                int lends = making ? -1 : lends(f, field);
+                if (lends >= 0) {
+                    lentReads.incrementAndGet();
+                    changed = true;
+                    if (!isStaticField) c.dup().loadConstant(lends).invokestatic(GUARD, "lentRead", READ);
+                }
+                if (f.opcode() == Opcode.PUTSTATIC && !making) {
+                    Site w = staticWrite(owner, field, loader);
+                    if (w != null) {
+                        c.loadConstant(w.id).invokestatic(GUARD, "sharedWrite",
+                            MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int));
+                        statics.incrementAndGet();
+                        changed = true;
+                    }
+                    c.with(f);
+                    return;
+                }
+                checked(c, f, owner, field, isStaticField);
+                if (lends >= 0 && isStaticField) c.dup().loadConstant(lends).invokestatic(GUARD, "lent", READ);
+            }
+
+            void checked(CodeBuilder c, FieldInstruction f, String owner, String field, boolean isStaticField) {
+                Site s = site(owner, field, loader, isStaticField);
                 if (s == null) {
                     c.with(f);
                     return;
@@ -687,6 +779,16 @@ public final class Rewriter {
 
             void lookup(CodeBuilder c, InvokeInstruction i, String n, MethodTypeDesc t) {
                 switch (n) {
+                    case "findStaticGetter", "findStaticSetter", "findStaticVarHandle" -> {
+                        int[] slots = spill(c, t, 0);
+                        restore(c, t, slots, 0);
+                        c.with(i).aload(slots[0]).aload(slots[1]).aload(slots[2]);
+                        ClassDesc h = n.equals("findStaticVarHandle") ? VAR : HANDLE;
+                        c.loadConstant(n.equals("findStaticSetter") ? 1 : 0).invokestatic(GUARD, "staticHandle",
+                            MethodTypeDesc.of(h, h, ConstantDescs.CD_Class, ConstantDescs.CD_String, ConstantDescs.CD_Class,
+                                ConstantDescs.CD_boolean));
+                        hit();
+                    }
                     case "findGetter", "findSetter", "findVarHandle" -> {
                         int[] slots = spill(c, t, 0);
                         restore(c, t, slots, 0);

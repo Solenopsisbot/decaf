@@ -131,7 +131,7 @@ public final class Rig {
      */
     private static final class Digests implements ClassFileTransformer {
         private static final java.util.regex.Pattern SESSION = java.util.regex.Pattern.compile(
-            "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?<=[mf]d)[0-9a-f]{6}(?=\\$)");
+            "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|(?<=[mf]d\\$?)[0-9a-f]{6}(?=\\$)");
         private final BufferedWriter out;
 
         Digests() throws IOException {

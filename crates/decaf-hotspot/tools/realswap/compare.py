@@ -25,16 +25,25 @@ x, y = outcomes(a), outcomes(b)
 print('entrypoints', len(x), len(y), 'equal with order:', x == y, Counter(o[2] for o in x), Counter(o[2] for o in y))
 print('  only a', sorted(set(x) - set(y)), 'only b', sorted(set(y) - set(x)))
 
-ra, rb = lines(a, 'registry.tsv'), lines(b, 'registry.tsv')
-kinds = defaultdict(lambda: ([], []))
-for i, rows in enumerate((ra, rb)):
-    for r in rows:
-        kinds[r.split('\t')[0]][i].append(r)
-for k, (p, q) in kinds.items():
-    print('registry rows', k, len(p), len(q), 'same rows:', Counter(p) == Counter(q), 'same order:', p == q,
-          'differ', sum((Counter(p) - Counter(q)).values()), sum((Counter(q) - Counter(p)).values()))
 
-fa, fb = (dict(reversed(r.split('  ', 1)) for r in lines(d, 'tree.sha256')) for d in (a, b))
+
+def registries(run):
+    """Kind and registry to its ids in order. The recorder's `hash` rows are identity hashes, which differ in every launch."""
+    out = defaultdict(list)
+    for r in lines(run, 'registry.tsv'):
+        kind, registry, _, name = r.split('\t')
+        if kind != 'hash':
+            out[kind, registry].append(name)
+    return out
+
+
+ra, rb = registries(a), registries(b)
+print('registries', len(ra), len(rb), 'rows', sum(map(len, ra.values())), sum(map(len, rb.values())), 'with other ids:',
+      [k for k in sorted(set(ra) | set(rb)) if Counter(ra[k]) != Counter(rb[k])])
+moved = {k: sum(p != q for p, q in zip(ra[k], rb[k])) for k in sorted(ra) if ra[k] != rb[k]}
+print('  same ids in another order:', len(moved), 'registries,', sum(moved.values()), 'places', sorted({k[1] for k in moved}))
+
+fa, fb = ({r[66:].removeprefix('./').removeprefix('game/'): r[:64] for r in lines(d, 'tree.sha256')} for d in (a, b))
 print('files', len(fa), len(fb), 'only a', sorted(set(fa) - set(fb)), 'only b', sorted(set(fb) - set(fa)),
       'content differs', sorted(p for p in fa if p in fb and fa[p] != fb[p]))
 

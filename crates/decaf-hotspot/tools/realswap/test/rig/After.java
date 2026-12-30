@@ -13,11 +13,14 @@ import java.util.Map;
 
 import g.Bag;
 import g.Living;
+import g.Rules;
+import g.Shelf;
 import g.Stone;
 import g.Store;
 import g.Thing;
 import m.Pet;
 import m.Reads;
+import m.Takes;
 import m.Writes;
 
 /** The tests after the stop. Started on the class path, with {@link Guard} on the boot path. */
@@ -56,6 +59,8 @@ public final class After {
     static final Map<String, Object> ANSWERS = new HashMap<>();
     static final Map<String, Object> PUT = new HashMap<>();
     static final List<String> CURRENT = new ArrayList<>();
+    static final List<Object> FIXED = new ArrayList<>();
+    static final List<String> LENT = new ArrayList<>();
     static Object method = Host.RUN;
     static boolean weaves;
 
@@ -64,6 +69,8 @@ public final class After {
         Store store = new Store(8);
         Bag bag = new Bag(1, new ArrayList<>());
         Stone stone = new Stone(2);
+        Shelf[] shelves = {new Shelf("text", Map.of("a", List.of("b"))), new Shelf(new StringBuilder("x"), Map.of("a", new ArrayList<>())),
+            new Shelf(List.of(List.of(new int[0])), new HashMap<>()), new Shelf(stone, null)};
         check(Guard.class.getClassLoader() == null, "Guard is on the boot path");
 
         // A handle constant is the one access with nothing to stand before: it must be reported.
@@ -77,6 +84,8 @@ public final class After {
             }
         }.define();
 
+        Rules rules = new Rules();
+        check(Integer.valueOf(5).equals(Takes.read()), "before the stop nothing is checked");
         List<String> open = Guard.stop(new Host() {
             @Override public Object read(Object self, int handle, String field) {
                 return ANSWERS.getOrDefault(field, COUNT);
@@ -96,6 +105,14 @@ public final class After {
                 return weaves;
             }
 
+            @Override public boolean lends(Object self, String field) {
+                return LENT.contains(field);
+            }
+
+            @Override public boolean fixed(Object v) {
+                return FIXED.contains(v);
+            }
+
             @Override public boolean current(Object self, String field) {
                 return CURRENT.contains(field);
             }
@@ -104,7 +121,11 @@ public final class After {
 
         hostBacked();
         real(early, store, bag, stone);
+        shelves(shelves);
+        lent(rules);
         methods();
+        added();
+        answers();
         System.out.println(checks + " checks, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }
@@ -233,6 +254,55 @@ public final class After {
         check(Guard.counts().values().stream().mapToLong(Long::longValue).sum() == before, "and none of it counts");
     }
 
+    /** Objects from before the stop whose fields are set once: the value decides. */
+    static void shelves(Shelf[] s) {
+        check(of(s[0]::count) == THREW, "a map whose lists grow");
+        check("text".equals(of(s[0]::label)), "a string behind an Object field");
+        check(of(s[1]::label) == THREW, "a builder behind an Object field");
+        check(of(s[2]::label) == THREW, "an array deep inside a constant list");
+        check(of(s[3]::label) instanceof Stone, "a game object behind an Object field");
+        check("b".equals(of(() -> s[0].name(1))), "an array that is only read");
+        check(Integer.valueOf(1).equals(of(() -> s[0].size("a"))), "a map that is only read");
+        check(List.of("b").equals(of(() -> s[0].given("a"))), "constant all the way down");
+        check(of(() -> s[1].given("a")) == THREW, "a constant map of a list that can grow");
+        check(of(() -> s[2].given("a")) == THREW, "a map that can grow");
+        check(!(of(() -> s[3].given("a")) == THREW), "null stays null");
+        Shelf late = new Shelf(new StringBuilder(), new HashMap<>());
+        check(Integer.valueOf(1).equals(of(late::count)), "an object made after the stop is its own");
+    }
+
+    /** A container the game only reads, in the hands of a mod. */
+    static void lent(Rules rules) throws Throwable {
+        check(Integer.valueOf(5).equals(of(Takes::read)), "a mod that only reads");
+        check(Integer.valueOf(2).equals(of(() -> Takes.cell(rules))), "a mod that only reads an array");
+        check(List.of("a").equals(of(Takes::name)), "a constant list may go anywhere");
+        check(Integer.valueOf(1).equals(of(() -> Rules.of("a"))) && Integer.valueOf(1).equals(of(() -> rules.cell(0))), "the game's own reads");
+        for (var e : Takes.bad(rules).entrySet()) check(of(() -> e.getValue().call()) == THREW, e.getKey());
+        check(Integer.valueOf(5).equals(of(Takes::read)), "nothing was changed");
+        LENT.add("g/Rules#TABLE:Ljava/util/Map;");
+        check(of(() -> Takes.bad(rules).get("hands a static map on").call()) == Rules.TABLE, "unless the host lends it");
+        LENT.clear();
+    }
+
+    /** An object of a class nobody has looked at is an answer only when the host speaks for it. */
+    static void answers() throws Throwable {
+        Living l = (Living) Guard.allocate(Living.class, 40);
+        Object[] good = {null, new java.util.UUID(1, 2), "text", 4, new Stone(1), l, List.of(1), java.util.Optional.empty()};
+        for (Object v : good) {
+            ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", v);
+            check(of(() -> l.owner) == v, "a fixed answer: " + v);
+        }
+        for (Object v : new Object[] {new java.util.Date(0), new StringBuilder(), new java.util.HashMap<>(), new int[0]}) {
+            ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", v);
+            check(of(() -> l.owner) == THREW, "an answer somebody can change: " + v.getClass());
+        }
+        java.util.Date d = new java.util.Date(0);
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", d);
+        FIXED.add(d);
+        check(of(() -> l.owner) == d, "unless the host speaks for it");
+        ANSWERS.clear();
+    }
+
     static void methods() throws Throwable {
         Living l = (Living) Guard.allocate(Living.class, 20);
         method = Host.COUNT;
@@ -262,5 +332,30 @@ public final class After {
         weaves = false;
         check(!Rewriter.woven().contains("g/Thing#age()I"), "an unchanged method is not woven");
         ANSWERS.clear();
+    }
+
+    /** A field a Mixin added: the object's own from the first write, unknown before it. */
+    static void added() throws Throwable {
+        method = Host.RUN;
+        var get = java.lang.invoke.MethodHandles.publicLookup().unreflect(Thing.class.getMethod("mod$extra"));
+        var put = java.lang.invoke.MethodHandles.publicLookup().unreflect(Thing.class.getMethod("mod$extra", int.class));
+        Living one = (Living) Guard.allocate(Living.class, 30);
+        Living two = (Living) Guard.allocate(Living.class, 31);
+        Object[] many = new Object[200];
+        PUT.clear();
+        check(of(() -> get.invoke(one)) == THREW, "an added field before a mod wrote it");
+        check(of(() -> put.invoke(one, 5)) == null, "a mod writes it");
+        check(Integer.valueOf(5).equals(of(() -> get.invoke(one))), "and reads it back");
+        check(of(() -> get.invoke(two)) == THREW, "another object still has none");
+        check(PUT.isEmpty(), "the host is not told");
+        check(of(() -> one.health) == THREW, "the game's own field next to it is still asked for");
+        for (int i = 0; i < many.length; i++) {
+            many[i] = Guard.allocate(Living.class, 100 + i);
+            put.invoke(many[i], i);
+        }
+        for (int i = 0; i < many.length; i++) {
+            Object o = many[i];
+            check(Integer.valueOf(i).equals(of(() -> get.invoke(o))), "own value " + i);
+        }
     }
 }

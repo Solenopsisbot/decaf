@@ -7,7 +7,6 @@ import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +47,10 @@ public final class Guard {
         /** Game code can change the field after startup, and the version file does not vouch for it. */
         final boolean stale;
         final boolean woven;
+        /** An instance field a Mixin added to a game class: the host has never heard of it. */
+        volatile boolean added;
+        /** Only what the field refers to can change, not the reference itself. */
+        volatile boolean setOnce;
         volatile long offset = -1;
 
         Member(String owner, String name, String desc, boolean stale, boolean woven) {
@@ -74,6 +77,13 @@ public final class Guard {
 
     // ---- the transform's side -------------------------------------------------------------
 
+    /** The same for an instance field that keeps the reference its constructor gave it. */
+    static int setOnce(String owner, String name, String desc) {
+        int id = member(owner, name, desc, true, false);
+        members[id].setOnce = true;
+        return id;
+    }
+
     static synchronized int member(String owner, String name, String desc, boolean stale, boolean woven) {
         String key = owner + "#" + name + desc;
         Integer known = ids.get(key);
@@ -87,6 +97,13 @@ public final class Guard {
         members[used] = new Member(owner, name, desc, stale, woven);
         ids.put(key, used);
         return used++;
+    }
+
+    /** The same for an instance field that a Mixin added to a game class. */
+    static int added(String owner, String name, String desc) {
+        int id = member(owner, name, desc, false, false);
+        members[id].added = true;
+        return id;
     }
 
     /** An access the transform saw and cannot check. It must be empty at the stop. */
@@ -189,6 +206,10 @@ public final class Guard {
             left(o, m);
             return;
         }
+        if (m.added && OWN.containsKey(new Own(o, offset(o, m), null))) {
+            add(answers, "own " + m.key);
+            return;
+        }
         Object v = host.read(o, mark, m.key);
         if (v == Host.COUNT) throw count("get " + m.key, o);
         fits(v, m.desc, o, "get " + m.key);
@@ -196,11 +217,67 @@ public final class Guard {
         store(o, offset(o, m), m.desc, v);
     }
 
+    /**
+     * The fields Mixins added to host-backed objects and mods' code has written since. Only code
+     * in this JVM can reach such a field, so from its first write on the object's own memory is
+     * right. Before that it is not: the constructor that may have set it never ran here.
+     *
+     * <p>This holds as long as the host keeps the one Java object of a handle alive.
+     */
+    private static final Map<Own, Boolean> OWN = new ConcurrentHashMap<>();
+    private static final java.lang.ref.ReferenceQueue<Object> GONE = new java.lang.ref.ReferenceQueue<>();
+
+    private static final class Own extends java.lang.ref.WeakReference<Object> {
+        private final long at;
+        private final int hash;
+
+        Own(Object o, long at, java.lang.ref.ReferenceQueue<Object> gone) {
+            super(o, gone);
+            this.at = at;
+            this.hash = System.identityHashCode(o) * 31 + (int) at;
+        }
+
+        @Override public int hashCode() {
+            return hash;
+        }
+
+        @Override public boolean equals(Object x) {
+            if (x == this) return true;
+            Object o = get();
+            return o != null && x instanceof Own k && k.at == at && k.get() == o;
+        }
+    }
+
     /** An object from before the stop: true unless later game code would have changed the field. */
     private static void left(Object o, Member m) {
         if (!m.stale) return;
+        if (m.setOnce && settled(U.getReference(o, offset(o, m)), 0, new int[] {256})) return;
         if (!host.current(o, m.key)) throw count("stale " + m.key, o);
         add(answers, "current " + m.key);
+    }
+
+    /** Before a {@code getfield} whose container the method around it changes or lets go of. */
+    public static void lentRead(Object o, int id) {
+        if (epoch == 0 || o == null) return;
+        lends(o, members[id]);
+    }
+
+    private static void lends(Object o, Member m) {
+        long at = markOffset(o.getClass());
+        // Without a mark nothing says when the object was made.
+        if (at >= 0 && U.getInt(o, at) != 0) return;
+        lent(U.getReference(o, offset(o, m)), o, m);
+    }
+
+    /** After such a {@code getstatic}. */
+    public static void lent(Object v, int id) {
+        if (epoch != 0) lent(v, null, members[id]);
+    }
+
+    private static void lent(Object v, Object o, Member m) {
+        if (settled(v, 0, new int[] {256})) return;
+        if (!host.lends(o, m.key)) throw count("lend " + m.key, o);
+        add(answers, "lend " + m.key);
     }
 
     /** Before {@code putfield}. */
@@ -259,6 +336,12 @@ public final class Guard {
             add(answers, "current " + m.key);
             return;
         }
+        if (m.added) {
+            OWN.put(new Own(o, offset(o, m), GONE), true);
+            for (Object dead; (dead = GONE.poll()) != null; ) OWN.remove(dead);
+            add(answers, "own " + m.key);
+            return;
+        }
         if (!host.write(o, mark, m.key, v)) throw count("put " + m.key, o);
         add(answers, "put " + m.key);
     }
@@ -274,8 +357,22 @@ public final class Guard {
     /** Before {@code getstatic} or {@code putstatic} of a field that play changes. */
     public static void shared(int id) {
         if (epoch == 0) return;
-        Member m = members[id];
+        shared(members[id]);
+    }
+
+    private static void shared(Member m) {
         if (!host.current(null, m.key)) throw count("static " + m.key, null);
+        add(answers, "current " + m.key);
+    }
+
+    /** Before {@code putstatic} of any game field outside the class initializer. */
+    public static void sharedWrite(int id) {
+        if (epoch == 0) return;
+        sharedWrite(members[id]);
+    }
+
+    private static void sharedWrite(Member m) {
+        if (!host.current(null, m.key)) throw count("late write static " + m.key, null);
         add(answers, "current " + m.key);
     }
 
@@ -348,30 +445,27 @@ public final class Guard {
     public static void reflectRead(Field f, Object o) {
         if (epoch == 0 || f == null) return;
         if (Modifier.isStatic(f.getModifiers())) {
-            reflectStatic(f);
+            if (!Rewriter.game(f.getDeclaringClass())) return;
+            Member m = reflected(f);
+            if (m.stale) shared(m);
+            if (!Rewriter.followed(m.key)) return;
+            U.ensureClassInitialized(f.getDeclaringClass());
+            lent(U.getReference(U.staticFieldBase(f), U.staticFieldOffset(f)), null, m);
             return;
         }
         if (o == null || !f.getDeclaringClass().isInstance(o)) return;
-        long at = markOffset(o.getClass());
-        if (at >= 0 && U.getInt(o, at) != REAL) slowRead(o, reflected(f), -1);
+        namedRead(reflected(f), o);
     }
 
     public static void reflectWrite(Field f, Object o, Object v) {
         if (epoch == 0 || f == null) return;
         if (Modifier.isStatic(f.getModifiers())) {
-            reflectStatic(f);
+            if (Rewriter.game(f.getDeclaringClass())) sharedWrite(reflected(f));
             return;
         }
         if (o == null || !f.getDeclaringClass().isInstance(o)) return;
         long at = markOffset(o.getClass());
         if (at >= 0 && U.getInt(o, at) != REAL) slowWrite(o, v, reflected(f), -1);
-    }
-
-    private static void reflectStatic(Field f) {
-        Member m = reflected(f);
-        if (!m.stale) return;
-        if (!host.current(null, m.key)) throw count("static " + m.key, null);
-        add(answers, "current " + m.key);
     }
 
     private static Member reflected(Field f) {
@@ -382,7 +476,12 @@ public final class Guard {
 
     /** Before an access that names no field: {@code Unsafe}, an updater, a var handle. */
     public static void raw(Object o) {
-        if (epoch == 0 || o == null || o instanceof Class<?>) return;
+        if (epoch == 0 || o == null) return;
+        if (o instanceof Class<?> c) {
+            // The base of a static field, if the class is the game's.
+            if (Rewriter.game(c)) throw count("static fields by offset: " + c.getName(), null);
+            return;
+        }
         long at = markOffset(o.getClass());
         if (at >= 0 && U.getInt(o, at) != REAL) throw count("access by offset or updater: " + o.getClass().getName(), o);
     }
@@ -396,6 +495,8 @@ public final class Guard {
         if (epoch == 0 || o == null) return;
         long at = markOffset(o.getClass());
         if (at >= 0 && U.getInt(o, at) != REAL) slowRead(o, m, -1);
+        // What a reflective caller does with the container cannot be followed.
+        if (Rewriter.followed(m.key)) lends(o, m);
     }
 
     private static void namedWrite(Member m, Object o, Object v) {
@@ -407,10 +508,10 @@ public final class Guard {
     /** After {@code findGetter} or {@code findSetter}. */
     public static MethodHandle handle(MethodHandle h, Class<?> c, String name) {
         MethodType t = h.type();
-        if (t.parameterCount() == 0 || markOffset(c) < 0) return h; // static, or never host-backed
         boolean reads = t.returnType() != void.class;
         Class<?> value = reads ? t.returnType() : t.parameterType(1);
         Member m = members[Rewriter.field(c.getName().replace('.', '/'), name, ":" + value.descriptorString())];
+        if (markOffset(c) < 0 && !Rewriter.followed(m.key)) return h; // never host-backed
         try {
             MethodHandles.Lookup l = MethodHandles.lookup();
             MethodHandle check = reads
@@ -425,8 +526,56 @@ public final class Guard {
     }
 
     public static MethodHandle handle(MethodHandle h, Field f) {
-        if (Modifier.isStatic(f.getModifiers())) return h;
+        if (Modifier.isStatic(f.getModifiers())) {
+            return staticHandle(h, f.getDeclaringClass(), f.getName(), f.getType(), h.type().returnType() == void.class);
+        }
         return handle(h, f.getDeclaringClass(), f.getName());
+    }
+
+    /** After {@code findStaticGetter} or {@code findStaticSetter}. */
+    public static MethodHandle staticHandle(MethodHandle h, Class<?> c, String name, Class<?> type, boolean writes) {
+        Member m = staticMember(c, name, type);
+        if (m == null) return h;
+        try {
+            MethodHandles.Lookup l = MethodHandles.lookup();
+            MethodHandle check = l.findStatic(Guard.class, writes ? "namedStaticWrite" : "namedStaticRead",
+                MethodType.methodType(void.class, Member.class)).bindTo(m);
+            if (!writes && Rewriter.followed(m.key)) {
+                MethodHandle pass = l.findStatic(Guard.class, "namedLent", MethodType.methodType(Object.class, Member.class,
+                    Object.class)).bindTo(m);
+                h = MethodHandles.filterReturnValue(h, pass.asType(MethodType.methodType(type, type)));
+            }
+            return MethodHandles.foldArguments(h, check);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void namedStaticRead(Member m) {
+        if (epoch != 0 && m.stale) shared(m);
+    }
+
+    private static void namedStaticWrite(Member m) {
+        if (epoch != 0) sharedWrite(m);
+    }
+
+    private static Object namedLent(Member m, Object v) {
+        if (epoch != 0) lent(v, null, m);
+        return v;
+    }
+
+    private static Member staticMember(Class<?> c, String name, Class<?> type) {
+        int id = Rewriter.staticField(c, name + ":" + type.descriptorString());
+        return id < 0 ? null : members[id];
+    }
+
+    /** After {@code findStaticVarHandle}: there is no operand to check, so the handle itself counts. */
+    public static VarHandle staticHandle(VarHandle h, Class<?> c, String name, Class<?> type, boolean writes) {
+        Member m = staticMember(c, name, type);
+        if (m == null) return h;
+        if (epoch != 0) throw count("var handle on static " + m.key, null);
+        uncovered("var handle on static " + m.key);
+        return h;
     }
 
     /** After {@code findVarHandle}: which of its operations a mod uses is not known, so all count. */
@@ -443,6 +592,7 @@ public final class Guard {
     }
 
     public static VarHandle handle(VarHandle h, Field f) {
+        if (Modifier.isStatic(f.getModifiers())) return staticHandle(h, f.getDeclaringClass(), f.getName(), f.getType(), true);
         return handle(h, f.getDeclaringClass(), f.getName());
     }
 
@@ -539,15 +689,51 @@ public final class Guard {
         } catch (ClassNotFoundException e) {
             throw count(what + ": " + e, self);
         }
-        if (v instanceof Host.View) return;
-        if ((v instanceof Collection<?> || v instanceof Map<?, ?> || v instanceof java.util.Iterator<?>) && !constant(v)) {
-            throw count(what + ": a container the host cannot watch", self);
-        }
+        if (v instanceof Host.View || constant(v) || Rewriter.game(v.getClass()) || markOffset(v.getClass()) >= 0
+            || host.fixed(v)) return;
+        throw count(what + ": nothing says that a " + v.getClass().getName() + " cannot change", self);
     }
 
+    /**
+     * Whether the value found in a field is one that nobody can change, with all it holds. A game
+     * object in it answers for its own fields. {@code left} limits how many elements are looked at.
+     */
+    private static boolean settled(Object v, int depth, int[] left) {
+        if (v == null || Rewriter.game(v.getClass()) || markOffset(v.getClass()) >= 0) return true;
+        if (depth > 4 || !constant(v)) return false;
+        Iterable<?> all = switch (v) {
+            case Map<?, ?> m -> {
+                if (!settled(m.keySet().iterator(), m.size(), depth, left)) yield null;
+                yield m.values();
+            }
+            case Iterable<?> i when !(v instanceof java.nio.file.Path) -> i;
+            case java.util.Optional<?> o -> o.stream().toList();
+            default -> List.of();
+        };
+        return all != null && settled(all.iterator(), 0, depth, left);
+    }
+
+    private static boolean settled(java.util.Iterator<?> all, int size, int depth, int[] left) {
+        if (size > left[0]) return false;
+        while (all.hasNext()) {
+            if (--left[0] < 0 || !settled(all.next(), depth + 1, left)) return false;
+        }
+        return true;
+    }
+
+    /** Values and containers of the JDK and Guava that nobody can change. */
     private static boolean constant(Object v) {
+        if (v instanceof String || v instanceof Number && v.getClass().getPackageName().equals("java.lang")
+            || v instanceof Boolean || v instanceof Character || v instanceof java.util.UUID || v instanceof Enum<?>
+            || v instanceof Class<?> || v instanceof java.util.Optional<?> || v instanceof java.util.OptionalInt
+            || v instanceof java.util.OptionalLong || v instanceof java.util.OptionalDouble
+            || v instanceof java.nio.file.Path || v instanceof java.net.URI
+            || v instanceof java.time.temporal.TemporalAccessor || v instanceof java.time.temporal.TemporalAmount) return true;
         String n = v.getClass().getName();
-        return n.startsWith("java.util.ImmutableCollections$") || n.startsWith("com.google.common.collect.Regular")
-            || n.startsWith("com.google.common.collect.Immutable") || n.startsWith("com.google.common.collect.Singleton");
+        if (n.startsWith("it.unimi.dsi.fastutil.")) return n.endsWith("ImmutableList");
+        return !n.endsWith("Builder") && (n.startsWith("java.util.ImmutableCollections$")
+            || n.startsWith("com.google.common.collect.RegularImmutable") || n.startsWith("com.google.common.collect.Immutable")
+            || n.startsWith("com.google.common.collect.SingletonImmutable")
+            || n.startsWith("com.google.common.collect.JdkBackedImmutable"));
     }
 }

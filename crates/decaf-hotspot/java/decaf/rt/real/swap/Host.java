@@ -5,8 +5,12 @@ package decaf.rt.real.swap;
  * Java stand-in.
  *
  * <p>Every method answers exactly or returns {@link #COUNT}. {@link Guard} records the count and
- * throws {@link Counted}. An answer that is an array, or a JDK or Guava container that can change,
- * is refused unless it is a {@link View}: what a mod wrote into it would reach nobody.
+ * throws {@link Counted}. An answer must be of a game class, a value or container that nobody can
+ * change, a {@link View}, or something {@link #fixed} speaks for. Anything else is refused: what
+ * a mod changed in it would reach nobody. Arrays are always refused.
+ *
+ * <p>An implementation tells objects apart by their handle. It must not call {@code equals},
+ * {@code hashCode} or any other method of an object it answers for: that call comes back here.
  */
 public interface Host {
     /** No exact answer. */
@@ -45,9 +49,27 @@ public interface Host {
     }
 
     /**
+     * Whether nobody can change this answer. Asked for an object of a library or mod class that
+     * {@link Guard} knows nothing about, such as an authlib profile.
+     */
+    default boolean fixed(Object answer) {
+        return false;
+    }
+
+    /**
      * Whether state the JVM owns is what the real game would have now. Asked for a static field,
      * or for a field of an object made before the stop, when game code can change that field
-     * after startup. The host may say yes only after it has brought the value up to date.
+     * after startup. The host may say yes only after it has brought the value up to date. Asked
+     * also before a write to such a field, and to any static field of the game: yes means the host
+     * takes note of the new value.
      */
     boolean current(Object self, String field);
+
+    /**
+     * Whether a mod may get hold of a container the game made before the stop and do with it what
+     * it likes. Yes means that the host has no use for the container, or watches it.
+     */
+    default boolean lends(Object self, String field) {
+        return false;
+    }
 }

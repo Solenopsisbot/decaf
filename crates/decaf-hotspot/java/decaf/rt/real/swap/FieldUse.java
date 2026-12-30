@@ -1,11 +1,14 @@
 package decaf.rt.real.swap;
 
 import java.lang.classfile.ClassModel;
+import java.lang.classfile.Attributes;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.Signature;
 import java.lang.classfile.TypeKind;
 import java.lang.classfile.instruction.ArrayLoadInstruction;
 import java.lang.classfile.instruction.ArrayStoreInstruction;
@@ -41,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * What the game's code does with each field once its object exists.
@@ -49,8 +53,8 @@ import java.util.Set;
  * type is a container (an array, a collection, an atomic, a buffer) is {@code CONTAINER} unless
  * every use in the game is a read this class recognises and every value put into it was made fresh
  * in the constructor, or by a factory whose result cannot change. Anything not recognised counts
- * as a change. One thing is not followed: a constructor that keeps a second reference to the
- * container it just made and hands that to someone else.
+ * as a change. Two things are not followed: a constructor that keeps a second reference to the
+ * container it just made and hands that to someone else, and what a lambda captured.
  *
  * <p>The stack is followed in a straight line and dropped at a branch target. A container still on
  * it there is taken as changed.
@@ -66,7 +70,8 @@ final class FieldUse {
         "nextSetBit", "cardinality", "inverse", "rowKeySet", "columnKeySet", "cellSet", "row", "column", "clone",
         "x", "y", "z", "w", "comparator", "headMap", "tailMap", "floorEntry", "ceilingEntry", "floorKey",
         "ceilingKey", "firstEntry", "lastEntry", "toIntArray", "toLongArray", "intStream", "parallelStream",
-        "spliterator", "defaultReturnValue", "asMap", "keys", "entries", "getInts", "ordinal", "getClass");
+        "spliterator", "defaultReturnValue", "isPresent", "orElse", "orElseThrow", "map", "flatMap", "filter", "ifPresent",
+        "orElseGet", "asMap", "keys", "entries", "getInts", "ordinal", "getClass");
     /** Results that still are, or can reach into, the container. */
     private static final Set<String> VIEWS = Set.of(
         "iterator", "entrySet", "keySet", "values", "listIterator", "subList", "reference2ObjectEntrySet",
@@ -76,7 +81,8 @@ final class FieldUse {
     private static final Set<String> COPIES = Set.of(
         "java/util/List#copyOf", "java/util/Set#copyOf", "java/util/Map#copyOf", "java/util/Arrays#stream",
         "java/util/Arrays#copyOf", "java/util/Arrays#copyOfRange", "java/util/Arrays#hashCode",
-        "java/util/Arrays#equals", "java/util/Arrays#toString", "java/util/stream/Stream#of",
+        "java/util/Arrays#equals", "java/util/Arrays#toString", "java/util/stream/Stream#of", "java/util/List#of",
+        "java/util/Set#of",
         "com/google/common/collect/ImmutableList#copyOf", "com/google/common/collect/ImmutableSet#copyOf",
         "com/google/common/collect/ImmutableMap#copyOf", "com/google/common/collect/Iterables#getLast");
     /** Factories whose result never changes. */
@@ -115,44 +121,114 @@ final class FieldUse {
 
     WorldTable.Kind kind(String key) {
         if (written.contains(key)) return WorldTable.Kind.WRITTEN;
-        if (!container(key.substring(key.lastIndexOf(':') + 1))) return WorldTable.Kind.FIXED;
-        if (!notConstant.contains(key)) return WorldTable.Kind.FIXED;
+        if (!followed(key)) return WorldTable.Kind.FIXED;
+        if (!notConstant.contains(key) && !nested.contains(key)) return WorldTable.Kind.FIXED;
         return changed.contains(key) ? WorldTable.Kind.CONTAINER
             : aliased.contains(key) ? WorldTable.Kind.SHARED : WorldTable.Kind.FIXED;
     }
 
-    Set<String> changed() {
-        Set<String> all = new HashSet<>(written);
-        all.addAll(changed);
-        all.addAll(aliased);
-        return all;
+    /** Whether what a field refers to can change while the field stays the same. */
+    static boolean followed(String key, Set<String> nested) {
+        return nested.contains(key) || container(key.substring(key.lastIndexOf(':') + 1));
     }
 
-    /** A type whose contents can change behind a final field. */
+    private boolean followed(String key) {
+        return followed(key, nested);
+    }
+
+    /** The fields whose container the methods read so far change or let go of. */
+    Set<String> changed() {
+        return changed;
+    }
+
+    /**
+     * Whether a field of this type can hold something whose contents change behind it. True for
+     * every type not known to be a value: a game class answers for its own fields, and what is
+     * listed here has nothing that changes.
+     */
     static boolean container(String desc) {
+        if (desc.length() == 1) return false;
         if (desc.startsWith("[")) return true;
-        if (!desc.startsWith("L")) return false;
         String n = desc.substring(1, desc.length() - 1);
-        if (n.startsWith("com/google/common/collect/Immutable")) return false;
-        if (n.startsWith("java/util/concurrent/") || n.startsWith("it/unimi/dsi/fastutil/")
-            || n.startsWith("com/google/common/collect/") || n.startsWith("com/google/common/cache/")
-            || n.startsWith("java/util/BitSet") || n.startsWith("java/nio/") || n.startsWith("io/netty/buffer/")
-            || n.startsWith("io/netty/util/") || n.startsWith("org/joml/") || n.startsWith("java/lang/ref/")
-            || n.startsWith("com/google/gson/Json") || n.startsWith("com/mojang/brigadier/")) return true;
-        if (n.equals("java/lang/StringBuilder") || n.equals("java/lang/ThreadLocal")) return true;
-        if (!n.startsWith("java/util/") || n.startsWith("java/util/function/") || n.startsWith("java/util/regex/")) return false;
-        return switch (n) {
-            case "java/util/UUID", "java/util/Optional", "java/util/OptionalInt", "java/util/OptionalLong",
-                "java/util/OptionalDouble", "java/util/Locale", "java/util/Comparator", "java/util/HexFormat" -> false;
-            default -> true;
+        if (n.startsWith("net/minecraft/")) return false;
+        if (n.startsWith("com/google/common/collect/Immutable")) return n.endsWith("$Builder");
+        for (String v : VALUE_PACKAGES) if (n.startsWith(v)) return n.endsWith("Builder");
+        return !VALUES.contains(n);
+    }
+
+    private static final List<String> VALUE_PACKAGES = List.of(
+        "java/util/function/", "java/util/regex/Pattern", "java/time/", "org/slf4j/Logger", "org/slf4j/Marker",
+        "com/mojang/serialization/", "com/mojang/datafixers/", "com/mojang/math/", "com/mojang/brigadier/exceptions/",
+        "com/google/common/hash/HashCode", "com/google/common/hash/HashFunction", "com/google/common/escape/",
+        "com/google/common/primitives/Unsigned", "org/apache/commons/lang3/function/", "jdk/jfr/EventType");
+    private static final Set<String> VALUES = Set.of(
+        "java/lang/String", "java/lang/Boolean", "java/lang/Byte", "java/lang/Character", "java/lang/Short",
+        "java/lang/Integer", "java/lang/Long", "java/lang/Float", "java/lang/Double", "java/lang/Class",
+        "java/lang/Runnable", "java/lang/StackTraceElement", "java/util/UUID", "java/util/Optional",
+        "java/util/OptionalInt", "java/util/OptionalLong", "java/util/OptionalDouble", "java/util/Locale",
+        "java/util/Comparator", "java/util/HexFormat", "java/util/Base64$Encoder", "java/nio/file/Path",
+        "java/nio/file/PathMatcher", "java/nio/file/attribute/FileTime", "java/io/File", "java/net/URI", "java/net/URL",
+        "com/google/common/base/Splitter", "com/google/common/base/Joiner", "com/google/common/base/CharMatcher",
+        "com/google/common/net/HostAndPort", "com/google/gson/Gson", "com/mojang/brigadier/suggestion/SuggestionProvider",
+        "com/mojang/brigadier/arguments/ArgumentType", "org/apache/commons/lang3/math/Fraction",
+        "it/unimi/dsi/fastutil/Hash$Strategy", "it/unimi/dsi/fastutil/ints/IntImmutableList");
+
+    /**
+     * Fields whose type arguments name a container, or do not say: a map of lists. What comes out
+     * of such a field can change too, so taking an element out counts as a change.
+     */
+    private final Set<String> nested;
+    /** From a field as an instruction names it to the class that declares it. */
+    private final UnaryOperator<String> declaring;
+
+    FieldUse(Set<String> nested, UnaryOperator<String> declaring) {
+        this.nested = nested;
+        this.declaring = declaring;
+    }
+
+    /** Adds the nested fields of a class. */
+    static void nested(ClassModel m, Set<String> nested) {
+        for (FieldModel f : m.fields()) {
+            String desc = f.fieldType().stringValue();
+            String sig = f.findAttribute(Attributes.signature()).map(a -> a.signature().stringValue()).orElse(null);
+            if (sig != null && nested(Signature.parseFrom(sig), false)) {
+                nested.add(m.thisClass().asInternalName() + "#" + f.fieldName().stringValue() + ":" + desc);
+            }
+        }
+    }
+
+    private static boolean nested(Signature s, boolean inside) {
+        return switch (s) {
+            case Signature.ArrayTypeSig a -> inside || nested(a.componentSignature(), false);
+            case Signature.TypeVarSig v -> inside;
+            case Signature.ClassTypeSig c -> {
+                String d = "L" + c.className().replace('.', '/') + ";";
+                if (inside && container(d)) yield true;
+                // A game class, a function or a codec answers for what it holds.
+                if (!container(d) && !HOLDERS.contains(c.className())) yield false;
+                yield c.typeArgs().stream().anyMatch(t -> !(t instanceof Signature.TypeArg.Bounded b)
+                    || b.wildcardIndicator() == Signature.TypeArg.Bounded.WildcardIndicator.SUPER || nested(b.boundType(), true));
+            }
+            default -> false;
         };
     }
 
+    /** Values that hand out what was put into them. */
+    private static final Set<String> HOLDERS = Set.of("java/util/Optional", "com/mojang/datafixers/util/Either",
+        "com/mojang/datafixers/util/Pair", "com/google/common/collect/ImmutableList", "com/google/common/collect/ImmutableSet",
+        "com/google/common/collect/ImmutableMap", "com/google/common/collect/ImmutableSortedMap");
+
+    /** Reads that say something about the elements without handing one out. */
+    private static final Set<String> COUNTING = Set.of("size", "isEmpty", "isPresent", "containsKey", "containsValue",
+        "contains", "containsAll", "equals", "hashCode", "toString", "getClass", "length");
+
     void read(ClassModel m) {
-        String self = m.thisClass().asInternalName();
-        for (MethodModel mm : m.methods()) {
-            CodeModel code = mm.code().orElse(null);
-            if (code == null) continue;
+        for (MethodModel mm : m.methods()) read(m.thisClass().asInternalName(), mm);
+    }
+
+    void read(String self, MethodModel mm) {
+        CodeModel code = mm.code().orElse(null);
+        if (code != null) {
             String name = mm.methodName().stringValue();
             // Locals are followed without regard to order: every value a slot ever holds.
             Map<Integer, Set<Object>> locals = new HashMap<>();
@@ -203,6 +279,14 @@ final class FieldUse {
             if (!record) return;
             for (Object o : v) {
                 if (o instanceof Site s && !s.filling) changed(s.field, "changes");
+            }
+        }
+
+        /** An element of a nested container leaves it: from here on nobody follows it. */
+        void handsOut(Set<Object> v) {
+            if (!record) return;
+            for (Object o : v) {
+                if (o instanceof Site s && !s.filling && nested.contains(s.field)) changed(s.field, "takes an element of");
             }
         }
 
@@ -274,7 +358,7 @@ final class FieldUse {
                     pop();
                     Set<Object> array = pop();
                     // An inner array of a field's array is still that field's content.
-                    push(a.typeKind() == TypeKind.REFERENCE ? sites(array) : Set.of());
+                    push(a.typeKind() == TypeKind.REFERENCE ? inner(array) : Set.of());
                     if (a.typeKind().slotSize() == 2) push(1);
                 }
                 case ArrayStoreInstruction a -> {
@@ -321,6 +405,17 @@ final class FieldUse {
             return out;
         }
 
+        /** The sites whose elements are arrays or containers themselves. */
+        Set<Object> inner(Set<Object> array) {
+            Set<Object> out = sites(array);
+            out.removeIf(o -> {
+                String key = ((Site) o).field;
+                String d = key.substring(key.lastIndexOf(':') + 1);
+                return d.startsWith("[") && !container(d.substring(1)) && !nested.contains(key);
+            });
+            return out;
+        }
+
         Set<Object> take(ClassDesc t) {
             if (TypeKind.from(t).slotSize() == 2) pop();
             return pop();
@@ -334,13 +429,13 @@ final class FieldUse {
         }
 
         void field(FieldInstruction f) {
-            String key = f.owner().asInternalName() + "#" + f.name().stringValue() + ":" + f.type().stringValue();
+            String key = declaring.apply(f.owner().asInternalName() + "#" + f.name().stringValue() + ":" + f.type().stringValue());
             boolean isStatic = f.opcode() == Opcode.GETSTATIC || f.opcode() == Opcode.PUTSTATIC;
             boolean mine = f.owner().asInternalName().equals(self);
             if (f.opcode() == Opcode.GETFIELD || f.opcode() == Opcode.GETSTATIC) {
                 boolean filling = mine && (isStatic ? method.equals("<clinit>") : pop().equals(Set.of(THIS)));
                 if (!mine && !isStatic) pop();
-                result(f.typeSymbol(), container(f.type().stringValue()) ? Set.of(new Site(key, filling)) : Set.of());
+                result(f.typeSymbol(), followed(key) ? Set.of(new Site(key, filling)) : Set.of());
                 return;
             }
             Set<Object> v = take(f.typeSymbol());
@@ -361,6 +456,7 @@ final class FieldUse {
             String name = i.name().stringValue();
             String owner = i.owner().asInternalName();
             boolean copies = COPIES.contains(owner + "#" + name)
+                    && (!name.equals("of") || t.parameterCount() == 1 && t.parameterType(0).isArray())
                 || name.equals("<init>") && (owner.startsWith("java/util/") || owner.startsWith("it/unimi/"));
             boolean reads = READS.contains(name);
             for (int k = t.parameterCount() - 1; k >= 0; k--) {
@@ -371,6 +467,7 @@ final class FieldUse {
             if (i.opcode() != Opcode.INVOKESTATIC) {
                 Set<Object> self = pop();
                 if (!reads && !name.equals("<init>")) change(self);
+                if (!COUNTING.contains(name)) handsOut(self);
                 if (VIEWS.contains(name) || name.equals("next")) out = sites(self);
             } else if (CONSTANT.contains(owner + "#" + name)) {
                 out = Set.of(FIXED_VALUE);
@@ -379,7 +476,7 @@ final class FieldUse {
                 if (name.equals("toList")) out = Set.of(FIXED_VALUE);
                 if (name.equals("collect") || name.equals("toArray")) out = Set.of(FRESH);
             }
-            if (owner.startsWith("com/google/common/collect/Immutable") && (name.startsWith("build") || name.equals("of")
+            if (owner.startsWith("com/google/common/collect/Immutable") && !name.equals("builder") && (name.startsWith("build") || name.equals("of")
                 || name.startsWith("copyOf"))) out = Set.of(FIXED_VALUE);
             // What javac writes for an enum: a private method that makes the array of constants.
             if (owner.equals(self) && name.equals("$values")) out = Set.of(FRESH);

@@ -19,6 +19,7 @@ public class Thing implements Cloneable {
     public short medium;
     public char letter;
     public String label;
+    public Object owner;
     public final int id;
     public final List<String> tags = new ArrayList<>();
     protected volatile int guarded;

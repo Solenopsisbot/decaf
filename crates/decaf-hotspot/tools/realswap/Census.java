@@ -12,8 +12,14 @@ import java.util.TreeMap;
 public final class Census {
     public static void main(String[] a) throws Exception {
         if (a.length > 3) {
-            FieldUse use = new FieldUse();
-            for (byte[] b : WorldTable.classes(java.nio.file.Files.readAllBytes(Path.of(a[1])))) {
+            WorldTable table = WorldTable.load(Path.of(a[0]), Path.of(a[1]), Path.of(a[2]));
+            FieldUse use = new FieldUse(table.nested, key -> {
+                int h = key.indexOf('#');
+                WorldTable.Type t = table.declaring(key.substring(0, h), key.substring(h + 1));
+                return t == null ? key : t.name + key.substring(h);
+            });
+            java.util.List<byte[]> all = WorldTable.classes(java.nio.file.Files.readAllBytes(Path.of(a[1])));
+            for (byte[] b : all) {
                 use.read(java.lang.classfile.ClassFile.of().parse(b));
             }
             for (int i = 3; i < a.length; i++) {
