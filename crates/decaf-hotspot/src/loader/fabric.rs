@@ -2633,7 +2633,8 @@ impl BootstrapMembers {
             true => mixins_apply(env, planned)?,
             false => vec![Applies::May; planned.len()],
         };
-        this.rows = this.unlisted(env, None)?;
+        let mut seen_outside = Vec::new();
+        this.rows = this.unlisted(env, None, &mut seen_outside)?;
         for (planned, applies) in planned.iter().zip(applies) {
             let plan = &planned.plan;
             let mut listed = false;
@@ -2649,7 +2650,7 @@ impl BootstrapMembers {
                     .rows
                     .iter()
                     .any(|row| row.plan.callback == plan.callback);
-            if listed || elsewhere {
+            if listed || elsewhere || seen_outside.iter().any(|found| same_callback(plan, found)) {
                 continue;
             }
             if applies == Applies::No {
@@ -2697,12 +2698,13 @@ impl BootstrapMembers {
         &mut self,
         env: &mut JNIEnv,
         outside_why: Option<&'static str>,
+        seen_outside: &mut Vec<MixinInjectionPlan>,
     ) -> Result<Vec<BootstrapMember>, String> {
         if !self.selected {
             return Ok(Vec::new());
         }
         let (found, unknown) = merged_members(env)?;
-        Ok(self.partition_found(found, unknown, outside_why))
+        Ok(self.partition_found(found, unknown, outside_why, seen_outside))
     }
 
     fn partition_found(
@@ -2710,6 +2712,7 @@ impl BootstrapMembers {
         found: Vec<BootstrapMember>,
         unknown: Option<String>,
         outside_why: Option<&'static str>,
+        seen_outside: &mut Vec<MixinInjectionPlan>,
     ) -> Vec<BootstrapMember> {
         let mut seen: std::collections::HashSet<_> =
             self.rows.iter().map(|row| member_key(&row.plan)).collect();
@@ -2718,7 +2721,10 @@ impl BootstrapMembers {
         for mut row in found {
             let why = counted_in(self.client, &row.plan.target.owner, self.game_jar);
             match why.or(outside_why) {
-                None => self.outside += 1,
+                None => {
+                    self.outside += 1;
+                    seen_outside.push(row.plan);
+                }
                 Some(why) if seen.insert(member_key(&row.plan)) => {
                     row.why = why.into();
                     new.push(row);
@@ -2739,7 +2745,11 @@ impl BootstrapMembers {
                 }
             }
         } else {
-            self.outside += self.outside_planned.len();
+            self.outside += self
+                .outside_planned
+                .iter()
+                .filter(|plan| !seen_outside.iter().any(|found| same_callback(plan, found)))
+                .count();
         }
         if let Some(why) = unknown {
             let member = MethodRef {
@@ -2765,9 +2775,10 @@ impl BootstrapMembers {
     /// the selection says: count what is new. `used`: one may have used any game class. That matters
     /// here only if nothing else counts, since then the launch is not exact from there on anyway.
     pub fn select_again(&mut self, env: &mut JNIEnv, used: bool) -> Result<(), String> {
-        let mut new = self.unlisted(env, None)?;
+        let mut seen_outside = Vec::new();
+        let mut new = self.unlisted(env, None, &mut seen_outside)?;
         if used && self.rows.is_empty() && new.is_empty() {
-            new = self.unlisted(env, Some(USED_EARLY))?;
+            new = self.unlisted(env, Some(USED_EARLY), &mut Vec::new())?;
         }
         self.count_new(new)
     }
@@ -2779,7 +2790,7 @@ impl BootstrapMembers {
         if !self.has_outside() {
             return Ok(());
         }
-        let new = self.unlisted(env, Some(USED_LATER))?;
+        let new = self.unlisted(env, Some(USED_LATER), &mut Vec::new())?;
         self.count_new(new)
     }
 
@@ -5388,13 +5399,18 @@ mod transfer_tests {
             outside_planned: Vec::new(),
         };
         // Before any entrypoint uses the game, the outside-window member is not counted.
-        let initial = members.partition_found(vec![outside_member()], None, None);
+        let initial = members.partition_found(vec![outside_member()], None, None, &mut Vec::new());
         assert!(initial.is_empty());
         assert!(members.has_outside());
         assert_eq!(members.outside, 1);
         assert!(members.first().is_none());
         // Once a later entrypoint uses the game, partition_found counts it with USED_LATER.
-        let later = members.partition_found(vec![outside_member()], None, Some(USED_LATER));
+        let later = members.partition_found(
+            vec![outside_member()],
+            None,
+            Some(USED_LATER),
+            &mut Vec::new(),
+        );
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].why, USED_LATER);
         assert_eq!(members.outside, 0);
