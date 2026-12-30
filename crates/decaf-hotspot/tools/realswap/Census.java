@@ -1,0 +1,40 @@
+package decaf.rt.real.swap;
+
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** Prints what the rule selects in a game jar: {@code Census versionFile gameJar cache}. */
+public final class Census {
+    public static void main(String[] a) throws Exception {
+        long t0 = System.nanoTime();
+        WorldTable t = WorldTable.load(Path.of(a[0]), Path.of(a[1]), Path.of(a[2]));
+        System.out.println("version " + t.version + ", table in ms " + (System.nanoTime() - t0) / 1_000_000);
+        Map<String, Integer> roots = new TreeMap<>();
+        Map<String, Integer> fields = new TreeMap<>();
+        int all = 0;
+        int state = 0;
+        int inherits = 0;
+        int interfaces = 0;
+        int records = 0;
+        for (WorldTable.Type c : t.types()) {
+            all++;
+            if (c.isInterface) interfaces++;
+            if (c.isRecord) records++;
+            String group = c.world() ? "world" : c.isRecord ? "record" : WorldTable.stateful(c) ? "state"
+                : c.markRoot() != null ? "below state" : c.isInterface ? "interface" : "unmarked";
+            if (c.world()) roots.merge(t.rootOf(c), 1, Integer::sum);
+            else if (WorldTable.stateful(c)) state++;
+            else if (c.markRoot() != null) inherits++;
+            c.fields().forEach((f, k) -> fields.merge(group + ", instance, " + k, 1, Integer::sum));
+            c.statics().forEach((f, k) -> fields.merge("any, static, " + k, 1, Integer::sum));
+        }
+        System.out.println("game classes " + all + ", interfaces " + interfaces + ", records " + records);
+        System.out.println("world by root " + roots + ", sum " + roots.values().stream().mapToInt(i -> i).sum());
+        System.out.println("other classes with a field that can change " + state + ", their subclasses without one " + inherits);
+        long marks = java.util.stream.StreamSupport.stream(t.types().spliterator(), false)
+            .filter(c -> c.name.equals(c.markRoot())).count();
+        System.out.println("classes that get the mark field " + marks);
+        fields.forEach((k, v) -> System.out.println("fields: " + k + " " + v));
+    }
+}

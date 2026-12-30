@@ -1,0 +1,13 @@
+# World roots of Minecraft 26.3, dedicated server. Class names only.
+# Every class that extends a root is a world class. Which other classes hold state that play
+# changes is computed from the jar (FieldUse), so nothing has to be added here for it.
+version 26.3
+game-jar d052f14d7a173734fba553711e5b570162e2f2a313267ee31a21b975a679be64
+root net/minecraft/server/MinecraftServer
+root net/minecraft/server/network/ServerCommonPacketListenerImpl
+root net/minecraft/server/players/PlayerList
+root net/minecraft/world/entity/Entity
+root net/minecraft/world/level/Level
+root net/minecraft/world/level/block/entity/BlockEntity
+root net/minecraft/world/level/chunk/ChunkAccess
+root net/minecraft/world/level/chunk/ChunkSource
