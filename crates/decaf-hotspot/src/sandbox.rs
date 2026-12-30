@@ -164,11 +164,6 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: count_audited as *mut c_void,
             },
             NativeMethod {
-                name: "countCompared".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
-                fn_ptr: count_compared as *mut c_void,
-            },
-            NativeMethod {
                 name: "countFileInert".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I".into(),
                 fn_ptr: count_file_inert as *mut c_void,
@@ -1002,22 +997,6 @@ extern "system" fn count_value<'l>(
         Ok(())
     });
     if shape == -2 { -2 } else { before.get() }
-}
-
-/// `Boundary.countCompared`: [`count`] for a call without operands whose made-up number the
-/// caller's bytecode only compares (`decaf.rt.ComparedNumbers`).
-extern "system" fn count_compared<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    owner: JString<'l>,
-    name: JString<'l>,
-    desc: JString<'l>,
-) -> i32 {
-    let effect = FileEffect::Classify(OperandTier::Pure);
-    counted(env, owner, name, desc, effect, |s, _, _| {
-        s.host().note_compared_number();
-        Ok(())
-    })
 }
 
 /// Explicit file effects share the same count, attribution and placeholder path.
@@ -5098,6 +5077,7 @@ mod tests {
             ("ambientProperties", "/horizon/game|Linux|1"),
             ("mathRandom", "0.0"),
             ("randomCompared", "0"),
+            ("randomBranchPick", "2.0"),
             ("randomKept", "0.0"),
             ("randomDerived", "less"),
             ("localDate", "true"),
@@ -5147,10 +5127,11 @@ mod tests {
                 bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
             let compared = bridge::with(|s| s.host().compared_numbers());
             let actual = hotspot(&mut env, &class, method);
-            // `ComparedNumbers`: only where every use of the number is a comparison.
+            // Driver B2: Math.random() must never bypass counted_call_gave_a_number via
+            // note_compared_number, even when the bytecode compares the returned double.
             assert_eq!(
                 bridge::with(|s| s.host().compared_numbers()) - compared,
-                usize::from(method == "randomCompared"),
+                0,
                 "{method}"
             );
             let reference =

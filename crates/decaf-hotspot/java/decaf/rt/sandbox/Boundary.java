@@ -124,20 +124,6 @@ public final class Boundary {
 
     private static native int countBuilderWriteNative(Object builder, int present, String owner, String name, String desc);
 
-    /**
-     * {@code Math.random()} where {@code decaf.rt.ComparedNumbers} proved that the method only compares
-     * the number. It is counted as at any other site, and the host notes that no number came of it.
-     */
-    public static double comparedRandom() {
-        PluginCalls.counted("java/lang/Math#random()D");
-        if (countCompared("java/lang/Math", "random", "()D") == LATE_COUNT) {
-            throw decaf.rt.Refused.alreadyCounted("java/lang/Math#random()D: post-close count");
-        }
-        return 0.0;
-    }
-
-    private static native int countCompared(String owner, String name, String desc);
-
     /** {@link #count(String, String, String, int)} for a call whose operands were not classified: {@link #OTHER}. */
     static int count(String owner, String name, String desc) {
         return count(owner, name, desc, OTHER);
