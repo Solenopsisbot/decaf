@@ -45,9 +45,11 @@ for name in decaf fabric1 fabric2; do
   rm -rf "${work:?}/$name/run"
 done
 unset AGENT
+warm=(--started "$work/decaf/1/game" --reference-started "$work/fabric1/1" --reference-started "$work/fabric2/1")
 for i in 1 2; do
+  started=(); (( i == 1 )) || started=("${warm[@]}")
   check "launch $i is equal" 'python3 -I "$here/compare.py" "$work/decaf/$i/launch.json" "$work/decaf/$i/game" --keys "$work/decaf/$i/registry.tsv" \
-    --reference "$work/fabric1/$i" --reference "$work/fabric2/$i" --registry-reference "$work/fabric1/$((3 - i))" --registry-reference "$work/fabric2/$((3 - i))"'
+    --reference "$work/fabric1/$i" --reference "$work/fabric2/$i" --registry-reference "$work/fabric1/$((3 - i))" --registry-reference "$work/fabric2/$((3 - i))" "${started[@]}"'
 done
 
 echo "== the probe"

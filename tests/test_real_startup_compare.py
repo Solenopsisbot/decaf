@@ -157,6 +157,28 @@ class CompareTest(unittest.TestCase):
                 self.assertEqual([d["file"] for d in result["files"]["different"]], [name])
                 path.unlink() if before is None else path.write_text(before)
 
+    def test_a_file_no_warm_launch_changed_keeps_the_cold_launchs_order(self):
+        """Both real launches kept the order their own cold launch chose, and so did Decaf's."""
+        for run in ("one", "two"):
+            write(self.root / run, {"game/config/list.toml": 'all = [ "p", "q" ]\n'})
+            write(self.root / f"{run}-cold", {"game/config/list.toml": 'all = [ "p", "q" ]\n'})
+        write(self.root / "kept", {"config/list.toml": 'all = [ "q", "p" ]\n'})
+        write(self.root / "cold", {"config/list.toml": 'all = [ "q", "p" ]\n'})
+        self.assertFalse(self.run_it()["equal"])
+        runs = [self.root / "one", self.root / "two"]
+        before = [self.root / "one-cold", self.root / "two-cold"]
+
+        def warm():
+            return compare.compare(self.report, self.root / "kept", runs, None, (), None, self.root / "cold", before)
+
+        self.assertEqual(warm()["files"]["kept"], ["config/list.toml"])
+        self.assertTrue(warm()["equal"])
+        write(self.root / "one-cold", {"game/config/list.toml": "other\n"})
+        self.assertFalse(warm()["equal"], "a real launch did change it")
+        write(self.root / "one-cold", {"game/config/list.toml": 'all = [ "p", "q" ]\n'})
+        write(self.root / "cold", {"config/list.toml": "other\n"})
+        self.assertFalse(warm()["equal"], "Decaf's launch did change it")
+
     def test_a_wrong_digest_and_a_touched_eula_count(self):
         report = copy.deepcopy(self.report)
         report["files"] = {"files": [{"file": "config/a.toml", "sha256": "00"}, {"file": "mods/x", "sha256": "0"}]}

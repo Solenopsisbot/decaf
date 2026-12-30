@@ -2,13 +2,17 @@
 """Compare one `--fabric-real-startup` launch with launches of the real Fabric server.
 
     compare.py REPORT KEPT_FOLDER --reference RUN [--reference RUN ...] [--registry-reference RUN ...]
+               [--started KEPT_FOLDER --reference-started RUN [--reference-started RUN ...]]
                [--keys REGISTRY_TSV] [--outcomes TABLE] [--json OUT]
 
 REPORT is Decaf's report. KEPT_FOLDER is the game folder it left, without mods, libraries, versions
 and .fabric. A RUN is a folder of the reference rig (docs/hotspot/real-startup.md): `entries.jsonl`
 (what each entrypoint did), `registry.tsv` (every key of every registry when the JVM ended) and
 `game` (the folder it left, kept the same way). Runs that started from another folder, such as cold
-ones for a warm launch, are references for the registries alone. REGISTRY_TSV is what Decaf wrote
+ones for a warm launch, are references for the registries alone. For a warm launch, `--started` is the
+folder the launch before it left, and each `--reference-started` the run before the reference in the
+same place of the command: a file that neither Decaf nor any real launch changed keeps what the cold
+launch wrote, which its own comparison covers. REGISTRY_TSV is what Decaf wrote
 for `DECAF_REAL_REGISTRY_KEYS`. TABLE is a tab separated table of outcomes with the
 columns `stage`, `class` and `real_without_loadLate`.
 
@@ -169,9 +173,9 @@ def kinds(a, b):
     return frozenset(found)
 
 
-def compare_files(ours, references):
+def compare_files(ours, references, started=None, references_started=()):
     names = set(ours).union(*references)
-    result = {"equal": 0, "varies_between_real_launches": {}, "logs": [], "after_the_stop": [], "different": []}
+    result = {"equal": 0, "varies_between_real_launches": {}, "kept": [], "logs": [], "after_the_stop": [], "different": []}
     for name in sorted(names):
         real = [reference.get(name) for reference in references]
         mine = ours.get(name)
@@ -185,6 +189,13 @@ def compare_files(ours, references):
             result["logs"].append(name)
         elif mine in real:
             result["equal"] += 1
+        elif (
+            started
+            and started.get(name) == mine
+            and len(references_started) == len(real)
+            and all(before.get(name) == r for before, r in zip(references_started, real))
+        ):
+            result["kept"].append(name)
         else:
             seen = frozenset().union(*(kinds(a, b) for a in real for b in real))
             differs = min((kinds(mine, r) for r in real), key=lambda k: ("content" in k, len(k)))
@@ -208,7 +219,7 @@ def reported_files_agree(report, ours):
     ]
 
 
-def compare(report, kept, runs, table=None, more=(), keys=None):
+def compare(report, kept, runs, table=None, more=(), keys=None, started=None, runs_started=()):
     result = {"verdict": report.get("verdict"), "error": report.get("error")}
     reference = reference_outcomes(runs[0])
     result["reference_outcomes_agree"] = all(reference_outcomes(run) == reference for run in runs)
@@ -223,7 +234,12 @@ def compare(report, kept, runs, table=None, more=(), keys=None):
         report, [registry_keys(run / "registry.tsv") for run in [*runs, *more]], keys and registry_keys(keys)
     )
     files = folder(kept)
-    result["files"] = compare_files(files, [folder(run / "game") for run in runs])
+    result["files"] = compare_files(
+        files,
+        [folder(run / "game") for run in runs],
+        started and folder(started),
+        [folder(run / "game") for run in runs_started],
+    )
     result["reported_digests_wrong"] = reported_files_agree(report, files)
     result["eula_untouched"] = report.get("eula_untouched")
     result["equal"] = (
@@ -248,7 +264,7 @@ def summary(result):
         f"{o['equal_before_first_difference']} before the first difference; registries "
         f"{r['equal']} of {r['registries']} equal in order ({r['keys']} keys), {len(moved)} in an order real "
         f"launches vary, {len(r['different'])} different; files {f['equal']} of {f['files']} equal, "
-        f"{len(varied)} differ as real launches do, {len(f['logs'])} logs not compared, "
+        f"{len(varied)} differ as real launches do, {len(f['kept'])} kept from the launch before, {len(f['logs'])} logs not compared, "
         f"{len(f['after_the_stop'])} written after the stop, {len(f['different'])} different"
     )
 
@@ -259,13 +275,22 @@ def main(words):
     parser.add_argument("kept", type=Path)
     parser.add_argument("--reference", type=Path, action="append", required=True)
     parser.add_argument("--registry-reference", type=Path, action="append", default=[])
+    parser.add_argument("--started", type=Path)
+    parser.add_argument("--reference-started", type=Path, action="append", default=[])
     parser.add_argument("--keys", type=Path)
     parser.add_argument("--outcomes", type=Path)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(words)
     report = json.loads(args.report.read_text())
     result = compare(
-        report, args.kept, args.reference, args.outcomes, args.registry_reference, args.keys
+        report,
+        args.kept,
+        args.reference,
+        args.outcomes,
+        args.registry_reference,
+        args.keys,
+        args.started,
+        args.reference_started,
     )
     if args.json:
         args.json.write_text(json.dumps(result, indent=1) + "\n")

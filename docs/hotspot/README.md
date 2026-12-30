@@ -4,6 +4,10 @@ Run mod bytecode on an embedded HotSpot JVM with the **real JDK 25**. Every Mine
 references is a **generated shim** whose methods are natives bound to Decaf's Rust host (`horizon-native-java`'s
 `StdHost` and the interpreter's game models). Minecraft and NeoForge are never booted, and no Mojang code runs.
 
+One prototype is the exception, off by default: with `--fabric-real-startup` the driver runs the real Fabric Loader and
+**the game's own classes, from the user's own `server.jar`**, until the mods have started, and then stops the game for good.
+Mojang code runs then, on the user's machine only; Decaf never ships or copies it. See [real-startup.md](real-startup.md).
+
 The goal is giant Fabric and NeoForge modpacks on low-end hardware, so memory per mod, startup and tick cost decide
 every design choice.
 
