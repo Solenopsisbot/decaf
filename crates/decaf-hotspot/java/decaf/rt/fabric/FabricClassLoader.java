@@ -1057,6 +1057,7 @@ final class FabricClassLoader extends ModClassLoader {
             counts.incrementAndGet(index);
             COUNTED_LOADS.get()[0]++;
             decaf.rt.sandbox.PluginCalls.counted(name.replace('.', '/') + "#<load>()V");
+            decaf.rt.sandbox.Boundary.noteBufferedLoaderCount();
             if (refuses[index]) throw new Refused("Mixin transformation of " + name + " failed");
         }
         Class<?> type = select(name, resolve);

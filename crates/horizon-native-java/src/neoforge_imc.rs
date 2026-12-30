@@ -214,7 +214,7 @@ pub(crate) fn active_id(_handle: &ImcHandle) -> Option<String> {
 }
 
 fn count(unknown: &mut CountedCalls, call: &str, why: &str) {
-    unknown.count(format!("{call} ({why})"));
+    unknown.record_tainting(format!("{call} ({why})"));
 }
 
 /// The counted cross-jar supplier has no knowable Java reference result.

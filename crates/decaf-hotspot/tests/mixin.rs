@@ -7632,6 +7632,208 @@ public class ReviewB1B2B3 {
     assert!(!cwd.join("config").exists());
 }
 
+/// End-to-end proof for review-salvage-790s-4 B3:
+/// 1. Route 1 (`FabricClassLoader` `weave_counted`): loading a mod class on `weave_counted`
+///    (unwoven, count buffered in Java) and reading a declared session config file in the SAME
+///    entrypoint must taint the session file before the read answers, so the read is counted
+///    and never returns stale `"old"` uncounted.
+/// 2. Missing class load (`ModClassLoader.missing`): catching `ClassNotFoundException` from a
+///    missing class load buffered in Java and reading a declared session config file in the SAME
+///    entrypoint must taint the session file before the read answers.
+/// 3. `Boundary.countValue` (2-arg `File.createTempFile`) and `Boundary.countFileInert`
+///    (timed `Object.wait(1L)` via `ModThreads.countThreadProtocol`): both used to skip
+///    `counted_file_paths`; sitting taint at the single counter primitive ensures both taint
+///    declared session files before any subsequent read in the same entrypoint.
+#[test]
+fn review_salvage_4_b3_buffered_loader_and_inert_counts_taint_session_config() {
+    let work = work("review-salvage-4-b3");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/WeaveTarget.java",
+            r#"package demo;
+public class WeaveTarget {
+    public String greet() { return "original"; }
+}"#,
+        ),
+        (
+            "demo/mixin/TargetRedirectMixin.java",
+            r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import demo.WeaveTarget;
+@Mixin(WeaveTarget.class)
+public class TargetRedirectMixin {
+    @Redirect(method = "greet", at = @At(value = "INVOKE", target = "Ljava/lang/Object;toString()Ljava/lang/String;"))
+    private String fakeRedirect(Object o) { return "woven"; }
+}"#,
+        ),
+        (
+            "demo/Route1Probe.java",
+            r#"package demo;
+import java.io.File;
+import java.nio.file.*;
+public class Route1Probe {
+    static void readDeclared() throws Exception {
+        String text = Files.readString(Path.of("/horizon/game/config/foo.json"));
+        System.out.print("OBS:" + text);
+    }
+    public static void weaveCountedThenRead() throws Exception {
+        // Loads demo.WeaveTarget, which is on plan.weave_counted (unwoven when Mixin jars
+        // are absent so H5a guards apply), then immediately reads foo.json in the SAME entrypoint.
+        new WeaveTarget().greet();
+        readDeclared();
+    }
+    public static void missingLoadThenRead() throws Exception {
+        // Triggers ModClassLoader.missing (buffered in Java) and catches the failure, then
+        // immediately reads foo.json in the SAME entrypoint.
+        try {
+            Class.forName("demo.NonExistentDependency");
+        } catch (ClassNotFoundException ignored) {}
+        readDeclared();
+    }
+    public static void countValueThenRead() throws Exception {
+        // 2-arg File.createTempFile routes through TempFiles -> Boundary.countValue.
+        try {
+            File.createTempFile("salvage5", ".tmp");
+        } catch (Throwable ignored) {}
+        readDeclared();
+    }
+    public static void countFileInertThenRead() throws Exception {
+        // Timed Object.wait(long) routes through ModThreads -> Boundary.countFileInert.
+        Object lock = new Object();
+        synchronized (lock) {
+            try {
+                lock.wait(1L);
+            } catch (Throwable ignored) {}
+        }
+        readDeclared();
+    }
+}"#,
+        ),
+    ]);
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let opts = "-Ddecaf.rewrite.cache=off";
+
+    // Case 1 (review B3 route 1): launch without Mixin libraries on parent classpath so H5a's
+    // `weave_counted` list is active on `FabricClassLoader` (refuses[index] == false).
+    {
+        let jar = rt.jar(
+            "route1-weave-counted.jar",
+            json!({
+                "schemaVersion": 1,
+                "id": "route1",
+                "version": "1",
+                "mixins": ["route1.mixins.json"],
+                "entrypoints": {"main": ["demo.Route1Probe::weaveCountedThenRead"]}
+            }),
+            &[
+                "demo/WeaveTarget",
+                "demo/mixin/TargetRedirectMixin",
+                "demo/Route1Probe",
+            ],
+            vec![(
+                "route1.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","compatibilityLevel":"JAVA_21","mixins":["TargetRedirectMixin"]}"#.to_vec(),
+            )],
+        );
+        let parent = [rt.classes.as_path()];
+        let (rep, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &["--fabric-session-config", "foo.json=old"],
+        );
+        let obs = observed(&rep);
+        let calls = rep["unknown_host_calls"].to_string();
+        assert!(
+            calls.contains("demo/WeaveTarget#<load>()V"),
+            "expected demo.WeaveTarget counted weave load: {rep}"
+        );
+        let foo_entry = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/horizon/game/config/foo.json")
+            .unwrap();
+        assert_eq!(
+            rep["entrypoint_results"][0]["returned"], false,
+            "weave_counted load must taint foo.json before read in same entrypoint: {rep}"
+        );
+        assert!(obs.is_empty(), "must not observe stale old bytes: {obs:?}");
+        assert!(
+            calls.contains("java/nio/file/Files#readString"),
+            "subsequent readString must be counted: {calls}"
+        );
+        assert!(
+            foo_entry["bytes"].is_null() && foo_entry["sha256"].is_null(),
+            "after_entrypoints snapshot must be tainted: {foo_entry}"
+        );
+    }
+
+    // Cases 2-4: missing class load, Boundary.countValue, and Boundary.countFileInert, all in
+    // the SAME entrypoint as the subsequent read of foo.json (with full parent classpath).
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    for (label, entry) in [
+        ("missingLoad", "demo.Route1Probe::missingLoadThenRead"),
+        ("countValue", "demo.Route1Probe::countValueThenRead"),
+        ("countFileInert", "demo.Route1Probe::countFileInertThenRead"),
+    ] {
+        let jar = rt.jar(
+            &format!("route-b3-{label}.jar"),
+            json!({
+                "schemaVersion": 1,
+                "id": "routeb3",
+                "version": "1",
+                "entrypoints": {"main": [entry]}
+            }),
+            &["demo/Route1Probe"],
+            vec![],
+        );
+        let (rep, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &["--fabric-session-config", "foo.json=old"],
+        );
+        let obs = observed(&rep);
+        let calls = rep["unknown_host_calls"].to_string();
+        let foo_entry = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/horizon/game/config/foo.json")
+            .unwrap();
+        assert_eq!(
+            rep["entrypoint_results"][0]["returned"], false,
+            "{label}: must taint foo.json before read in same entrypoint: {rep}"
+        );
+        assert!(
+            obs.is_empty(),
+            "{label}: must not observe stale old bytes: {obs:?}"
+        );
+        assert!(
+            calls.contains("java/nio/file/Files#readString"),
+            "{label}: subsequent readString must be counted: {calls}"
+        );
+        assert!(
+            foo_entry["bytes"].is_null() && foo_entry["sha256"].is_null(),
+            "{label}: after_entrypoints snapshot must be tainted: {foo_entry}"
+        );
+    }
+    assert!(!cwd.join("config").exists());
+}
+
 /// Refused before a JVM starts, so this needs no libraries.
 #[test]
 fn client_game_cwd_refuses_duplicates_and_other_launches() {

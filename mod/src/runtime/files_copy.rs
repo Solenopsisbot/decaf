@@ -66,14 +66,14 @@ impl<H: Host> Runtime<'_, H> {
                 return Err(thrown("java/lang/NullPointerException", None));
             }
             Some(Value::Ref(Some(stream))) => stream.clone(),
-            Some(_) => return self.host.unknown_operand_call(r).map(Some),
+            Some(_) => return self.count_io_call(r, None, args).map(Some),
         };
         let Some(target) = args.get(1).and_then(|value| self.io_path_of(value)) else {
             return Ok(None);
         };
         // A target whose contents are unknown (`Runtime::io_file_unknown`) stays so: counted.
         if self.io_file_unknown(&target) {
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.count_io_call(r, None, args).map(Some);
         }
         let target_display = args
             .get(1)
@@ -108,13 +108,13 @@ impl<H: Host> Runtime<'_, H> {
                         Some(format!("{other} not supported")),
                     ));
                 }
-                None => return self.host.unknown_operand_call(r).map(Some),
+                None => return self.count_io_call(r, None, args).map(Some),
             }
         }
         // Only a stream the host holds bytes for can be copied; a zero-length
         // read asks without moving the stream.
         if self.host.resource_stream_bytes(&stream, Some(0)).is_none() {
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.count_io_call(r, None, args).map(Some);
         }
         if replace_existing {
             // `deleteIfExists(target)` first (`watch_service.rs`).
@@ -129,7 +129,7 @@ impl<H: Host> Runtime<'_, H> {
             ));
         }
         let Some(bytes) = self.host.resource_stream_bytes(&stream, None) else {
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.count_io_call(r, None, args).map(Some);
         };
         self.store_stream_copy(target, bytes).map(Some)
     }

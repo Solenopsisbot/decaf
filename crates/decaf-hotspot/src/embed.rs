@@ -1679,10 +1679,10 @@ mod tests {
         let facts = crate::facts::Facts::read("facts/fabric.txt").unwrap();
         let mut state = bridge::State::try_new(StdHost::default(), facts).unwrap();
         let mut moved = Moved::default();
-        state.refusals.push("first".into());
+        state.record_refusal_only("first".into());
         Session::drain_counts(&mut moved, &mut state);
         Session::drain_counts(&mut moved, &mut state);
-        state.refusals.push("second".into());
+        state.record_refusal_only("second".into());
         Session::drain_counts(&mut moved, &mut state);
         Session::drain_counts(&mut moved, &mut state);
         // The host's keys, not the drains' totals: those also move the process-wide refusals

@@ -440,6 +440,7 @@ public class ModClassLoader extends URLClassLoader {
             synchronized (missing) {
                 if (missing.size() < 65_536) missing.add(name);
             }
+            decaf.rt.sandbox.Boundary.noteBufferedLoaderCount();
             throw e;
         } finally {
             Scale.end(phase);

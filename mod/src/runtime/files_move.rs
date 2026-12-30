@@ -68,7 +68,7 @@ impl<H: Host> Runtime<'_, H> {
         if self.io_file_unknown(&source) || self.io_file_unknown(&target) {
             self.io_mark_path_unknown(&source);
             self.io_mark_path_unknown(&target);
-            return self.host.unknown_operand_call(r).map(Some);
+            return self.count_io_call(r, None, args).map(Some);
         }
         let source_display = args
             .first()
@@ -110,12 +110,12 @@ impl<H: Host> Runtime<'_, H> {
                     ));
                 }
                 // A `LinkOption` or anything else the model has no constant for.
-                (None, _) => return self.host.unknown_operand_call(r).map(Some),
+                (None, _) => return self.count_io_call(r, None, args).map(Some),
             }
         }
         let Some(text) = self.io_files.get(&source).cloned() else {
             if library_dispatch::resource_text(&mut *self.host, &source).is_some() {
-                return self.host.unknown_operand_call(r).map(Some);
+                return self.count_io_call(r, None, args).map(Some);
             }
             let message = if atomic {
                 format!("{source_display} -> {target_display}")

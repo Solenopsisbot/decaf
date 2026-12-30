@@ -36,16 +36,11 @@ final class LibraryPolicy {
     enum Family { MIXIN, TAINT, COUNT, REFUSE, PASS }
 
     /**
-     * One registered library prefix: its policy family and whether a counted call under it may
-     * mutate files ({@link #mutatesFiles}). Defaults to {@code true} (fail-closed) consistent
-     * with {@code io_epoch::is_session_mutation_call}; {@code false} is allowed only with a
-     * proof that no method in the family can change any file or run code that does.
+     * One registered library prefix and its policy family. Session-file taint for counted library
+     * calls is decided solely by Rust's single counter primitive (`session_counter::CountedCalls`
+     * + `io_epoch::PROVEN_NON_MUTATING`), so no second decider exists here.
      */
-    private record FamilyRow(String prefix, Family family, boolean mutatesFiles) {
-        FamilyRow(String prefix, Family family) {
-            this(prefix, family, true);
-        }
-    }
+    private record FamilyRow(String prefix, Family family) {}
 
     /**
      * Families by internal-name prefix, most specific first. {@code LibraryGen --coverage}
@@ -127,15 +122,6 @@ final class LibraryPolicy {
             if (owner.startsWith(row.prefix)) return row.family;
         }
         return null;
-    }
-
-    /** Whether a counted call to a parent library under {@code owner} may mutate files. */
-    static boolean mutatesFiles(String owner) {
-        if (!library(owner)) return false;
-        for (FamilyRow row : FAMILIES) {
-            if (owner.startsWith(row.prefix)) return row.mutatesFiles;
-        }
-        return true;
     }
 
     /** Whether {@code owner} (internal name) is a parent library class. */

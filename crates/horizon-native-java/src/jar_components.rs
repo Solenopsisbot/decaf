@@ -125,7 +125,7 @@ impl StdHost {
     }
 
     fn count_unencoded_component(&mut self) {
-        self.unknown_host_calls.count(UNENCODED);
+        self.unknown_host_calls.record_tainting(UNENCODED);
     }
 }
 

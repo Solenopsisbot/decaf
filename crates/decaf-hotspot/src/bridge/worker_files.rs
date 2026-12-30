@@ -860,8 +860,7 @@ impl State {
         if let Some(conflict) = FileOrder::first_early(conflicts) {
             let mut taint = plan.access.paths.clone();
             taint.push(conflict.path.clone());
-            self.model_context().taint_session_files(&taint);
-            self.record_conflict(me, conflict);
+            self.record_conflict(me, conflict, &taint);
         }
         plan
     }
@@ -893,8 +892,7 @@ impl State {
             if !done {
                 // Rule E3. Nothing below the write is known, and later calls count.
                 let mods = off_dispatch_origin().expect("worker context").1;
-                self.model_context().taint_session_files(&access.paths);
-                self.file_conflict(mods, "worker file mutation".into());
+                self.file_conflict(mods, "worker file mutation".into(), &access.paths);
                 return;
             }
         } else if !worker && effect.writes() && (counted || !ok) {
@@ -909,9 +907,8 @@ impl State {
             for path in &access.paths {
                 let conflicts = self.file_order.conflicts(me, effect, path, &absent);
                 for conflict in conflicts.into_iter().filter(|conflict| !conflict.early) {
-                    self.model_context()
-                        .taint_session_files(std::slice::from_ref(&conflict.path));
-                    self.record_conflict(me, conflict);
+                    let path = conflict.path.clone();
+                    self.record_conflict(me, conflict, std::slice::from_ref(&path));
                 }
             }
         }
@@ -925,8 +922,7 @@ impl State {
             if worker {
                 let mods = off_dispatch_origin().expect("worker context").1;
                 self.file_order.exhausted = true;
-                self.model_context().taint_session_files(&[]);
-                self.file_conflict(mods, "file order log full".into());
+                self.file_conflict(mods, "file order log full".into(), &[]);
             }
             return;
         }
@@ -967,7 +963,7 @@ impl State {
     }
 
     /// Count one conflict of the current context, once for each pair of contexts and path.
-    fn record_conflict(&mut self, me: ExecContextId, conflict: Conflict) {
+    fn record_conflict(&mut self, me: ExecContextId, conflict: Conflict, taint_paths: &[String]) {
         let Conflict { path, other, .. } = conflict;
         if !self
             .file_order
@@ -982,16 +978,25 @@ impl State {
         }
         mods.sort();
         mods.dedup();
-        self.file_conflict(mods, format!("concurrent file access ({path})"));
+        self.file_conflict(
+            mods,
+            format!("concurrent file access ({path})"),
+            taint_paths,
+        );
     }
 
-    fn file_conflict(&mut self, mods: Vec<String>, reason: String) {
+    fn file_conflict(&mut self, mods: Vec<String>, reason: String, taint_paths: &[String]) {
         let call = MethodRef {
             owner: "hotspot".into(),
             name: format!("{reason} ({})", mods.join(",")),
             descriptor: "()V".into(),
         };
-        let _ = self.host().unknown_operand_call(&call);
+        let taint = self
+            .model_context()
+            .taint_confined_paths(taint_paths)
+            .map(horizon_native_java::CountSessionTaint::Confined)
+            .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll);
+        let _ = self.host().unknown_operand_call_with_taint(&call, taint);
         self.model_context()
             .note_counted_call(&call, OperandTier::Other);
         let key = format!("hotspot#{}()V", call.name);

@@ -30,7 +30,9 @@ mod colors;
 pub(crate) mod command_source;
 mod component_fields;
 mod consumables;
+mod counted_record;
 mod dispenser;
+pub use counted_record::RefusalList;
 mod effect_proofs;
 mod entity_data;
 mod entity_freeze;
@@ -299,17 +301,15 @@ pub struct State {
     /// Classes and method IDs of the hot upcalls, found once per session.
     upcalls: Vec<Option<Cached>>,
     /// The refusals the verdict counts: one per refusal the host did not already count.
-    pub refusals: Vec<String>,
+    pub refusals: RefusalList,
     /// Every refusal raised to Java, in order, including the ones the host already counted
     /// (a placeholder's use, a counted opaque result). `Boundary.refusalCount`/`refusalAt`
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
-    pub raised: Vec<String>,
+    pub raised: RefusalList,
     /// The mod command whose source is live now (`command_source.rs`).
     command: Option<command_source::Open>,
-    constructor_counts: BTreeMap<String, usize>,
-    /// O(1) running sum of `constructor_counts` so `unknown_count` never walks the map (S0-m1).
-    constructor_counts_total: usize,
+    constructor_counts: counted_record::BridgeCounterMap,
     /// Why the session's model state can no longer be trusted, once a panic unwound out of a
     /// call into it ([`State::poison`]). A panic in the model skips the interpreter's own
     /// bookkeeping on the way out (a failed class initialiser's rollback, the call depth,
@@ -319,9 +319,9 @@ pub struct State {
     /// The calls counted because of a poisoning, by key ([`POISONED_BY_JAR`],
     /// [`POISONED_BY_PANIC`], [`POISONED_LATER`]): in [`Self::unknown_calls`] and so in every
     /// verdict, the parity report's `counted_calls` and the embedder's host.
-    poison_counts: BTreeMap<String, usize>,
-    /// O(1) running sum of `poison_counts` so `unknown_count`/`poison_count` never walk the map (S0-m1).
-    poison_counts_total: usize,
+    poison_counts: counted_record::BridgeCounterMap,
+    /// Snapshot of [`BUFFERED_LOADER_COUNTS`] last synced into this session's host.
+    seen_buffered_loader_counts: u64,
     /// Why a report's own read of the resolved jar was refused ([`State::read_jar`]): the
     /// facts it was reading are not reported, and the launch's verdict is `refused`.
     report_refused: Option<String>,
@@ -354,6 +354,12 @@ pub struct State {
     report_sealed: bool,
     pub session_id: u64,
     pub ledger: Arc<std::sync::Mutex<SessionLedger>>,
+    /// Single-use [`horizon_native_java::NoSessionTaint`] proof from the immediately preceding
+    /// proven-non-mutating counted call `(call_key, host_count_total, proof)`, consumed only when
+    /// `Placeholders.forCall` immediately throws `new Refused("<call>: unknown value from counted
+    /// host call <call> was used")` because the return type (such as `String`) cannot take a
+    /// placeholder. Any intervening count invalidates it; any other refusal ignores it and taints.
+    last_non_mutating_count: Option<(String, usize, horizon_native_java::NoSessionTaint)>,
 }
 
 /// Unified execution context key (Stage 1 of `docs/hotspot/threads.md`, B8, m21):
@@ -513,6 +519,19 @@ pub fn jvm_poisoned() -> Option<String> {
 
 /// The next [`State::stream_session`].
 static STREAM_SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Lock-free counter incremented immediately whenever a Java class loader or Mixin weaver
+/// buffers a counted weave, plugin-counted class, or missing class load (`Boundary.noteBufferedLoaderCount`).
+/// Synced into `StdHost::note_buffered_loader_taint()` on every `State` entry before any
+/// session-file read or snapshot can be answered, without risking deadlock if class resolution
+/// re-entered Java while `STATE` was borrowed.
+static BUFFERED_LOADER_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record that Java buffered a class-loader or Mixin-weaver count, so the active session
+/// taints declared session files before answering any subsequent file read or snapshot.
+pub(crate) fn note_buffered_loader_count() {
+    BUFFERED_LOADER_COUNTS.fetch_add(1, Ordering::Release);
+}
 
 /// A queued NeoForge deferred-work entry: its `CompletableFuture` and the JDK `AsyncRun`/
 /// `AsyncSupply` `Runnable` captured by `Lifecycle.createDeferredWork`.
@@ -1463,10 +1482,12 @@ pub fn record_attributed_count(
                 name,
                 descriptor,
             };
+            // Always counted through the single counter primitive (`CountSessionTaint::TaintAll`),
+            // so declared session files are tainted immediately even when `file_inert` spares the
+            // older global unknown-path epoch.
             let _ = state.backend.host().unknown_operand_call(&call);
             if !file_inert {
                 let mut ctx = state.backend.model_context();
-                ctx.counted_file_paths(&call, &[]);
                 ctx.note_counted_call(&call, horizon_native_java::OperandTier::Other);
             }
             let mut l = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -1496,6 +1517,7 @@ pub(crate) fn record_late_member(call: &MethodRef) -> bool {
 }
 
 fn record_late_count(session_id: u64, mod_ids: Vec<String>, key: String) -> bool {
+    note_buffered_loader_count();
     if let Some(ledger) = ledger_for_session(session_id) {
         let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
         *l.off_thread_counts
@@ -1903,55 +1925,35 @@ struct Refusal {
     counted: bool,
 }
 
-fn parse_refused_member(text: &str) -> Option<MethodRef> {
-    // `Placeholders.forCall` formats unrepresentable counted return values as
-    // `<call>: unknown value from counted host call <call> was used`. Unwrap that
-    // form only when both sides name the exact same member so proven non-mutating
-    // reads (`Files.readString`) stay non-mutating while every other refusal taints.
-    let member = text
-        .strip_suffix(" was used")
-        .and_then(|body| body.split_once(": unknown value from counted host call "))
-        .and_then(|(lhs, rhs)| (lhs == rhs).then_some(lhs))
-        .unwrap_or(text);
-    let (owner, rest) = member.split_once('#')?;
-    let paren = rest.find('(')?;
-    let name = &rest[..paren];
-    let descriptor = &rest[paren..];
-    if owner.is_empty()
-        || name.is_empty()
-        || owner.contains(' ')
-        || name.contains(' ')
-        || descriptor.contains(' ')
-    {
-        return None;
-    }
-    Some(MethodRef {
-        owner: owner.to_owned(),
-        name: name.to_owned(),
-        descriptor: descriptor.to_owned(),
-    })
-}
-
 impl Refusal {
     fn record(self, state: &mut State) {
+        let proof = if !self.counted {
+            state.take_non_mutating_placeholder_proof(&self.text)
+        } else {
+            state.clear_non_mutating_placeholder_proof();
+            None
+        };
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
-        if let Some(session) = state.backend.session.as_mut()
-            && session.host().is_some()
-        {
-            session.host_mut().note_unwoven_interface(&self.text);
-            if !self.counted {
-                let mut ctx = session.enter();
-                match parse_refused_member(&self.text) {
-                    Some(call) => ctx.counted_file_paths(&call, &[]),
-                    None => ctx.taint_session_file_paths(&[]),
-                }
-            }
-        }
-        state.raised.push(self.text.clone());
-        if !self.counted {
-            state.refusals.push(self.text);
-        }
+        let host = state
+            .backend
+            .session
+            .as_mut()
+            .filter(|session| session.host().is_some())
+            .map(|session| {
+                let host = session.host_mut();
+                host.note_unwoven_interface(&self.text);
+                host
+            });
+        counted_record::record_refusal_primitive(
+            &mut state.refusals,
+            &mut state.raised,
+            host,
+            self.text,
+            self.counted,
+            true,
+            proof,
+        );
     }
 }
 
@@ -2222,6 +2224,7 @@ fn borrow_active_state<const CHARGE: bool, R>(
         Some(state) => {
             let call = StateCall::new(state);
             let state = &mut *call.state;
+            state.sync_buffered_loader_counts();
             let session_id = state.session_id;
             // m5 (Stage 0 follow-up review): with the model session gone (a failed reopen or
             // collection point), refuse up front under the poisoned-later key instead of
@@ -2496,6 +2499,7 @@ pub fn close_with_host<R>(read: impl FnOnce(&mut State) -> R) -> Result<(R, StdH
     }
     let answer = state.poisoned.is_none().then(|| {
         let call = StateCall::new(state);
+        call.state.sync_buffered_loader_counts();
         let answer = read(&mut *call.state);
         // The order of worker writes ends with this session (`worker_files.rs`).
         call.state.settle_file_order();
@@ -2654,14 +2658,13 @@ impl State {
             empty_string_array: None,
             handle_fields: None,
             upcalls: Vec::new(),
-            refusals: Vec::new(),
-            raised: Vec::new(),
+            refusals: RefusalList::default(),
+            raised: RefusalList::default(),
             command: None,
-            constructor_counts: BTreeMap::new(),
-            constructor_counts_total: 0,
+            constructor_counts: counted_record::BridgeCounterMap::default(),
             poisoned: None,
-            poison_counts: BTreeMap::new(),
-            poison_counts_total: 0,
+            poison_counts: counted_record::BridgeCounterMap::default(),
+            seen_buffered_loader_counts: BUFFERED_LOADER_COUNTS.load(Ordering::Acquire),
             report_refused: None,
             stored_strings: HashMap::new(),
             stored_doubles: HashMap::new(),
@@ -2673,7 +2676,38 @@ impl State {
             report_sealed: false,
             session_id,
             ledger: Arc::new(std::sync::Mutex::new(SessionLedger::new(session_id))),
+            last_non_mutating_count: None,
         })
+    }
+
+    pub(crate) fn record_non_mutating_placeholder_proof(
+        &mut self,
+        call: &MethodRef,
+        proof: horizon_native_java::NoSessionTaint,
+    ) {
+        let total = self.backend.host().unknown_host_call_count();
+        self.last_non_mutating_count = Some((
+            format!("{}#{}{}", call.owner, call.name, call.descriptor),
+            total,
+            proof,
+        ));
+    }
+
+    pub(crate) fn clear_non_mutating_placeholder_proof(&mut self) {
+        self.last_non_mutating_count = None;
+    }
+
+    fn take_non_mutating_placeholder_proof(
+        &mut self,
+        text: &str,
+    ) -> Option<horizon_native_java::NoSessionTaint> {
+        let (call_key, total, proof) = self.last_non_mutating_count.take()?;
+        if total != self.backend.host().unknown_host_call_count() {
+            return None;
+        }
+        let expected =
+            format!("{call_key}: unknown value from counted host call {call_key} was used");
+        (text == expected).then_some(proof)
     }
 
     /// Number of refusals raised in `exec_ctx` in this session (per-`ExecContext` window for
@@ -2810,8 +2844,8 @@ impl State {
 
     pub fn unknown_count(&mut self) -> usize {
         self.backend.host().unknown_host_call_count()
-            + self.constructor_counts_total
-            + self.poison_counts_total
+            + self.constructor_counts.total()
+            + self.poison_counts.total()
     }
 
     /// Non-panicking [`Self::unknown_count`], returning `None` if the model session (or its
@@ -2822,27 +2856,95 @@ impl State {
             session.host_mut().unknown_host_call_count()
         }))
         .ok()?;
-        Some(host_count + self.constructor_counts_total + self.poison_counts_total)
+        Some(host_count + self.constructor_counts.total() + self.poison_counts.total())
+    }
+
+    /// Sync any Java-side buffered class-loader or Mixin-weaver counts into the session's host
+    /// so declared session files are tainted before any file read or snapshot can answer.
+    pub(crate) fn sync_buffered_loader_counts(&mut self) {
+        let now = BUFFERED_LOADER_COUNTS.load(Ordering::Acquire);
+        if now != self.seen_buffered_loader_counts {
+            self.seen_buffered_loader_counts = now;
+            if let Some(session) = self.backend.session.as_mut()
+                && session.host().is_some()
+            {
+                session.host_mut().note_buffered_loader_taint();
+            }
+        }
+    }
+
+    /// Record a refusal that is not mirrored in `raised` (e.g. `loader::neoforge::refuse` or
+    /// `SECOND_SERVER`), going through the single refusal primitive so declared session files
+    /// are tainted immediately.
+    pub(crate) fn record_refusal_only(&mut self, text: String) {
+        let host = self
+            .backend
+            .session
+            .as_mut()
+            .filter(|session| session.host().is_some())
+            .map(|session| session.host_mut());
+        counted_record::record_refusal_primitive(
+            &mut self.refusals,
+            &mut self.raised,
+            host,
+            text,
+            false,
+            false,
+            None,
+        );
+    }
+
+    /// Record an external superclass constructor count through the single bridge-counter
+    /// primitive so declared session files are tainted immediately.
+    pub(super) fn record_constructor_count(&mut self, site: String) {
+        let host = self
+            .backend
+            .session
+            .as_mut()
+            .filter(|session| session.host().is_some())
+            .map(|session| session.host_mut());
+        counted_record::record_bridge_count_primitive(
+            &mut self.constructor_counts,
+            host,
+            site,
+            false,
+        );
     }
 
     /// The calls counted because the session was poisoned ([`Self::poison`]). The CLI's
     /// verdict, which does not add the constructor counts, adds these.
     pub fn poison_count(&self) -> usize {
-        self.poison_counts_total
+        self.poison_counts.total()
     }
 
-    fn record_poison_count(&mut self, key: &str) {
-        *self.poison_counts.entry(key.to_owned()).or_default() += 1;
-        self.poison_counts_total += 1;
+    pub(super) fn record_poison_count(&mut self, key: &str) {
+        let host = self
+            .backend
+            .session
+            .as_mut()
+            .filter(|session| session.host().is_some())
+            .map(|session| session.host_mut());
+        counted_record::record_bridge_count_primitive(
+            &mut self.poison_counts,
+            host,
+            key.to_owned(),
+            false,
+        );
     }
 
     fn record_poison_once(&mut self, key: &str) {
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            self.poison_counts.entry(key.to_owned())
-        {
-            entry.insert(1);
-            self.poison_counts_total += 1;
-        }
+        let host = self
+            .backend
+            .session
+            .as_mut()
+            .filter(|session| session.host().is_some())
+            .map(|session| session.host_mut());
+        counted_record::record_bridge_count_primitive(
+            &mut self.poison_counts,
+            host,
+            key.to_owned(),
+            true,
+        );
     }
 
     /// Why the session was poisoned, if it was ([`Self::poison`]).
@@ -2963,7 +3065,11 @@ impl State {
     /// without copying the host's keys (an embedder drains it around every dispatch window).
     pub fn bridge_counts(&self) -> BTreeMap<&str, usize> {
         let mut counts = BTreeMap::new();
-        for (site, count) in self.constructor_counts.iter().chain(&self.poison_counts) {
+        for (site, count) in self
+            .constructor_counts
+            .iter()
+            .chain(self.poison_counts.iter())
+        {
             *counts.entry(site.as_str()).or_default() += count;
         }
         counts
@@ -2976,7 +3082,11 @@ impl State {
             .unknown_host_calls()
             .into_iter()
             .collect();
-        for (site, count) in self.constructor_counts.iter().chain(&self.poison_counts) {
+        for (site, count) in self
+            .constructor_counts
+            .iter()
+            .chain(self.poison_counts.iter())
+        {
             *counts.entry(site.clone()).or_default() += count;
         }
         counts.into_iter().collect()
@@ -3337,8 +3447,7 @@ impl State {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .close_registry_window();
-            self.refusals
-                .push(horizon_native_java::SECOND_SERVER.to_owned());
+            self.record_refusal_only(horizon_native_java::SECOND_SERVER.to_owned());
         }
         detached?;
         self.set_player_list_class(dedicated)
@@ -3346,12 +3455,12 @@ impl State {
 
     /// Count a refusal the bridge itself makes for an embedder's call, and give its reason
     /// back.
-    fn counted_refusal(&mut self, reason: String) -> String {
+    pub(super) fn counted_refusal(&mut self, reason: String) -> String {
         self.ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .close_registry_window();
-        self.refusals.push(reason.clone());
+        self.record_refusal_only(reason.clone());
         reason
     }
 
@@ -9479,7 +9588,6 @@ impl Backend {
                     self.host_calls += 1;
                     if self.host().unknown_host_call_count() != before {
                         let mut ctx = self.session().enter();
-                        ctx.counted_file_paths(r, &[]);
                         ctx.note_counted_call(r, horizon_native_java::OperandTier::Other);
                     }
                     return answer.map_err(native_fail);
@@ -9758,7 +9866,6 @@ impl Backend {
             )
         {
             let mut ctx = self.session().enter();
-            ctx.counted_file_paths(r, &[]);
             ctx.note_counted_call(r, horizon_native_java::OperandTier::Other);
         }
         // #705, step for step as the interpreter's `finish_host_call`. A value that is
@@ -13476,6 +13583,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
                 } else {
                     l.off_thread_refusals.push(event);
                 }
+                note_buffered_loader_count();
             }
         }
         return Some(message);
@@ -13488,6 +13596,7 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     } else {
         l.outside_context_refusals += 1;
     }
+    note_buffered_loader_count();
     Some(message)
 }
 
@@ -14860,8 +14969,7 @@ extern "system" fn refuse_constructor(
             }
             let parent: String = env.get_string(&parent)?.into();
             let site = s.member_text(id);
-            *s.constructor_counts.entry(site.clone()).or_default() += 1;
-            s.constructor_counts_total += 1;
+            s.record_constructor_count(site.clone());
             Ok(Ok(format!(
                 "{site}: external superclass constructor {parent}"
             )))

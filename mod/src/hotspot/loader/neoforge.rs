@@ -185,7 +185,7 @@ pub fn run(
                 "host_calls": s.backend.host_calls,
                 "unknown_host_call_count": unknown_count,
                 "unknown_host_calls": unknown_calls,
-                "bridge_refusals": s.refusals,
+                "bridge_refusals": s.refusals.as_slice(),
                 "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,
@@ -269,7 +269,7 @@ fn active<T>(id: Option<&str>, run: impl FnOnce() -> T) -> T {
 }
 
 fn refuse(message: String) -> String {
-    bridge::with(|s| s.refusals.push(message.clone()));
+    bridge::with(|s| s.record_refusal_only(message.clone()));
     message
 }
 

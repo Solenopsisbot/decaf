@@ -358,7 +358,7 @@ impl StdHost {
     #[inline(never)]
     fn note_derived_unknown_call(&mut self, value: &Value) {
         self.unknown_host_calls
-            .count(crate::runtime::level_random::LEVEL_STREAM_UNKNOWN);
+            .record_tainting(crate::runtime::level_random::LEVEL_STREAM_UNKNOWN);
         if let Some(child) = Self::random_key(value) {
             self.random_derived_unknown.insert(child);
         }

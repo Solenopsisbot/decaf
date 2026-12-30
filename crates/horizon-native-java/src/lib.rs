@@ -11,7 +11,6 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    ops::Deref,
     path::Path,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -125,11 +124,16 @@ mod fabric_creative_tab;
 mod fabric_exact;
 mod fabric_flammable;
 mod server_views;
+mod session_counter;
 pub use fabric_exact::{
     FabricExactCustomIterEntries, FabricExactJar, FabricExactMod, FabricExactModList,
     FabricExactOrigin, FabricExactRoot, FabricJarKind, fabric_exact_origin_paths,
     fabric_exact_path_origin, fabric_exact_provides, fabric_exact_root,
     fabric_version_display_class,
+};
+use session_counter::SessionDeclaration;
+pub use session_counter::{
+    ConfinedSessionTaint, CountSessionTaint, CountedCalls, CountedTrace, NoSessionTaint,
 };
 mod fabric_game_rules;
 mod fabric_json;
@@ -3338,7 +3342,17 @@ pub trait Host {
     /// Count `r` as an unknown host call and answer its neutral default:
     /// a model was handed a jar object it holds no state for
     /// (`jar_operands.rs`). A host that counts nothing errors instead.
+    /// Defaults to [`CountSessionTaint::TaintAll`].
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.unknown_operand_call_with_taint(r, CountSessionTaint::TaintAll)
+    }
+
+    /// [`Self::unknown_operand_call`] with an explicit [`CountSessionTaint`] proof.
+    fn unknown_operand_call_with_taint(
+        &mut self,
+        r: &MethodRef,
+        _taint: CountSessionTaint,
+    ) -> Result<Value, NativeError> {
         Err(NativeError::UnknownHostCall(r.clone()))
     }
 
@@ -4262,6 +4276,12 @@ pub trait Host {
         self.session_config_file(path) || self.session_folder_of(path).is_some()
     }
 
+    /// Whether an unconfined count, refusal, or Java-side buffered loader count has latched
+    /// session-file taint at the counter (`session_counter::CountedCalls`).
+    fn session_files_tainted(&self) -> bool {
+        false
+    }
+
     /// Observe the counted call that first made the entire file namespace uncertain.
     /// Diagnostic only. Direct path marks need not have a corresponding call.
     fn observe_file_epoch(&mut self, _cause: &MethodRef, _tier: OperandTier) {}
@@ -4782,95 +4802,6 @@ pub(crate) const IO_ANSWER_WRITES: bool = true;
 /// every direct host-session call reads it at least twice (`hotspot_api.rs`):
 /// summing the map there made a host call cost O(distinct counted keys). Every
 /// mutation goes through [`Self::count`] (or replaces the whole table through
-/// [`StdHost::rewind_unknown_calls`]), so [`Self::total`] is O(1) and always
-/// equals the sum of the map's values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CountedCalls {
-    calls: BTreeMap<String, usize>,
-    total: usize,
-    /// Set only while an embedder asks for names ([`StdHost::start_counted_trace`]).
-    trace: Option<CountedTrace>,
-}
-
-impl CountedCalls {
-    /// Count one call under `key`, keeping the running total in step.
-    pub(crate) fn count(&mut self, key: impl Into<String>) {
-        let key: String = key.into();
-        if let Some(trace) = &mut self.trace {
-            trace.note(&key);
-        }
-        *self.calls.entry(key).or_default() += 1;
-        self.total += 1;
-        debug_assert_eq!(self.total, self.calls.values().sum::<usize>());
-    }
-
-    /// The sum of every counted call, without walking the table.
-    pub fn total(&self) -> usize {
-        self.total
-    }
-}
-
-impl Deref for CountedCalls {
-    type Target = BTreeMap<String, usize>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.calls
-    }
-}
-
-/// The first distinct Java members counted since [`StdHost::start_counted_trace`], so a refusal can
-/// name them without copying or comparing the counted-call table. A diagnostic: nothing decides
-/// anything by it.
-///
-/// It holds at most [`Self::MEMBERS`] texts of at most [`Self::MEMBER_BYTES`] bytes, and allocates
-/// nothing until a call is counted. Only a key that has the form of a member (`owner#name` and a
-/// descriptor) is kept. Any other key, such as a `bridge: ...` tag, can hold a run's own text, so
-/// it is left out.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CountedTrace {
-    members: Vec<String>,
-    named: usize,
-}
-
-impl CountedTrace {
-    /// How many members are kept.
-    pub const MEMBERS: usize = 4;
-    /// Where a member's text is cut. Two that differ only after it are kept as one.
-    pub const MEMBER_BYTES: usize = 240;
-
-    fn note(&mut self, key: &str) {
-        let is_member = key
-            .split_once('#')
-            .is_some_and(|(owner, name)| !owner.is_empty() && !name.is_empty())
-            && !key.contains(|c: char| c.is_whitespace() || c.is_control() || c == ':');
-        if !is_member {
-            return;
-        }
-        let mut end = key.len().min(Self::MEMBER_BYTES);
-        while !key.is_char_boundary(end) {
-            end -= 1;
-        }
-        let member = &key[..end];
-        if !self.members.iter().any(|kept| kept == member) {
-            if self.members.len() == Self::MEMBERS {
-                return;
-            }
-            self.members.push(member.to_owned());
-        }
-        self.named += 1;
-    }
-
-    /// The members, in the order they were first counted.
-    pub fn members(&self) -> &[String] {
-        &self.members
-    }
-
-    /// How many counted calls were of [`Self::members`].
-    pub fn named_calls(&self) -> usize {
-        self.named
-    }
-}
-
 /// A copy of a host's counted-call record, and of the classes it holds as erroneous
 /// ([`StdHost::unknown_calls_mark`]).
 #[derive(Clone, Debug)]
@@ -4888,6 +4819,7 @@ pub struct FilesSnapshot {
     files: cow_io::IoFiles,
     file_bytes: cow_io::IoFileBytes,
     dirs: cow_io::IoDirs,
+    session_tainted_all: bool,
 }
 
 // Also bounds per-element callbacks on compressed collections.
@@ -6051,6 +5983,7 @@ impl StdHost {
     pub fn reset_file_marks_for_test(&mut self) {
         self.io_paths
             .retain(|key, _| !key.starts_with("?unknown-") && !key.starts_with("?open-reader:"));
+        self.unknown_host_calls.restore_session_taint(false);
     }
 
     /// Whether `path` (a `Path`'s text) is a directory the model knows, as
@@ -6077,6 +6010,7 @@ impl StdHost {
             files: self.io_files.clone(),
             file_bytes: self.io_file_bytes.clone(),
             dirs: self.io_dirs.clone(),
+            session_tainted_all: self.unknown_host_calls.session_tainted_all(),
         }
     }
 
@@ -6101,6 +6035,8 @@ impl StdHost {
         self.io_files = snapshot.files;
         self.io_file_bytes = snapshot.file_bytes;
         self.io_dirs = snapshot.dirs;
+        self.unknown_host_calls
+            .restore_session_taint(snapshot.session_tainted_all);
     }
 
     /// The names in the directory at `path` (a `File`'s text), in the model's order, once the
@@ -6130,6 +6066,9 @@ impl StdHost {
     pub fn io_file_unknown(&self, path: &str) -> bool {
         let canonical = host_path::sandbox_canonical(path);
         let trimmed = canonical.trim_end_matches('/');
+        if self.session_owned(trimmed) && self.unknown_host_calls.session_tainted_all() {
+            return true;
+        }
         let mut at = if trimmed.is_empty() { "/" } else { trimmed };
         loop {
             if at == "/" && self.session_owned(trimmed) {
@@ -6156,12 +6095,24 @@ impl StdHost {
     /// Keep the names of what is counted from here on, until [`Self::take_counted_trace`]. A trace
     /// already running is replaced. The counts themselves are not touched.
     pub fn start_counted_trace(&mut self) {
-        self.unknown_host_calls.trace = Some(CountedTrace::default());
+        self.unknown_host_calls.start_trace();
     }
 
     /// End the trace [`Self::start_counted_trace`] began. Empty when none runs.
     pub fn take_counted_trace(&mut self) -> CountedTrace {
-        self.unknown_host_calls.trace.take().unwrap_or_default()
+        self.unknown_host_calls.take_trace()
+    }
+
+    /// Apply session-file taint for a refusal recorded outside `StdHost` (e.g. `decaf-hotspot`'s
+    /// refusal log) unless an explicit [`NoSessionTaint`] proof is supplied.
+    pub fn note_refusal_taint(&mut self, proof: Option<NoSessionTaint>) {
+        self.unknown_host_calls.note_refusal_or_buffered_load(proof);
+    }
+
+    /// Apply session-file taint immediately when a Java class loader or Mixin weaver buffers a
+    /// counted or refused load before returning to mod code.
+    pub fn note_buffered_loader_taint(&mut self) {
+        self.unknown_host_calls.note_refusal_or_buffered_load(None);
     }
 
     /// The rows the `Properties` builder tables hold now: `(item, block, keyed)`, the rows of
@@ -6265,7 +6216,8 @@ impl StdHost {
     /// screen Sunrise cannot draw, a tooltip line it refuses, a game hook re-entered during a
     /// dispatch): the tag says which, the prefix only that a bridge counted it.
     pub fn note_unknown_game_hook(&mut self, method: &str) {
-        self.unknown_host_calls.count(format!("bridge: {method}"));
+        self.unknown_host_calls
+            .record_tainting(format!("bridge: {method}"));
     }
 
     pub(crate) fn mark_nondeterministic(&mut self, marker: &str) {
@@ -6452,13 +6404,13 @@ impl StdHost {
 
     #[inline(never)]
     #[cold]
-    fn record_counted_host_call(&mut self, r: &MethodRef) {
+    fn record_counted_host_call_with_taint(&mut self, r: &MethodRef, taint: CountSessionTaint) {
         // Every call is counted. The table is bounded by the distinct method
         // references in the jars' constant pools, so it needs no cap; a cap
         // (it was 64 keys) silently dropped every later new method from
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        self.unknown_host_calls.count(key);
+        self.unknown_host_calls.record_with_taint(key, taint);
         if let Some(attempts) = &mut self.registry_attempts {
             attempts.count(r, self.unknown_host_calls.total());
         }
@@ -6489,7 +6441,15 @@ impl StdHost {
     }
 
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
-        self.record_counted_host_call(r);
+        self.unknown_host_call_with_taint(r, CountSessionTaint::TaintAll)
+    }
+
+    pub(crate) fn unknown_host_call_with_taint(
+        &mut self,
+        r: &MethodRef,
+        taint: CountSessionTaint,
+    ) -> Result<Value, NativeError> {
+        self.record_counted_host_call_with_taint(r, taint);
         if self.strict_unknown_host_calls {
             Err(NativeError::UnknownHostCall(r.clone()))
         } else if self.emit_unknown_value_markers
@@ -6951,7 +6911,7 @@ impl StdHost {
                     .map(|name| format!("/horizon/game/config/{name}")),
             );
             self.unknown_host_calls
-                .count("hotspot#session config files (only executed Decaf writes are applied)()V");
+                .record_session_declaration(SessionDeclaration::ConfigFiles);
         }
         Ok(())
     }
@@ -6990,7 +6950,7 @@ impl StdHost {
         }
         self.session_folders.extend(folders);
         self.unknown_host_calls
-            .count("hotspot#session folders (only executed Decaf writes are applied)()V");
+            .record_session_declaration(SessionDeclaration::Folders);
         Ok(())
     }
 
@@ -10212,7 +10172,8 @@ impl StdHost {
     /// but the game fails once it initializes them: the run cannot read as clean.
     fn count_invalid_item_components(&mut self, properties: &BuilderSettings) {
         if item_components_invalid(properties) == Some(true) {
-            self.unknown_host_calls.count(ITEM_COMPONENTS_INVALID);
+            self.unknown_host_calls
+                .record_tainting(ITEM_COMPONENTS_INVALID);
         }
     }
 
@@ -11612,7 +11573,7 @@ impl Host for StdHost {
 
     fn block_placement_unknown(&mut self) {
         self.unknown_host_calls
-            .count("Block#getStateForPlacement (placement hook)");
+            .record_tainting("Block#getStateForPlacement (placement hook)");
     }
 
     fn voxel_shape_or_array(
@@ -11672,13 +11633,13 @@ impl Host for StdHost {
         let Some(field) = Self::property_field(property) else {
             self.unknown_block_state_definitions.insert(block.clone());
             self.unknown_host_calls
-                .count("BlockStateProperties custom Property");
+                .record_tainting("BlockStateProperties custom Property");
             return Ok(());
         };
         let Some(info) = Self::captured_property(field) else {
             self.unknown_block_state_definitions.insert(block.clone());
             self.unknown_host_calls
-                .count(format!("unknown BlockStateProperties.{field}"));
+                .record_tainting(format!("unknown BlockStateProperties.{field}"));
             return Ok(());
         };
         let name = crate::vanilla_block_state_properties::TABLE
@@ -11700,7 +11661,7 @@ impl Host for StdHost {
                 // this host cannot spell. The duplicate is counted instead, and the block's state
                 // set is left undeclared rather than declared with one copy.
                 self.unknown_block_state_definitions.insert(block.clone());
-                self.unknown_host_calls.count(format!(
+                self.unknown_host_calls.record_tainting(format!(
                     "net/minecraft/world/level/block/state/StateDefinition$Builder#validateProperty duplicate {name}"
                 ));
                 return Ok(());
@@ -11718,7 +11679,7 @@ impl Host for StdHost {
             self.unknown_block_state_definitions
                 .insert(block.to_owned());
         }
-        self.unknown_host_calls.count(format!(
+        self.unknown_host_calls.record_tainting(format!(
             "{}#{}{}",
             method.owner, method.name, method.descriptor
         ));
@@ -11748,6 +11709,14 @@ impl Host for StdHost {
 
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         self.unknown_host_call(r)
+    }
+
+    fn unknown_operand_call_with_taint(
+        &mut self,
+        r: &MethodRef,
+        taint: CountSessionTaint,
+    ) -> Result<Value, NativeError> {
+        self.unknown_host_call_with_taint(r, taint)
     }
 
     fn component_states(&self) -> Option<&host_component::States> {
@@ -20571,6 +20540,10 @@ impl Host for StdHost {
 
     fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
         (!self.session_folders.is_empty()).then_some(&self.session_folders)
+    }
+
+    fn session_files_tainted(&self) -> bool {
+        self.unknown_host_calls.session_tainted_all()
     }
 
     fn observe_file_epoch(&mut self, cause: &MethodRef, tier: OperandTier) {
@@ -40115,6 +40088,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     fn io_marked_at_or_above(&self, path: &str) -> bool {
         let path = path.trim_end_matches('/');
         let path = if path.is_empty() { "/" } else { path };
+        if self.host.session_owned(path) && self.host.session_files_tainted() {
+            return true;
+        }
         let mut at = path;
         loop {
             // As in StdHost::io_file_unknown, only the global comparison mark is
@@ -41080,7 +41056,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
-        let counted = |rt: &mut Self| rt.host.unknown_operand_call(r).map(Some);
+        let counted = |rt: &mut Self| rt.count_io_call(r, receiver, args).map(Some);
         // Review round 7: a `Files.newInputStream`/`newOutputStream` stream is a JDK-internal
         // channel stream (`sun.nio.ch.ChannelInputStream`, `ChannelOutputStream`), which the
         // model's `FileInputStream`/`FileOutputStream` object only stands for: its class is
@@ -42533,7 +42509,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                 ) && r.descriptor.starts_with("(Ljava/nio/file/Path;")
                     && self.file_kind(&path) == file_attributes::FileKind::Directory
                 {
-                    return self.host.unknown_operand_call(r).map(Some);
+                    return self.count_io_call(r, receiver, args).map(Some);
                 }
                 Ok(Some(match (r.name.as_str(), r.descriptor.as_str()) {
                     ("exists", descriptor) if descriptor.starts_with("(Ljava/nio/file/Path;") => {
@@ -42575,7 +42551,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                         match self.file_kind(&path) {
                             file_attributes::FileKind::Directory => Value::Int(1),
                             _ if !self.io_files.contains_key(&path) && seeded_text.is_some() => {
-                                return self.host.unknown_operand_call(r).map(Some);
+                                return self.count_io_call(r, receiver, args).map(Some);
                             }
                             _ => Value::Int(0),
                         }
@@ -42584,7 +42560,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
                     {
                         let Some(bytes) = self.io_file_bytes.get(&path).cloned() else {
-                            return Ok(None);
+                            return self.count_io_call(r, receiver, args).map(Some);
                         };
                         self.io_bytes_array(bytes)
                     }
@@ -42597,7 +42573,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                             return Err(Self::io_malformed_error(length));
                         }
                         let Some(text) = self.io_files.get(&path).cloned() else {
-                            return Ok(None);
+                            return self.count_io_call(r, receiver, args).map(Some);
                         };
                         let lines = Self::io_read_lines(&text)
                             .into_iter()
@@ -42613,7 +42589,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                         if descriptor.starts_with("(Ljava/nio/file/Path;")
                             && descriptor.ends_with(")Ljava/util/stream/Stream;") =>
                     {
-                        return self.host.unknown_operand_call(r).map(Some);
+                        return self.count_io_call(r, receiver, args).map(Some);
                     }
                     ("readString", descriptor)
                         if descriptor.starts_with("(Ljava/nio/file/Path;") =>
@@ -42634,7 +42610,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                                         frame: None,
                                     });
                                 }
-                                None => return Ok(None),
+                                None => return self.count_io_call(r, receiver, args).map(Some),
                             },
                         }
                     }
@@ -42687,7 +42663,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                             && !create_new
                             && self.io_files.contains_key(&path)
                         {
-                            return self.host.unknown_operand_call(r).map(Some);
+                            return self.count_io_call(r, receiver, args).map(Some);
                         }
                         // Review round 9 (B3.1): the model writes a `String`'s own text. Any other
                         // `CharSequence` (a `StringBuilder`, a counted string) is an object whose
@@ -42709,7 +42685,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                                 .is_none_or(|bytes| std::str::from_utf8(bytes).is_ok()));
                         if !plain_text || !utf8_append {
                             self.io_mark_file_unknown(&path);
-                            return self.host.unknown_operand_call(r).map(Some);
+                            return self.count_io_call(r, receiver, args).map(Some);
                         }
                         let text = args
                             .get(1)
@@ -42758,7 +42734,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                             {
                                 return self.io_files_write_lines(r, path, args);
                             }
-                            None => return self.host.unknown_operand_call(r).map(Some),
+                            None => return self.count_io_call(r, receiver, args).map(Some),
                         }
                         args.first().cloned().unwrap_or(Value::Ref(None))
                     }
@@ -42820,7 +42796,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                                 return Err(thrown("java/nio/file/DirectoryNotEmptyException"));
                             }
                             file_attributes::Deletion::Unknown => {
-                                return self.host.unknown_operand_call(r).map(Some);
+                                return self.count_io_call(r, receiver, args).map(Some);
                             }
                         }
                     }
@@ -74756,7 +74732,7 @@ mandatory = true
             "an unsettled selection"
         );
         host.unknown_host_calls
-            .count("demo: a count after the registration");
+            .record_tainting("demo: a count after the registration");
         assert!(
             !Host::declaration_omissions_only(&host, &register, 0),
             "a count that is no omission"

@@ -134,9 +134,14 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "countNative".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;Z)I"
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;)I"
                     .into(),
                 fn_ptr: count as *mut c_void,
+            },
+            NativeMethod {
+                name: "noteBufferedLoaderCountNative".into(),
+                sig: "()V".into(),
+                fn_ptr: note_buffered_loader_count as *mut c_void,
             },
             NativeMethod {
                 name: "countBuilderWriteNative".into(),
@@ -826,6 +831,10 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
     })
 }
 
+extern "system" fn note_buffered_loader_count<'l>(_: JNIEnv<'l>, _: JClass<'l>) {
+    bridge::note_buffered_loader_count();
+}
+
 #[allow(clippy::too_many_arguments)]
 extern "system" fn count<'l>(
     env: JNIEnv<'l>,
@@ -835,39 +844,39 @@ extern "system" fn count<'l>(
     desc: JString<'l>,
     tier: i32,
     paths: JObjectArray<'l>,
-    mutates_files: jni::sys::jboolean,
 ) -> i32 {
+    let tier = OperandTier::from_wire(tier);
     counted(
         env,
         owner,
         name,
         desc,
-        FileEffect::Classify(OperandTier::from_wire(tier)),
+        FileEffect::Classify(tier),
         |s, env, call| {
             let mut ctx = s.model_context();
-            let known_mutation = ctx.session_mutation(call);
-            if known_mutation || (mutates_files != 0 && ctx.has_session_files()) {
-                // No path or even one undecodable operand leaves every session
-                // file uncertain. Do this under the same borrow as the count.
-                let names = (|| -> Option<Vec<String>> {
-                    if paths.is_null() {
-                        return None;
-                    }
-                    (0..env.get_array_length(&paths).ok()?)
-                        .map(|i| {
-                            let arg = JString::from(env.get_object_array_element(&paths, i).ok()?);
-                            Some(String::from(env.get_string(&arg).ok()?))
-                        })
-                        .collect()
-                })()
-                .unwrap_or_default();
-                if known_mutation {
-                    ctx.counted_file_paths(call, &names);
-                } else {
-                    ctx.taint_session_file_paths(&names);
-                }
+            if let Some(proof) = ctx.prove_non_mutating(call, tier) {
+                return Ok(horizon_native_java::CountSessionTaint::ProvenNonMutating(
+                    proof,
+                ));
             }
-            Ok(())
+            // No path or even one undecodable operand leaves every session file uncertain.
+            // Apply confined taint under the same borrow as the count, or fall back to TaintAll.
+            let names = (|| -> Option<Vec<String>> {
+                if paths.is_null() {
+                    return None;
+                }
+                (0..env.get_array_length(&paths).ok()?)
+                    .map(|i| {
+                        let arg = JString::from(env.get_object_array_element(&paths, i).ok()?);
+                        Some(String::from(env.get_string(&arg).ok()?))
+                    })
+                    .collect()
+            })()
+            .unwrap_or_default();
+            Ok(ctx
+                .taint_confined_file_paths(call, &names)
+                .map(horizon_native_java::CountSessionTaint::Confined)
+                .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll))
         },
     )
 }
@@ -891,7 +900,6 @@ extern "system" fn count_builder_write<'l>(
         desc,
         FileEffect::Classify(OperandTier::Other),
         |state, env, field| {
-            state.model_context().counted_file_paths(field, &[]);
             state.forget_written_builder_field(
                 env,
                 &builder,
@@ -901,17 +909,16 @@ extern "system" fn count_builder_write<'l>(
                     1 => Some(true),
                     _ => None,
                 },
-            )
+            )?;
+            Ok(horizon_native_java::CountSessionTaint::TaintAll)
         },
     )
 }
 
-/// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself, so it
-/// leaves the file model's epoch alone. Only H10 in-game round 4's reads of the game command
-/// dispatcher's tree (`GameCommands.fileInert`): `getRoot`, and a Brigadier lookup by a
-/// `String` or Brigadier's own `StringReader` (never a mod's subclass, r5 re-review m2) in the
-/// game's in-memory tree, which reaches no mod code and no file in the game either. Not on the shared `io_epoch` allow-list: the interpreter models Brigadier
-/// itself and never counts these.
+/// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself for the
+/// older global unknown-path epoch (`FileEffect::Inert`). Declared session files still taint at
+/// the counter primitive (`CountSessionTaint::TaintAll`), because no `PROVEN_NON_MUTATING` proof
+/// is supplied here.
 extern "system" fn count_file_inert<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -919,7 +926,9 @@ extern "system" fn count_file_inert<'l>(
     name: JString<'l>,
     desc: JString<'l>,
 ) -> i32 {
-    counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
+    counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| {
+        Ok(horizon_native_java::CountSessionTaint::TaintAll)
+    })
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its
@@ -937,7 +946,7 @@ extern "system" fn count_value<'l>(
     let shape = counted(env, owner, name, desc, FileEffect::Inert, |s, _, _| {
         before.set((s.unknown_count() + s.raised.len()) as i64);
         s.host().note_counted_value();
-        Ok(())
+        Ok(horizon_native_java::CountSessionTaint::TaintAll)
     });
     if shape == -2 { -2 } else { before.get() }
 }
@@ -954,7 +963,11 @@ fn counted<'l>(
     name: JString<'l>,
     desc: JString<'l>,
     effect: FileEffect,
-    before: impl FnOnce(&mut bridge::State, &mut JNIEnv<'l>, &MethodRef) -> Result<(), bridge::Fail>,
+    before: impl FnOnce(
+        &mut bridge::State,
+        &mut JNIEnv<'l>,
+        &MethodRef,
+    ) -> Result<horizon_native_java::CountSessionTaint, bridge::Fail>,
 ) -> i32 {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = bridge::worker_boundary(&mut env, 0, |env| {
@@ -964,7 +977,16 @@ fn counted<'l>(
         let answer = match bridge::try_with_context_model(|s| {
             // A failed receiver lookup must not bypass the normal count or its effects.
             let preparation = before(s, env, &call);
-            let answer = s.host().unknown_operand_call(&call);
+            let taint = preparation
+                .as_ref()
+                .copied()
+                .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll);
+            let answer = s.host().unknown_operand_call_with_taint(&call, taint);
+            if let horizon_native_java::CountSessionTaint::ProvenNonMutating(proof) = taint {
+                s.record_non_mutating_placeholder_proof(&call, proof);
+            } else {
+                s.clear_non_mutating_placeholder_proof();
+            }
             s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
             match effect {
@@ -973,7 +995,7 @@ fn counted<'l>(
             }
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
-            preparation.map(|()| answer)
+            preparation.map(|_| answer)
         })
         .and_then(|counted| counted)
         {
@@ -1059,11 +1081,13 @@ extern "system" fn count_audited<'l>(
                 property_set != 0,
                 rows.as_deref(),
             );
+            // Counted at the counter primitive (`CountSessionTaint::TaintAll`), so declared
+            // session files are tainted immediately even when `verdict.is_ok()` leaves the
+            // older global epoch alone.
             let answer = s.host().unknown_operand_call(&call);
             if verdict.is_err() {
                 // Exactly `count`'s path: no Java operands (an entrypoint takes none).
                 let mut ctx = s.model_context();
-                ctx.counted_file_paths(&call, &[]);
                 ctx.note_counted_call(&call, OperandTier::Other);
             }
             (answer, verdict)
@@ -1181,11 +1205,6 @@ extern "system" fn model<'l>(
                     } else {
                         OperandTier::JdkData
                     };
-                    let paths = match &access {
-                        Some((paths, true)) => paths.as_slice(),
-                        _ => &[],
-                    };
-                    s.model_context().counted_file_paths(&call, paths);
                     if let Some((paths, false)) = &access {
                         horizon_native_java::epoch_ladder::note_file_read(
                             &call,
@@ -1196,6 +1215,11 @@ extern "system" fn model<'l>(
                         access.iter().flat_map(|(paths, _)| paths.clone()).collect()
                     });
                     s.model_context().note_counted_call(&call, tier);
+                    if let Some(proof) = s.model_context().prove_non_mutating(&call, tier) {
+                        s.record_non_mutating_placeholder_proof(&call, proof);
+                    } else {
+                        s.clear_non_mutating_placeholder_proof();
+                    }
                 }
                 if let Some(plan) = plan {
                     // Null hands the stat back to Models for its one count. It conveyed no
@@ -1303,10 +1327,23 @@ fn model_answer(
             };
         }
         if under {
-            let text = path_operands(call, &values).next().map(str::to_owned);
+            let paths: Vec<String> = path_operands(call, &values).map(str::to_owned).collect();
+            let text = paths.first().cloned();
+            let taint = {
+                let mut ctx = s.model_context();
+                if let Some(proof) = ctx.prove_non_mutating(call, OperandTier::JdkData) {
+                    horizon_native_java::CountSessionTaint::ProvenNonMutating(proof)
+                } else if change {
+                    ctx.taint_confined_file_paths(call, &paths)
+                        .map(horizon_native_java::CountSessionTaint::Confined)
+                        .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll)
+                } else {
+                    horizon_native_java::CountSessionTaint::TaintAll
+                }
+            };
             return s
                 .host()
-                .unknown_operand_call(call)
+                .unknown_operand_call_with_taint(call, taint)
                 .map(|value| Answer::Value(counted_path(call, text.as_deref(), value)));
         }
         if !retire.is_empty() {
@@ -1515,9 +1552,8 @@ extern "system" fn io<'l>(
                             let (_, ret) = split_method(&call.descriptor);
                             // Review round 5: a stream this session cannot see is no JDK
                             // data, so the counted call sets the epoch.
-                            let mut ctx = s.model_context();
-                            ctx.counted_file_paths(&call, &[]);
-                            ctx.note_counted_call(&call, OperandTier::Other);
+                            s.model_context()
+                                .note_counted_call(&call, OperandTier::Other);
                             return s.host().unknown_operand_call(&call).map(|_| {
                                 let answer = if ret == "V" {
                                     IoAnswer::Null
@@ -1818,25 +1854,17 @@ fn stream_call(
     if access == IO_SCOPED {
         // A counted stream (`poisoned`) had its writes counted already; its file is whatever
         // that left. Otherwise the open stream's own file, and only it, is unknown. With no
-        // file to name, the store is counted as before: the epoch.
+        // file to name, the store is counted as before: the epoch and all declared session files.
         let file = match poisoned {
             Some(_) => None,
             None => table_key.as_deref().and_then(|key| ctx.stream_file_of(key)),
         };
-        match &file {
-            Some(path) => ctx.mark_file_unknown(path),
-            None => {
-                if let Some(Some(path)) = &poisoned {
-                    ctx.mark_file_unknown(path);
-                } else {
-                    ctx.taint_session_files(&[]);
-                }
-                ctx.note_counted_call(call, OperandTier::Other);
-            }
+        let scoped_path = file.or_else(|| poisoned.as_ref().and_then(|p| p.clone()));
+        if scoped_path.is_none() || poisoned.is_some() {
+            ctx.note_counted_call(call, OperandTier::Other);
         }
-        return s
-            .host()
-            .unknown_operand_call(call)
+        return ctx
+            .count_stream_call(call, scoped_path.as_deref())
             .map(|_| (IoAnswer::Null, Vec::new()));
     }
     if access == IO_POISON {
@@ -1922,10 +1950,6 @@ fn stream_call(
             horizon_native_java::epoch_ladder::note_file_read(call, name.as_deref());
         }
         ctx.count_stream_call(call, writes.as_deref())?;
-        match writes.as_deref() {
-            Some(path) => ctx.counted_file_paths(call, &[path.to_owned()]),
-            None => ctx.counted_file_paths(call, &[]),
-        }
         // Review round 5: a counted stream call sets the epoch unless it is file-inert (a
         // read on a stream the model built), by the interpreter's classification of the
         // model's own values.
@@ -2246,7 +2270,13 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
                         || (call.name == "readAllBytes" && host.io_is_directory(text))
                 })
             {
-                return host.unknown_operand_call(call).map(Answer::Value);
+                let taint =
+                    horizon_native_java::NoSessionTaint::prove(call, OperandTier::JdkData, true)
+                        .map(horizon_native_java::CountSessionTaint::ProvenNonMutating)
+                        .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll);
+                return host
+                    .unknown_operand_call_with_taint(call, taint)
+                    .map(Answer::Value);
             }
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
                 return file_answer(host, call, counted_path(call, text.as_deref(), value));

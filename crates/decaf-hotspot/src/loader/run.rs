@@ -925,7 +925,7 @@ pub(crate) fn run<'vm>(
                 "host_calls": s.backend.host_calls,
                 "unknown_host_call_count": s.unknown_count(),
                 "unknown_host_calls": s.unknown_calls(),
-                "bridge_refusals": s.refusals,
+                "bridge_refusals": s.refusals.as_slice(),
                 // Why the session stopped answering model calls, if a panic poisoned it.
                 "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,

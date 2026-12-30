@@ -1326,16 +1326,23 @@ impl HostContext<'_, '_> {
     }
 
     /// Count a stream call [`Self::stream_verdict`] did not answer: the file it may have
-    /// changed is unknown from now on, and the call answers its placeholder.
+    /// changed is unknown from now on, and the call answers its placeholder. When `writes`
+    /// names a concrete file path, taint is confined to affected session files/folders; when
+    /// `writes` is `None`, the counter taints all declared session files.
     pub fn count_stream_call(
         &mut self,
         m: &MethodRef,
         writes: Option<&str>,
     ) -> Result<Value, NativeError> {
-        if let Some(path) = writes {
+        let taint = if let Some(path) = writes {
             self.runtime.io_mark_file_unknown(path);
-        }
-        self.runtime.host.unknown_operand_call(m)
+            self.taint_confined_paths(&[path.to_owned()])
+                .map(crate::CountSessionTaint::Confined)
+                .unwrap_or(crate::CountSessionTaint::TaintAll)
+        } else {
+            crate::CountSessionTaint::TaintAll
+        };
+        self.runtime.host.unknown_operand_call_with_taint(m, taint)
     }
 
     /// Mark `path` unknown: a call HotSpot counted on the Java side may have written it.
@@ -1380,14 +1387,63 @@ impl HostContext<'_, '_> {
             || self.runtime.host.session_folder_paths().is_some()
     }
 
+    /// Attempt to construct a [`crate::NoSessionTaint`] proof for `call` with operand evidence
+    /// `tier`, verifying `call.owner` is not shadowed by a jar/linked class.
+    pub fn prove_non_mutating(
+        &self,
+        call: &MethodRef,
+        tier: OperandTier,
+    ) -> Option<crate::NoSessionTaint> {
+        let jdk_owner =
+            !self.runtime.has_class(&call.owner) && !self.runtime.linked.contains_key(&call.owner);
+        crate::NoSessionTaint::prove(call, tier, jdk_owner)
+    }
+
+    /// Apply confined session-file taint for a concrete-target file operation with non-empty
+    /// raw Java `paths`, returning a [`crate::ConfinedSessionTaint`] token proving the confined
+    /// marks were applied. Returns `None` if `paths` is empty or `call` is not a known
+    /// concrete-target file operation.
+    pub fn taint_confined_file_paths(
+        &mut self,
+        call: &MethodRef,
+        paths: &[String],
+    ) -> Option<crate::ConfinedSessionTaint> {
+        if paths.is_empty() {
+            return None;
+        }
+        let canonical: Vec<_> = paths
+            .iter()
+            .map(|p| crate::host_path::sandbox_canonical(p))
+            .collect();
+        self.runtime.io_taint_confined_paths(call, &canonical)
+    }
+
+    /// Apply confined session-file taint for non-empty concrete paths (e.g. an open stream's
+    /// target file or a worker file conflict's concrete paths), returning a
+    /// [`crate::ConfinedSessionTaint`] token. Empty `paths` returns `None` (taint all).
+    pub fn taint_confined_paths(
+        &mut self,
+        paths: &[String],
+    ) -> Option<crate::ConfinedSessionTaint> {
+        if paths.is_empty() {
+            return None;
+        }
+        let canonical: Vec<_> = paths
+            .iter()
+            .map(|p| crate::host_path::sandbox_canonical(p))
+            .collect();
+        self.runtime.io_taint_session_files(&canonical);
+        Some(crate::ConfinedSessionTaint::new_confined_after_taint())
+    }
+
     /// Called only when a file effect was counted, never a successful write.
-    pub fn session_mutation(&self, call: &MethodRef) -> bool {
-        self.runtime.io_session_mutation(call)
+    pub fn session_mutation(&self, call: &MethodRef, tier: OperandTier) -> bool {
+        self.runtime.io_session_mutation(call, tier)
     }
 
     /// The paths are plain JDK file names taken from the original arguments.
-    pub fn counted_file_paths(&mut self, call: &MethodRef, paths: &[String]) {
-        if self.session_mutation(call) {
+    pub fn counted_file_paths(&mut self, call: &MethodRef, tier: OperandTier, paths: &[String]) {
+        if self.session_mutation(call, tier) {
             let canonical: Vec<_> = paths
                 .iter()
                 .map(|p| crate::host_path::sandbox_canonical(p))
@@ -2497,13 +2553,14 @@ impl HostContext<'_, '_> {
     /// counted placeholder.
     pub fn record_unknown_host_call(&mut self, r: &MethodRef) -> Result<(), NativeError> {
         self.guarded(|cx| {
+            // Counted at the counter primitive with CountSessionTaint::TaintAll, so declared
+            // session files are tainted immediately at the counter itself.
             let _ = cx.runtime.host.unknown_host_call(r)?;
             Ok(())
         })?;
         // Review round 7 (F5): a counted call sets the io epoch unless it is file-inert, as
         // every other counted call does (`note_counted_call`). The operands are HotSpot's, so
         // the tier is `Other`.
-        self.counted_file_paths(r, &[]);
         self.note_counted_call(r, crate::OperandTier::Other);
         Ok(())
     }
@@ -2679,6 +2736,9 @@ impl HostContext<'_, '_> {
             host.counted_unknown_method_calls(member),
         );
         self.guarded(|cx| {
+            // Goes through the single counter primitive (`CountSessionTaint::TaintAll`), so
+            // declared session files are tainted immediately even when the global epoch stays
+            // clear under the game file-effect proof.
             let _ = cx.runtime.host.unknown_host_call(member)?;
             Ok(())
         })?;
@@ -2686,7 +2746,6 @@ impl HostContext<'_, '_> {
         if host.counted_unknown_calls() != total + 1
             || host.counted_unknown_method_calls(member) != own + 1
         {
-            self.counted_file_paths(member, &[]);
             self.note_counted_call(member, crate::OperandTier::Other);
         }
         Ok(())
@@ -3555,7 +3614,7 @@ mod tests {
             {
                 let mut ctx = session.enter();
                 let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-                ctx.counted_file_paths(&method(files, name), &paths);
+                ctx.counted_file_paths(&method(files, name), OperandTier::Other, &paths);
                 ctx.note_counted_call(&method(files, name), OperandTier::Other);
                 let shown: Vec<_> = ctx.session_folder_snapshot().collect();
                 assert_eq!(shown, [(F, known.then_some(None))], "{name} {paths:?}");
@@ -3630,7 +3689,11 @@ mod tests {
             let mut session = open(host.clone());
             let mut ctx = session.enter();
             let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-            ctx.counted_file_paths(&method("java/nio/file/Files", name), &paths);
+            ctx.counted_file_paths(
+                &method("java/nio/file/Files", name),
+                OperandTier::Other,
+                &paths,
+            );
             ctx.note_counted_call(&method("java/nio/file/Files", name), OperandTier::Other);
             let shown: Vec<_> = ctx.session_folder_snapshot().collect();
             assert_eq!(shown, [(F, known.then_some(None))], "{name} {paths:?}");
@@ -4265,15 +4328,15 @@ mod tests {
         ctx.taint_session_files(&[path("marked")]);
 
         // Another directory cannot receive any of these names.
-        ctx.counted_file_paths(&temp, &["config/sub".into()]);
+        ctx.counted_file_paths(&temp, OperandTier::Other, &["config/sub".into()]);
         assert!(!ctx.runtime.io_file_unknown(&path("gone")));
         // An absent declared name may be the one the JDK picked. A mark stays.
-        ctx.counted_file_paths(&temp, &["config".into()]);
+        ctx.counted_file_paths(&temp, OperandTier::Other, &["config".into()]);
         assert!(!ctx.runtime.io_file_unknown(&path("held")));
         assert!(ctx.runtime.io_file_unknown(&path("gone")));
         assert!(ctx.runtime.io_file_unknown(&path("marked")));
         // Without a trusted directory the effect is not confined.
-        ctx.counted_file_paths(&temp, &[]);
+        ctx.counted_file_paths(&temp, OperandTier::Other, &[]);
         assert!(ctx.runtime.io_file_unknown(&path("held")));
     }
 
@@ -4320,6 +4383,7 @@ mod tests {
             // Creating the parent cannot replace what is in it.
             ctx.counted_file_paths(
                 &method("java/nio/file/Files", "createDirectories"),
+                OperandTier::Other,
                 &["config/mod".into()],
             );
             for name in names {
@@ -4328,6 +4392,7 @@ mod tests {
             // A failed change of a directory reaches only the files below it.
             ctx.counted_file_paths(
                 &method("java/nio/file/Files", "delete"),
+                OperandTier::Other,
                 &["config/mod/deep".into()],
             );
             assert!(ctx.runtime.io_file_unknown(&path("mod/deep/c.json")));
@@ -4383,13 +4448,40 @@ mod tests {
         assert_eq!(ctx.runtime.file_kind(file), FileKind::Missing);
         assert_eq!(ctx.runtime.file_kind(dir), FileKind::Directory);
         assert!(ctx.runtime.io_path_answerable("config/mod/a.json"));
-        ctx.counted_file_paths(&temp, &["config".into()]);
+        ctx.counted_file_paths(&temp, OperandTier::Other, &["config".into()]);
         assert!(!ctx.runtime.io_file_unknown(file));
         assert_eq!(ctx.runtime.delete_path(dir), Deletion::Deleted);
-        ctx.counted_file_paths(&temp, &["config/other".into()]);
+        ctx.counted_file_paths(&temp, OperandTier::Other, &["config/other".into()]);
         assert!(!ctx.runtime.io_file_unknown(file));
-        ctx.counted_file_paths(&temp, &["config".into()]);
+        ctx.counted_file_paths(&temp, OperandTier::Other, &["config".into()]);
         assert!(ctx.runtime.io_file_unknown(file));
+    }
+
+    #[test]
+    fn record_file_inert_game_call_taints_declared_session_files_at_counter() {
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([("foo.json".into(), "old".into())]),
+            &BTreeSet::from(["foo.json".into()]),
+        )
+        .unwrap();
+        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        let mut session = HostSession::new(NativeJar::default(), host, Arc::new(Routes::default()));
+        let mut ctx = session.enter();
+        assert!(!ctx.runtime.io_file_unknown("/horizon/game/config/foo.json"));
+        assert!(!ctx.runtime.io_file_unknown("/horizon/game/packs"));
+        let game_call = MethodRef {
+            owner: "net/minecraft/world/level/block/Block".into(),
+            name: "registerDefaultState".into(),
+            descriptor: "(Lnet/minecraft/world/level/block/state/BlockState;)V".into(),
+        };
+        ctx.record_file_inert_game_call(&game_call).unwrap();
+        // Global epoch is still left clear by the game proof, while declared session files
+        // are tainted at the counter primitive.
+        assert!(!ctx.file_epoch().0);
+        assert!(ctx.runtime.io_file_unknown("/horizon/game/config/foo.json"));
+        assert!(ctx.runtime.io_file_unknown("/horizon/game/packs"));
     }
 
     #[test]

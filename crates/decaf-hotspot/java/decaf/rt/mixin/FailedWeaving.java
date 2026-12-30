@@ -22,6 +22,7 @@ final class FailedWeaving implements Weaving {
     @Override
     public synchronized byte[] weave(String name, byte[] bytes) {
         counts.add(name);
+        decaf.rt.sandbox.Boundary.noteBufferedLoaderCount();
         throw new Refused("Mixin could not start before " + name + " loaded: " + failure);
     }
 

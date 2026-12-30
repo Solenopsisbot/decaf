@@ -1357,6 +1357,14 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.unknown_operand_call(r)
     }
 
+    fn unknown_operand_call_with_taint(
+        &mut self,
+        r: &MethodRef,
+        taint: CountSessionTaint,
+    ) -> Result<Value, NativeError> {
+        self.inner.unknown_operand_call_with_taint(r, taint)
+    }
+
     fn modelled_to_string(&mut self, value: &Value) -> Option<String> {
         self.inner.modelled_to_string(value)
     }

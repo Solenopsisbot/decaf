@@ -323,7 +323,7 @@ impl<H: Host> Runtime<'_, H> {
 
     pub(crate) fn count_bus_call(&mut self, r: &MethodRef, why: &str) {
         if let Some((_, unknown)) = self.host.neoforge_bus() {
-            unknown.count(format!("{}#{}{} ({why})", r.owner, r.name, r.descriptor));
+            unknown.record_tainting(format!("{}#{}{} ({why})", r.owner, r.name, r.descriptor));
         }
     }
 

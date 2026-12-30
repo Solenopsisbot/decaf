@@ -94,7 +94,7 @@ public final class Boundary {
     private static int count(String owner, String name, String desc, int tier, String[] paths) {
         // M1: the weaver attributes a count during Mixin selection to its plugin (PluginCalls).
         PluginCalls.counted(owner + "#" + name + desc);
-        int shape = countNative(owner, name, desc, tier, paths, LibraryPolicy.mutatesFiles(owner));
+        int shape = countNative(owner, name, desc, tier, paths);
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
     }
@@ -102,7 +102,23 @@ public final class Boundary {
     // Only a supervision operation with no host result can ignore a late
     // shape. Every other caller must refuse instead of fabricating an answer.
     private static final int LATE_COUNT = -2;
-    static native int countNative(String owner, String name, String desc, int tier, String[] paths, boolean mutatesFiles);
+    static native int countNative(String owner, String name, String desc, int tier, String[] paths);
+
+    /**
+     * Notify Rust immediately (lock-free) when a class loader or Mixin weaver buffers a counted
+     * weave, plugin-counted class, or missing class load in Java, so declared session files are
+     * tainted before any subsequent read can be answered even if class loading re-entered Java
+     * while the bridge held STATE.
+     */
+    public static void noteBufferedLoaderCount() {
+        try {
+            noteBufferedLoaderCountNative();
+        } catch (UnsatisfiedLinkError ignored) {
+            // Standalone Java-only unit tests without registered sandbox natives.
+        }
+    }
+
+    private static native void noteBufferedLoaderCountNative();
 
     /**
      * {@link #count} for a widened write of an entity builder's {@code dimensions} or

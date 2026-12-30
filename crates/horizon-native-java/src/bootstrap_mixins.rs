@@ -497,7 +497,7 @@ fn run_bootstrap(
     // sets the file epoch, with the callback as its cause (`game_mixin_hooks.rs`).
     for entry in counted {
         let host = &mut *units[entry.unit].host;
-        host.unknown_host_calls.count(format!(
+        host.unknown_host_calls.record_tainting(format!(
             "{}#{}",
             entry.plan.target.owner, entry.plan.target.name
         ));
@@ -545,8 +545,8 @@ fn run_bootstrap(
             {
                 unit.host
                     .unknown_host_calls
-                    .count(format!("{}#bootstrap", entry.plan.target.owner));
-                unit.host.unknown_host_calls.count(
+                    .record_tainting(format!("{}#bootstrap", entry.plan.target.owner));
+                unit.host.unknown_host_calls.record_tainting(
                     "net/minecraft/util/ExtraCodecs$LateBoundIdMapper#put(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/util/ExtraCodecs$LateBoundIdMapper;".to_owned(),
                 );
                 // w1220 P5 review (P1-1): the rest of the callback did not run.
@@ -557,7 +557,7 @@ fn run_bootstrap(
             }
         }
         if frozen && built_in_registrations(unit.host) > built_in_rows {
-            unit.host.unknown_host_calls.count(format!(
+            unit.host.unknown_host_calls.record_tainting(format!(
                 "{}#{} <registration after BuiltInRegistries.freeze()>",
                 entry.plan.target.owner, entry.plan.target.name
             ));

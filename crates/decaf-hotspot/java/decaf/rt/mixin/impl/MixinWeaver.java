@@ -498,6 +498,7 @@ public final class MixinWeaver implements Weaving {
         if (hasNonBuiltinExtension()) {
             h5aExtensionCounted = true;
             counts.add(H5A_EXTENSION_COUNT);
+            Boundary.noteBufferedLoaderCount();
         }
     }
 
@@ -1083,6 +1084,7 @@ public final class MixinWeaver implements Weaving {
     private synchronized void count(String name) {
         counts.add(name);
         OWN_COUNTS.get()[0]++;
+        Boundary.noteBufferedLoaderCount();
     }
 
     /** Loads this weaver counted on each thread (see {@link #countedHere}). */
@@ -1145,6 +1147,7 @@ public final class MixinWeaver implements Weaving {
                 failed++;
                 counts.add(name);
             }
+            Boundary.noteBufferedLoaderCount();
             // fabric-loader's Knot: "Mixin transformation of <class> failed".
             throw new Refused("Mixin transformation of " + name + " failed: " + Weaving.describe(t));
         } finally {

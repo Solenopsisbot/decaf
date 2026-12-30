@@ -141,7 +141,7 @@ impl StdHost {
     /// once the registration is modelled and recorded: what is missing is part of the typed
     /// declaration exported to the loader, never Java that did not run in this session.
     pub(crate) fn count_declaration_omission(&mut self, key: &str) {
-        self.unknown_host_calls.count(key);
+        self.unknown_host_calls.record_tainting(key);
         self.declaration_omissions += 1;
     }
 
