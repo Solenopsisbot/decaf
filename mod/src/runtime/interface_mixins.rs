@@ -1203,6 +1203,8 @@ pub(crate) struct RuntimeMixinState {
     pub(crate) shape_site: Option<(usize, MethodRef)>,
     /// The block constructor verdicts this runtime has proved, and what from.
     pub(crate) block_hooks: crate::runtime::hotspot_api::blocks::HookMemo,
+    /// The pack-wide shape verdicts this runtime has proved, and what from.
+    pub(crate) shape_verdicts: crate::runtime::voxel_shape_gate::ShapeVerdicts,
 }
 
 /// M1: the host's launch decisions, if it is a [`crate::runtime::StdHost`] that has them.
@@ -1274,6 +1276,7 @@ impl RuntimeMixinState {
             launch: launch_decisions(host),
             shape_site: None,
             block_hooks: Default::default(),
+            shape_verdicts: Default::default(),
         }
     }
 
@@ -1310,6 +1313,7 @@ impl RuntimeMixinState {
             launch: None,
             shape_site: None,
             block_hooks: Default::default(),
+            shape_verdicts: Default::default(),
         }
     }
 
