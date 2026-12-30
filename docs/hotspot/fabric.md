@@ -1687,8 +1687,9 @@ same holds after any call that was given the loader or its class, a counted or r
   and Mixin.
 - **The loader handed to a library without a call that gives it:** returned by a mod's override, interface
   implementation or lambda that a library calls; stored by a mod into a library object's field; passed by a
-  serializable method reference or a method handle that a library invokes; or held in an object whose fields are read
-  by a library not named above.
+  serializable method reference or a method handle that a library invokes; held in an object whose fields are read
+  by a library not named above; or passed on by a JDK container, stream or `Optional` to a library's function or
+  comparator that the mod gave it (`computeIfAbsent`, `map`, `forEach`, `sort`).
 - **A subclass of ASM's `SimpleVerifier`** that asks `getSuperClass` of the loader's type gets a class of Decaf's.
 
 ## Per-jar comparison
