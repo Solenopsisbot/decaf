@@ -592,7 +592,9 @@ impl<H: Host> Runtime<'_, H> {
                         .any(|hook| ARGUMENT_HOOKS.contains(&hook.as_str()))
                 })
         }) {
-            self.host.unknown_operand_call(r)?;
+            // A host that has no answer for `r` counts it again further down the
+            // chain; `finish_invoke_dispatch` keeps the two as the one call.
+            self.host.unknown_argument_call(r)?;
         }
         let unreadable = data_arguments
             .iter()

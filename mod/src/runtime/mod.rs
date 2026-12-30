@@ -3377,6 +3377,17 @@ pub trait Host {
         None
     }
 
+    /// Count `r` because a model may answer it from the row of a jar's own
+    /// collection subclass, while the jar overrides how that is read.
+    fn unknown_argument_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        self.unknown_operand_call(r)
+    }
+
+    /// Keep one count of the call to `r` that began at `before` counted calls,
+    /// where [`Self::unknown_argument_call`] counted it and then the host's own
+    /// answer for it was a count too.
+    fn merge_argument_count(&mut self, _r: &MethodRef, _before: usize) {}
+
     fn component_states_mut(&mut self) -> Option<&mut host_component::States> {
         None
     }
@@ -4864,6 +4875,25 @@ impl CountedCalls {
     pub fn total(&self) -> usize {
         self.total
     }
+
+    /// Take back one count under `key` that stood for a call already counted.
+    /// The names a trace keeps are a diagnostic and stay.
+    fn uncount(&mut self, key: &str) {
+        fn take(calls: &mut BTreeMap<String, usize>, total: &mut usize, key: &str) {
+            let Some(count) = calls.get_mut(key) else {
+                return;
+            };
+            *count -= 1;
+            *total -= 1;
+            if *count == 0 {
+                calls.remove(key);
+            }
+        }
+        if self.on_thread {
+            take(&mut self.thread.calls, &mut self.thread.total, key);
+        }
+        take(&mut self.calls, &mut self.total, key);
+    }
 }
 
 impl Deref for CountedCalls {
@@ -5565,6 +5595,9 @@ pub struct StdHost {
     /// host callers keep the neutral answer used by existing model callers.
     emit_unknown_value_markers: bool,
     last_unknown_reference_call: Option<(MethodRef, usize)>,
+    /// The last [`Host::unknown_argument_call`]: the member, its own count and
+    /// the total right after it.
+    argument_count: Option<(MethodRef, usize, usize)>,
     /// The opt-in record of counted registry calls (`registry_attempts.rs`).
     registry_attempts: Option<Box<registry_attempts::RegistryAttempts>>,
     has_unknown_values: bool,
@@ -6009,6 +6042,7 @@ impl StdHost {
             strict_unknown_host_calls: false,
             emit_unknown_value_markers: false,
             last_unknown_reference_call: None,
+            argument_count: None,
             registry_attempts: None,
             has_unknown_values: false,
             next_lazy_optional: 0,
@@ -11881,6 +11915,33 @@ impl Host for StdHost {
 
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         self.unknown_host_call(r)
+    }
+
+    fn unknown_argument_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
+        let value = self.unknown_host_call(r)?;
+        self.argument_count = Some((
+            r.clone(),
+            self.counted_unknown_method_calls(r),
+            self.unknown_host_call_count(),
+        ));
+        Ok(value)
+    }
+
+    fn merge_argument_count(&mut self, r: &MethodRef, before: usize) {
+        // A mark from an earlier call (one whose answer threw) has a total at or
+        // below `before`, so it never takes a count from this one.
+        let Some((counted, of_member, total)) = self.argument_count.take() else {
+            return;
+        };
+        if counted != *r || total <= before || self.counted_unknown_method_calls(r) <= of_member {
+            return;
+        }
+        let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
+        self.unknown_host_calls.uncount(&key);
+        let total = self.unknown_host_calls.total();
+        if let Some((_, ordinal)) = &mut self.last_unknown_reference_call {
+            *ordinal = (*ordinal).min(total);
+        }
     }
 
     fn component_states(&self) -> Option<&host_component::States> {
@@ -49972,6 +50033,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         sync_sub_list_tag: u8,
         value: Value,
     ) -> Result<Value, NativeError> {
+        self.host.merge_argument_count(r, unknown_before);
         // Jar bodies visit their own boundaries; a nested count alone does
         // not make the enclosing model opaque. Keep #705's result marking
         // after taint so an unknown reference cannot hide its mutation edges.

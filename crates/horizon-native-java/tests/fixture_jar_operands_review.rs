@@ -22,6 +22,7 @@ const PROBE: &str = r#"package demo;
 import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -74,6 +75,26 @@ public final class Probe {
     static final class Logged extends HashMap<String, Integer> {
         int puts;
         @Override public Integer put(String key, Integer value) { puts++; return super.put(key, value); }
+    }
+
+    /// `toArray` is how `List.copyOf` and others read an argument.
+    static final class OwnArray extends ArrayList<String> {
+        @Override public Object[] toArray() { return new Object[] {"x"}; }
+    }
+
+    /// The host has no model of `indexOfSubList`: one call, whatever the lists.
+    public static String unmodelledTakesOwnArray() {
+        OwnArray list = new OwnArray();
+        int first = Collections.indexOfSubList(list, list);
+        int second = Collections.indexOfSubList(list, list);
+        return "done";
+    }
+
+    /// `List.copyOf` is answered from the host's row, which skips the override.
+    public static String modelledTakesOwnArray() {
+        OwnArray list = new OwnArray();
+        List.copyOf(list);
+        return "done";
     }
 
     public static String typedByJarClass() {
@@ -268,4 +289,32 @@ fn put_all_on_a_hash_map_subclass_stays_exact() {
     let (text, unknown) = run("putAllDoesNotCallPut");
     assert_eq!(text, "2|1|1");
     assert_eq!(unknown, Vec::new());
+}
+
+/// One Java call is one count. The argument's override counted the call, and
+/// then the host, which has no answer for it, counted it again.
+#[test]
+fn an_unmodelled_call_given_an_overriding_list_is_counted_once() {
+    let (_, unknown) = run("unmodelledTakesOwnArray");
+    assert_eq!(
+        unknown,
+        calls(&[(
+            "java/util/Collections#indexOfSubList(Ljava/util/List;Ljava/util/List;)I",
+            2
+        )])
+    );
+}
+
+/// JDK 25 reads the override (`[x]`). The host answers from its row, so the
+/// argument's count is the only one and stays.
+#[test]
+fn a_modelled_call_given_an_overriding_list_stays_counted() {
+    let (_, unknown) = run("modelledTakesOwnArray");
+    assert_eq!(
+        unknown,
+        calls(&[(
+            "java/util/List#copyOf(Ljava/util/Collection;)Ljava/util/List;",
+            1
+        )])
+    );
 }

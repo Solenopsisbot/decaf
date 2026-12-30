@@ -3964,6 +3964,8 @@ mod tests {
             "strict_unknown_host_calls",
             "emit_unknown_value_markers",
             "last_unknown_reference_call",
+            // The last argument-hook count: a method reference and two totals.
+            "argument_count",
             "has_unknown_values",
             "next_lazy_optional",
             "next_fabric_event",
