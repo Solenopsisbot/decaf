@@ -271,6 +271,28 @@ fn fill<'l>(
     })
 }
 
+fn handles_route(route: &Route) -> Option<Family> {
+    let r = &route.member;
+    let family = family_of(&r.owner)?;
+    let on_builder = r.owner == family.builder;
+    // The canonical constructor, the accessors, the constants (`block_record_answer`),
+    // and `WoodType.register` / `BlockSetType.register` (`registers_block_type`, counted)
+    // do not belong here.
+    let short = constructor(family.leading());
+    if on_builder || (route.is_constructor && r.descriptor == short) {
+        Some(family)
+    } else {
+        None
+    }
+}
+
+fn classes_exact(host: &StdHost, family: Family) -> bool {
+    host.game_class_exact(SET)
+        && host.game_class_exact(WOOD)
+        && host.game_class_exact(PRESSURE)
+        && host.game_class_exact(family.builder)
+}
+
 impl State {
     /// `object` as an operand of type `ty` whose value the host knows: null, or an instance that
     /// is no counted placeholder. `None` counts the call.
@@ -343,20 +365,9 @@ impl State {
         recv: &JObject,
         args: Option<&JObjectArray>,
     ) -> Result<Option<Produced<'l>>, Fail> {
-        let r = &route.member;
-        let owner = r.owner.as_str();
-        let Some(family) = family_of(owner) else {
+        let Some(family) = handles_route(route) else {
             return Ok(None);
         };
-        let on_builder = owner == family.builder;
-        // The canonical constructor, the accessors and the constants are `block_record_answer`'s.
-        let short = constructor(family.leading());
-        if !on_builder
-            && !(route.is_constructor && r.descriptor == short)
-            && !(route.kind == RouteKind::Static && r.name == "register")
-        {
-            return Ok(None);
-        }
         // A builder whose call is counted no longer knows its fields.
         let handle = receiver.and_then(|value| self.handles.id(value));
         let answer = self.wood_call(env, route, family, receiver, recv, args)?;
@@ -385,13 +396,10 @@ impl State {
             ..
         } = family;
         let on_builder = r.owner == builder;
-        let host = self.backend.host();
-        if !host.game_class_exact(SET)
-            || !host.game_class_exact(WOOD)
-            || !host.game_class_exact(builder)
+        if !classes_exact(self.backend.host(), family)
             || !self.facts.pinned_fabric_surface()
             || !self.routes.uses_facts(&self.facts)
-            || self.mixin_targeted(env, &[builder])?
+            || self.mixin_targeted(env, &[builder, PRESSURE])?
             || !env
                 .call_static_method("decaf/rt/Carriers", "isWoodBuilderSurface", "()Z", &[])?
                 .z()?
@@ -402,18 +410,8 @@ impl State {
         let arity = args.map_or(Ok(0), |a| env.get_array_length(a))? as usize;
         let session = self.session_id;
         if route.kind == RouteKind::Static {
-            if !recv.is_null() || arity != 1 {
+            if !on_builder || !recv.is_null() || arity != 1 {
                 return Ok(None);
-            }
-            // `TYPES.put(type.name(), type); return type;`. Null throws there, so it is counted.
-            if !on_builder {
-                if r.descriptor != format!("(L{record};)L{record};") {
-                    return Ok(None);
-                }
-                return Ok(self
-                    .wood_operand(env, args, 0, record)?
-                    .filter(|value| !value.is_null())
-                    .map(Produced::GlobalObject));
             }
             let source = if r.descriptor == format!("(L{record};)L{builder};") {
                 record
@@ -551,5 +549,98 @@ impl State {
             register,
             session,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_native_java::{GameMixins, Selection};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn make_route(kind: RouteKind, owner: &str, name: &str, descriptor: &str) -> Arc<Route> {
+        let mut state = State::new(StdHost::with_counted_history(), Facts::default())
+            .with_routes([RouteSpec {
+                kind,
+                member: MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                },
+            }])
+            .unwrap();
+        state.ensure_models_bound().unwrap();
+        Arc::clone(state.route(0).unwrap())
+    }
+
+    #[test]
+    fn register_routes_stay_out_of_wood_builders_and_count_on_dispatch() {
+        // Positive: WoodType.register and BlockSetType.register are NOT intercepted by
+        // wood_builder_answer, so they fall through to dispatch_answer -> registers_block_type
+        // and record the undelivered TYPES.put count.
+        for owner in [SET, WOOD] {
+            let desc = format!("(L{owner};)L{owner};");
+            let route = make_route(RouteKind::Static, owner, "register", &desc);
+            assert!(
+                handles_route(&route).is_none(),
+                "{owner}#register must fall through to counted dispatch"
+            );
+            let mut state = State::new(StdHost::with_counted_history(), Facts::default())
+                .with_routes([RouteSpec {
+                    kind: RouteKind::Static,
+                    member: route.member.clone(),
+                }])
+                .unwrap();
+            state.ensure_models_bound().unwrap();
+            let made = state.java_object(owner).unwrap();
+            let before = state.host().unknown_host_call_count();
+            let r = Arc::clone(state.route(0).unwrap());
+            let answer = state
+                .backend
+                .dispatch(&r, None, std::slice::from_ref(&made), &[])
+                .unwrap();
+            assert_eq!(answer, made);
+            assert_eq!(state.host().unknown_host_call_count(), before + 1);
+        }
+        // Negative twin: builder methods and short constructors ARE handled here.
+        let builder_reg = make_route(
+            RouteKind::Virtual,
+            SET_BUILDER,
+            "register",
+            &format!("(L{IDENTIFIER};)L{SET};"),
+        );
+        assert!(handles_route(&builder_reg).is_some());
+        let short_set = make_route(RouteKind::Virtual, SET, "<init>", "(Ljava/lang/String;)V");
+        assert!(handles_route(&short_set).is_some());
+        let short_wood = make_route(
+            RouteKind::Virtual,
+            WOOD,
+            "<init>",
+            &format!("(Ljava/lang/String;L{SET};)V"),
+        );
+        assert!(handles_route(&short_wood).is_some());
+    }
+
+    #[test]
+    fn pressure_plate_sensitivity_mixin_closes_wood_builders() {
+        let mut host = StdHost::with_counted_history();
+        assert!(classes_exact(&host, Family::SET));
+        assert!(classes_exact(&host, Family::WOOD));
+
+        // Negative twin: an unrelated incomplete target leaves both families open.
+        let mut unrelated = Selection::build(&BTreeMap::new(), Vec::new(), &|_| None);
+        unrelated.mark_incomplete(&BTreeSet::from(
+            ["net/minecraft/world/item/Item".to_owned()],
+        ));
+        host.install_game_mixins(GameMixins::Selected(Arc::new(unrelated)));
+        assert!(classes_exact(&host, Family::SET));
+        assert!(classes_exact(&host, Family::WOOD));
+
+        // Positive: a Mixin / incomplete selection on PressurePlateSensitivity closes wood builders.
+        let mut targeting_pressure = Selection::build(&BTreeMap::new(), Vec::new(), &|_| None);
+        targeting_pressure.mark_incomplete(&BTreeSet::from([PRESSURE.to_owned()]));
+        host.install_game_mixins(GameMixins::Selected(Arc::new(targeting_pressure)));
+        assert!(!classes_exact(&host, Family::SET));
+        assert!(!classes_exact(&host, Family::WOOD));
     }
 }
