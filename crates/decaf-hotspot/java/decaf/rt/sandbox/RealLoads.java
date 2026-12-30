@@ -1075,15 +1075,15 @@ public final class RealLoads {
         // and Gson enums hold no arbitrary objects; JsonPrimitive, JsonArray, JsonObject,
         // TypeToken, Excluder, GsonBuilder, and Gson walk every user-supplied value/factory/adapter
         // so B-KS2 is closed while ordinary Gson instances without loaders stay clean.
+        if (GameGson.isFilter(value)) return false;
         if (type.getClassLoader() == RealLoads.class.getClassLoader()) {
             String tname = type.getName();
             if (tname.equals("com.google.gson.JsonNull")
                     || tname.equals("com.google.gson.internal.LazilyParsedNumber")
-                    || tname.equals("com.google.gson.FormattingStyle")
-                    || tname.equals("decaf.rt.sandbox.GameGson$Filter")) {
+                    || tname.equals("com.google.gson.FormattingStyle")) {
                 return false;
             }
-            if (tname.startsWith("com.google.gson.") && type.isEnum()) {
+            if (tname.startsWith("com.google.gson.") && Enum.class.isAssignableFrom(type)) {
                 return false;
             }
             if (tname.equals("com.google.gson.reflect.TypeToken")) {

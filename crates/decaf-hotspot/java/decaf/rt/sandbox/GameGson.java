@@ -132,6 +132,12 @@ final class GameGson {
         return asWritten.run(args);
     }
 
+    /** Whether {@code value} is Decaf's own {@link Filter} proxy installed on every Gson. */
+    static boolean isFilter(Object value) {
+        return value != null && Proxy.isProxyClass(value.getClass())
+                && Proxy.getInvocationHandler(value) instanceof Filter;
+    }
+
     /** The rewrite's hook right after a mod's {@code new Gson()}: see the class docs. */
     static void madeDefault(Object gson) throws ReflectiveOperationException {
         Filtered.adoptDefault(gson);
