@@ -8499,14 +8499,27 @@ impl State {
             Entry::Answer(route) => route,
             Entry::Count(route) => return self.count_boxed(env, &route, recv, args),
         };
-        // N6: check `admits(&route, receiver)` BEFORE any early return path.
+        // N6 & N-W2: check `admits(&route, receiver)` BEFORE any early return path (`attachment_call`,
+        // `block_enum_answer`). If the receiver is an unlinked handle (`peek_receiver_value` returns
+        // `None`), decode it before either early return can answer.
+        let mut early_receiver: Option<Value> = None;
         if matches!(route.kind, RouteKind::Virtual | RouteKind::InstanceField)
             && !recv.is_null()
             && !route.is_constructor
-            && let Some(recv_val) = self.peek_receiver_value(env, recv)
-            && !self.backend.admits(&route, Some(&recv_val))
         {
-            return self.count_boxed(env, &route, recv, args);
+            let recv_val = match self.peek_receiver_value(env, recv) {
+                Some(v) => Some(v),
+                None => {
+                    let v = self.decode_value(env, recv, "Ljava/lang/Object;")?;
+                    early_receiver = Some(v.clone());
+                    Some(v)
+                }
+            };
+            if let Some(ref recv_val) = recv_val
+                && !self.backend.admits(&route, Some(recv_val))
+            {
+                return self.count_boxed(env, &route, recv, args);
+            }
         }
         if self.backend.brush_register_open && self.registers_other_item(env, args)? {
             self.backend.brush_register_open = false;
@@ -8616,6 +8629,8 @@ impl State {
                 }
                 Some(if route.is_constructor {
                     self.decode_constructor_receiver(env, recv)?
+                } else if let Some(v) = early_receiver.take() {
+                    v
                 } else {
                     self.decode_value(env, recv, "Ljava/lang/Object;")?
                 })

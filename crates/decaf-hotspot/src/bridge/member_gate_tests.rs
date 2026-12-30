@@ -32,6 +32,54 @@ fn collect_rs(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Whether a `#[cfg(...)]` attribute gates a test-only module (true for `#[cfg(test)]` and
+/// `#[cfg(all(..., test))]`, false for `#[cfg(not(test))]`).
+fn is_cfg_test_attr(line: &str) -> bool {
+    let s = line.trim();
+    let Some(rest) = s.strip_prefix("#[cfg(") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut not_depth = 0usize;
+    let mut paren_stack: Vec<bool> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &rest[start..i];
+            if ident == "not" {
+                // Next `(` opens a negation scope.
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    not_depth += 1;
+                    paren_stack.push(true);
+                    i = j + 1;
+                }
+            } else if ident == "test" && not_depth == 0 {
+                return true;
+            }
+        } else if b == b'(' {
+            paren_stack.push(false);
+            i += 1;
+        } else if b == b')' {
+            if paren_stack.pop() == Some(true) {
+                not_depth = not_depth.saturating_sub(1);
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// `text` without its test modules, each of which ends at the next `}` that starts a line.
 fn without_tests(text: &str) -> String {
     let (mut out, mut attribute, mut inside) = (String::new(), false, false);
@@ -40,7 +88,7 @@ fn without_tests(text: &str) -> String {
             inside = line != "}";
             continue;
         }
-        if line.starts_with("#[cfg(") && line.contains("test") {
+        if is_cfg_test_attr(line) {
             attribute = true;
         } else if !line.starts_with("#[") {
             inside = attribute && line.contains("mod ") && line.ends_with('{');
@@ -52,6 +100,39 @@ fn without_tests(text: &str) -> String {
         }
     }
     out
+}
+
+/// Extract the body of top-level or `impl`-level function `fn_name` in `text` (from its `fn <name>`
+/// signature to the matching closing brace at the same indentation).
+fn extract_fn_body<'a>(text: &'a str, fn_name: &str) -> Option<&'a str> {
+    let needle = format!("fn {fn_name}(");
+    let needle_gen = format!("fn {fn_name}<");
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.contains(&needle) || trimmed.contains(&needle_gen) {
+            let indent = line.len() - trimmed.len();
+            let rest = &text[offset..];
+            let mut end = offset;
+            let mut saw_open = false;
+            for body_line in rest.split_inclusive('\n') {
+                end += body_line.len();
+                if body_line.contains('{') {
+                    saw_open = true;
+                }
+                if saw_open
+                    && body_line.len() > indent
+                    && body_line.as_bytes()[..indent].iter().all(|&b| b == b' ')
+                    && body_line[indent..].starts_with('}')
+                {
+                    return Some(&text[offset..end]);
+                }
+            }
+            return Some(rest);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Structural check: `Routes::get_gated` requires `GateToken(())` (private to `member_gate.rs`),
@@ -81,25 +162,26 @@ fn every_route_read_is_known() {
     }
 }
 
-/// The natives that answer a game member without a route id, and where they ask the gate.
-const ANSWERS: &[(&str, &str)] = &[
-    ("blockDrops", "bridge/default_drops.rs"),
-    ("craftingRemainder", "bridge/item_templates.rs"),
-    ("dispenserBrushBehavior", "bridge/dispenser.rs"),
-    ("exactVersionQuery", "bridge/mod.rs"),
-    ("ingredientKeys", "bridge/root_stream.rs"),
-    ("ingredientOfKeys", "bridge/root_stream.rs"),
-    ("noteEnumRead", "bridge/mod.rs"),
-    ("packComponent", "bridge/mod.rs"),
-    ("pinnedVersion", "bridge/worker_answers.rs"),
-    ("readValidBeaconEffects", "bridge/beacon_effects.rs"),
-    ("readVillagerGifts", "bridge/villager_gifts.rs"),
-    ("recordPoiStates", "bridge/poi_types.rs"),
-    ("registryKeyPresent", "bridge/registry_keys.rs"),
-    ("setComponentCodec", "bridge/mod.rs"),
-    ("validBlocks", "bridge/valid_blocks.rs"),
-    ("vanillaItem", "bridge/root_stream.rs"),
-    ("vanillaItemKey", "bridge/root_stream.rs"),
+/// The natives that answer a game member without a route id, where they live, and the exact
+/// intra-file call chain from the JNI entry function to the function whose body asks the gate.
+const ANSWERS: &[(&str, &str, &[&str])] = &[
+    ("blockDrops", "bridge/default_drops.rs", &["block_drops"]),
+    ("craftingRemainder", "bridge/item_templates.rs", &["get"]),
+    ("dispenserBrushBehavior", "bridge/dispenser.rs", &["brush_behavior", "dispenser_brush"]),
+    ("exactVersionQuery", "bridge/mod.rs", &["exact_version_query"]),
+    ("ingredientKeys", "bridge/root_stream.rs", &["ingredient_keys"]),
+    ("ingredientOfKeys", "bridge/root_stream.rs", &["ingredient_of_keys"]),
+    ("noteEnumRead", "bridge/mod.rs", &["note_enum_read"]),
+    ("packComponent", "bridge/mod.rs", &["pack_component"]),
+    ("pinnedVersion", "bridge/worker_answers.rs", &["pinned_version"]),
+    ("readValidBeaconEffects", "bridge/beacon_effects.rs", &["read_valid", "valid_set"]),
+    ("readVillagerGifts", "bridge/villager_gifts.rs", &["read", "gifts"]),
+    ("recordPoiStates", "bridge/poi_types.rs", &["record_states", "register", "record_poi_states"]),
+    ("registryKeyPresent", "bridge/registry_keys.rs", &["key_present", "registry_key_present"]),
+    ("setComponentCodec", "bridge/mod.rs", &["set_component_codec"]),
+    ("validBlocks", "bridge/valid_blocks.rs", &["read", "read_set", "beehive_read"]),
+    ("vanillaItem", "bridge/root_stream.rs", &["vanilla_item"]),
+    ("vanillaItemKey", "bridge/root_stream.rs", &["vanilla_item_key"]),
 ];
 
 /// Those that go through a route, and meet the gate via `member_gate.rs`.
@@ -267,8 +349,22 @@ fn every_native_is_known() {
             }
         }
     }
-    for (native, rel) in ANSWERS {
+    for (native, rel, chain) in ANSWERS {
         let text = files[*rel].as_str();
+        assert!(!chain.is_empty(), "{native} chain empty");
+        for pair in chain.windows(2) {
+            let caller = pair[0];
+            let callee = pair[1];
+            let caller_body = extract_fn_body(text, caller)
+                .unwrap_or_else(|| panic!("N-W1: could not locate fn {caller} for {native} in {rel}"));
+            assert!(
+                caller_body.contains(&format!("{callee}(")),
+                "N-W1: native {native} (fn {caller} in {rel}) does not call {callee}:\n{caller_body}"
+            );
+        }
+        let gate_fn = *chain.last().unwrap();
+        let gate_body = extract_fn_body(text, gate_fn)
+            .unwrap_or_else(|| panic!("N-W1: could not locate fn {gate_fn} for {native} in {rel}"));
         let asks = [
             "answers_for(",
             "admits_members(",
@@ -276,10 +372,37 @@ fn every_native_is_known() {
             "admit_route(",
         ];
         assert!(
-            asks.iter().any(|ask| text.contains(ask)),
-            "{native} in {rel}"
+            asks.iter().any(|ask| gate_body.contains(ask)),
+            "N-W1: native {native} (fn {gate_fn} in {rel}) does not call the gate in its own body:\n{gate_body}"
         );
     }
+}
+
+#[test]
+fn nw1_without_tests_keeps_cfg_not_test_and_strips_cfg_test() {
+    let sample = "\
+#[cfg(not(test))]
+mod release_only {
+    fn sneaky() { register_native_methods(); }
+}
+#[cfg(test)]
+mod unit_tests {
+    fn ok() { register_native_methods(); }
+}
+#[cfg(all(unix, not(test)))]
+mod unix_release {
+    fn sneaky2() { GateToken(()); }
+}
+#[cfg(all(unix, test))]
+mod unix_tests {
+    fn ok2() { GateToken(()); }
+}
+";
+    let filtered = without_tests(sample);
+    assert!(filtered.contains("sneaky()"), "N-W1: #[cfg(not(test))] module was stripped");
+    assert!(filtered.contains("sneaky2()"), "N-W1: #[cfg(all(unix, not(test)))] module was stripped");
+    assert!(!filtered.contains("ok()"), "#[cfg(test)] module was not stripped");
+    assert!(!filtered.contains("ok2()"), "#[cfg(all(unix, test))] module was not stripped");
 }
 
 #[test]
