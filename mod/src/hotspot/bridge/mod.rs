@@ -73,7 +73,6 @@ mod vec3_values;
 mod voxel_shapes;
 mod worker_files;
 pub use attachment_targets::player_cloned;
-pub(crate) use live_translations::running_mod_call;
 pub(crate) use live_translations::{mod_call, native_body};
 use server_objects::{ABILITIES, LEVEL_RESOURCE, OPS, PLAY_LISTENER, SCOREBOARD};
 #[allow(unused_imports, reason = "in-game owner API")]
