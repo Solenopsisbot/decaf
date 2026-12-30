@@ -86,14 +86,6 @@ public final class AtStop {
         return place.isEmpty() ? "generated" : "other";
     }
 
-    /** Which of the classes {@code names} are among {@code loaded}, whoever defined them. */
-    public static String[] loaded(Class<?>[] loaded, String[] names) {
-        java.util.Set<String> wanted = java.util.Set.of(names);
-        List<String> rows = new ArrayList<>();
-        for (Class<?> c : loaded) if (wanted.contains(c.getName())) rows.add(c.getName());
-        return rows.toArray(new String[0]);
-    }
-
     /** The live threads: name, whether it is a daemon, state. */
     public static String[] threads() {
         List<String> rows = new ArrayList<>();

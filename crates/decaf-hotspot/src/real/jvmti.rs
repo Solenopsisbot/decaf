@@ -1,6 +1,5 @@
-//! The JVM's class file hook, for three classes: the one of Fabric Loader and the one of the game
-//! that Decaf changes, and the game's `Main`, which it only checks. The hook is off again once it
-//! has seen all three.
+//! The JVM's class file hook, for the two classes Decaf changes: one of Fabric Loader and the
+//! game's `Main`. The hook is off again before `Main` runs.
 //!
 //! The function table is JVMTI's (`jvmti.h`): a pointer to a table of functions, numbered from 1.
 //! The launch uses only documented functions that need no capability, so the JVM itself runs no
@@ -17,6 +16,7 @@ const VERSION: sys::jint = 0x3001_0200;
 const SET_EVENT_NOTIFICATION_MODE: usize = 2;
 const ALLOCATE: usize = 46;
 const DEALLOCATE: usize = 47;
+const GET_CLASS_STATUS: usize = 49;
 const GET_LOADED_CLASSES: usize = 78;
 const SET_TAG: usize = 107;
 const FOLLOW_REFERENCES: usize = 115;
@@ -33,6 +33,7 @@ type Allocate = unsafe extern "C" fn(Env, i64, *mut *mut u8) -> sys::jint;
 type Deallocate = unsafe extern "C" fn(Env, *mut u8) -> sys::jint;
 type GetClasses = unsafe extern "C" fn(Env, *mut sys::jint, *mut *mut sys::jclass) -> sys::jint;
 
+type ClassStatus = unsafe extern "C" fn(Env, sys::jclass, *mut sys::jint) -> sys::jint;
 type AddCapabilities = unsafe extern "C" fn(Env, *const [u32; 4]) -> sys::jint;
 type SetTag = unsafe extern "C" fn(Env, sys::jobject, i64) -> sys::jint;
 type FollowReferences = unsafe extern "C" fn(
@@ -113,7 +114,7 @@ unsafe fn switch(env: Env, on: bool) -> Result<(), String> {
     ok("SetEventNotificationMode", code)
 }
 
-/// `ClassFileLoadHook`. A class that is none of the three goes on untouched. One that cannot be
+/// `ClassFileLoadHook`. A class that is neither goes on untouched. One that cannot be
 /// changed or checked refuses the launch: the hook then never returns to the JVM.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn class_file(
@@ -133,10 +134,7 @@ unsafe extern "C" fn class_file(
     }
     // SAFETY: the JVM's own nul-terminated name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-    if ![LOADER, GAME.last.0, GAME.main]
-        .iter()
-        .any(|n| n.as_bytes() == name)
-    {
+    if ![LOADER, GAME.main].iter().any(|n| n.as_bytes() == name) {
         return;
     }
     record::guarded(|| {
@@ -150,19 +148,17 @@ unsafe extern "C" fn class_file(
             )
         };
         let jni = &mut jni;
-        if name == GAME.main.as_bytes() {
-            if is_knot(jni, &loader)? {
-                check_main(jni, &loader, bytes)?;
-                // SAFETY: a live environment.
-                unsafe { finished(env)? };
-            }
-            return Ok(());
-        }
-        let (class, changed) = if name == LOADER.as_bytes() {
-            (LOADER, change_method(jni, "invokeEntrypoints", None, bytes))
+        let class = if name == LOADER.as_bytes() {
+            LOADER
+        } else {
+            GAME.main
+        };
+        let changed = if class == LOADER {
+            changed_loader(jni, bytes)
         } else if is_knot(jni, &loader)? {
-            let (class, method) = GAME.last;
-            (class, change_method(jni, "stop", Some(method), bytes))
+            // SAFETY: a live environment.
+            unsafe { switch(env, false)? };
+            changed_main(jni, &loader, bytes)
         } else {
             return Ok(());
         };
@@ -177,50 +173,24 @@ unsafe extern "C" fn class_file(
             *new_length = changed.len() as sys::jint;
         }
         record::changed(class);
-        // SAFETY: a live environment.
-        unsafe { finished(env) }
+        Ok(())
     });
 }
 
 const PATCH: &str = "decaf/rt/real/launch/Patch";
 
-/// Turn the hook off once all three classes are defined. The game's `Main` may be defined before
-/// the class it calls last or after it; until then the hook stays on, so none can pass unseen.
-///
-/// # Safety
-/// `env` is a live JVMTI environment.
-unsafe fn finished(env: Env) -> Result<(), String> {
-    if record::is_checked() && record::is_changed(GAME.last.0) {
-        // SAFETY: the caller's contract.
-        unsafe { switch(env, false)? };
-    }
-    Ok(())
-}
-
-/// `Patch.change`, given the class file and, when there is one, the method's name.
-fn change_method(
-    env: &mut JNIEnv,
-    change: &str,
-    method: Option<&str>,
-    bytes: &[u8],
-) -> Result<Vec<u8>, String> {
+/// The loader's class with calls into `Gate` in `invokeEntrypoints`.
+fn changed_loader(env: &mut JNIEnv, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let given = env
         .byte_array_from_slice(bytes)
         .map_err(|e| e.to_string())?;
-    let given = JValue::Object(&given);
-    let changed = match method {
-        Some(method) => {
-            let method = env.new_string(method).map_err(|e| e.to_string())?;
-            env.call_static_method(
-                PATCH,
-                change,
-                "([BLjava/lang/String;)[B",
-                &[given, JValue::Object(&method)],
-            )
-        }
-        None => env.call_static_method(PATCH, change, "([B)[B", &[given]),
-    };
-    let changed = changed
+    let changed = env
+        .call_static_method(
+            PATCH,
+            "invokeEntrypoints",
+            "([B)[B",
+            &[JValue::Object(&given)],
+        )
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
     env.convert_byte_array(JByteArray::from(changed))
@@ -239,37 +209,49 @@ fn is_knot(env: &mut JNIEnv, loader: &JObject) -> Result<bool, String> {
     .map_err(|_| crate::java_error(env))
 }
 
-/// Check Knot's own `Main`, whose bytes stay as they are. The loader's class comes first: without
-/// its record of the stages the stop would refuse later, and with less to say.
-fn check_main(env: &mut JNIEnv, loader: &JObject, bytes: &[u8]) -> Result<(), String> {
+/// Knot's own `Main`, with the stop in its `main`, and the record of what is left of it. The
+/// loader's class comes first: without its record of the stages the stop would refuse later, and
+/// with less to say.
+fn changed_main(env: &mut JNIEnv, loader: &JObject, bytes: &[u8]) -> Result<Vec<u8>, String> {
     if !record::is_changed(LOADER) {
-        return Err(format!("the game's Main was defined before {LOADER}"));
+        return Err(format!("it was defined before {LOADER}"));
     }
     let after: Vec<String> = GAME.after.iter().map(|n| n.to_string()).collect();
     let after = crate::jstrings(env, &after)?;
     let given = env
         .byte_array_from_slice(bytes)
         .map_err(|e| e.to_string())?;
-    let owner = env.new_string(GAME.last.0).map_err(|e| e.to_string())?;
-    let name = env.new_string(GAME.last.1).map_err(|e| e.to_string())?;
+    let stop = env.new_string(GAME.stop).map_err(|e| e.to_string())?;
+    let (given, after, stop) = (
+        JValue::Object(&given),
+        JValue::Object(&after),
+        JValue::Object(&stop),
+    );
     let rows = env
         .call_static_method(
             PATCH,
             "main",
-            "([B[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
-            &[
-                JValue::Object(&given),
-                JValue::Object(&after),
-                JValue::Object(&owner),
-                JValue::Object(&name),
-            ],
+            "([B[Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+            &[given, after, stop],
         )
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;
     let rows = strings(env, rows)?;
+    let changed = env
+        .call_static_method(
+            PATCH,
+            "stopMain",
+            "([B[Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)[B",
+            &[given, after, stop, JValue::Object(loader)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    let changed = env
+        .convert_byte_array(JByteArray::from(changed))
+        .map_err(|e| e.to_string())?;
     let game = env.new_global_ref(loader).map_err(|e| e.to_string())?;
     record::checked(rows, game);
-    Ok(())
+    Ok(changed)
 }
 
 /// A `String[]` as Rust strings.
@@ -316,6 +298,43 @@ pub(super) fn loaded_classes<'l>(env: &mut JNIEnv<'l>) -> Result<JObjectArray<'l
         ok("Deallocate", free(tool, classes.cast()))?;
     }
     Ok(array)
+}
+
+/// The classes among `loaded` that `names` has, dotted, each with whether its initializer has run
+/// or begun: a class that is only loaded has run no code.
+pub(super) fn initialized(
+    env: &mut JNIEnv,
+    loaded: &JObjectArray,
+    names: &[String],
+) -> Result<Vec<(String, bool)>, String> {
+    const INITIALIZED: sys::jint = 4;
+    let vm = env.get_java_vm().map_err(|e| e.to_string())?;
+    let tool = environment(&vm)?;
+    let mut found = Vec::new();
+    for i in 0..env.get_array_length(loaded).map_err(|e| e.to_string())? {
+        let class = env
+            .get_object_array_element(loaded, i)
+            .map_err(|e| e.to_string())?;
+        let name = env
+            .call_method(&class, "getName", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+            .map_err(|_| crate::java_error(env))?;
+        let name = JString::from(name);
+        let text: String = env.get_string(&name).map_err(|e| e.to_string())?.into();
+        if names.contains(&text) {
+            let mut status = 0;
+            // SAFETY: the documented function on a live class reference.
+            unsafe {
+                let get: ClassStatus = function(tool, GET_CLASS_STATUS);
+                ok("GetClassStatus", get(tool, class.as_raw(), &mut status))?;
+            }
+            found.push((text, status & INITIALIZED != 0));
+        }
+        env.delete_local_ref(name)
+            .and_then(|()| env.delete_local_ref(class))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(found)
 }
 
 /// One row of [`byte_array_owners`]: the owner, whether the arrays belong to strings, how many

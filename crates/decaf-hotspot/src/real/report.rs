@@ -169,7 +169,9 @@ impl Report {
                     json!({"name": parts.next(), "daemon": parts.next() == Some("true"),
                         "state": parts.next()})
                 }).collect::<Vec<_>>(),
-                "classes_after_the_stop_loaded": at.after_loaded,
+                "classes_after_the_stop_loaded": at.after_loaded.iter().map(|(name, ran)| {
+                    json!({"class": name, "initialized": ran})
+                }).collect::<Vec<_>>(),
             }),
         );
     }

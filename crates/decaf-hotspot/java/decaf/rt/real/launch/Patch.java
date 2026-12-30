@@ -1,6 +1,7 @@
 package decaf.rt.real.launch;
 
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
@@ -18,6 +19,7 @@ import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.LabelTarget;
 import java.lang.classfile.instruction.LoadInstruction;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
+import java.lang.classfile.instruction.NewObjectInstruction;
 import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.classfile.instruction.StoreInstruction;
 import java.lang.classfile.instruction.SwitchCase;
@@ -34,11 +36,11 @@ import java.util.Map;
 import java.util.TreeSet;
 
 /**
- * The two methods the launch changes as their classes are defined (one of Fabric Loader 0.20.1, one
- * of the game), and the check of the game's own {@code Main}, which is not changed, that makes the
- * stop a fact about control flow. Rust calls it from
- * the JVM's class file hook and refuses the launch when it throws. The loader jar and the game jar
- * are pinned by SHA-256 ({@code src/real/mod.rs}); a shape this class does not know still throws.
+ * The two methods the launch changes as their classes are defined: Fabric Loader's
+ * {@code invokeEntrypoints}, which gets a record of its steps, and the game's {@code main}, which
+ * gets an end. Rust calls this from the JVM's class file hook and refuses the launch when it
+ * throws. The loader jar and the game jar are pinned by SHA-256 ({@code src/real/mod.rs}); a shape
+ * this class does not know still throws.
  */
 public final class Patch {
     private Patch() {}
@@ -61,8 +63,7 @@ public final class Patch {
                 && call.name().equalsString(name);
     }
 
-    private static byte[] method(byte[] bytes, String name, String descriptor, CodeTransform change) {
-        ClassFile file = ClassFile.of();
+    private static byte[] method(ClassFile file, byte[] bytes, String name, String descriptor, CodeTransform change) {
         int[] found = {0};
         ClassTransform transform = (builder, element) -> {
             if (element instanceof MethodModel method
@@ -79,29 +80,10 @@ public final class Patch {
         return changed;
     }
 
-    /**
-     * The game's {@code static void name()} with every {@code return} replaced: {@link Gate#stop},
-     * then a throw should that ever come back. The method then has no way to complete normally,
-     * and all it did before, Mixins of mods included, it still does.
-     */
-    public static byte[] stop(byte[] bytes, String name) {
-        int[] returns = {0};
-        byte[] changed = method(bytes, name, "()V", (code, element) -> {
-            if (element instanceof ReturnInstruction) {
-                returns[0]++;
-                code.invokestatic(GATE, "stop", NOTHING).aconst_null().athrow();
-            } else {
-                code.with(element);
-            }
-        });
-        if (returns[0] == 0) throw new IllegalStateException(name + " never returns");
-        return changed;
-    }
-
     /** {@code FabricLoaderImpl#invokeEntrypoints} telling {@link Gate} each step; its own code is kept. */
     public static byte[] invokeEntrypoints(byte[] bytes) {
         Recorder recorder = new Recorder();
-        byte[] changed = method(bytes, "invokeEntrypoints",
+        byte[] changed = method(ClassFile.of(), bytes, "invokeEntrypoints",
                 "(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Consumer;)V", recorder);
         if (recorder.returns < 1 || recorder.throwing != 1 || recorder.entered != 1 || recorder.accepted != 1
                 || recorder.gathered != 1) {
@@ -161,26 +143,78 @@ public final class Patch {
         return loader != null && loader.getClass().getName().equals("net.fabricmc.loader.impl.launch.knot.KnotClassLoader");
     }
 
+    private static final String MAIN = "([Ljava/lang/String;)V";
+
+    private static boolean makes(CodeElement element, String type) {
+        return element instanceof NewObjectInstruction made && made.className().asInternalName().equals(type);
+    }
+
     /**
-     * What {@code main(String[])} of the game's class {@code bytes}, as Knot defines it (Fabric's
-     * own patches and every Mixin applied), can still run when the game's {@code owner.name} never
-     * completes normally. It follows every branch, switch and exception handler from the first
-     * instruction and cuts only the edge out of that call. Rows: the instruction counts, the calls
-     * left in code order, the calls of handlers that Mixins put into code that is cut, and which of
-     * the classes {@code after} only cut code names.
+     * The game's {@code Main} with an end in its {@code main(String[])}: right before the one
+     * {@code new type}, {@link Gate#stop} and then a throw, should that ever come back. What Mixins
+     * put before that instruction still runs. Nothing leads to the rest any more, and the class
+     * file writer replaces code nothing leads to by {@code nop}s, so the class the JVM defines does
+     * not hold it at all; this method checks that.
      *
-     * @throws IllegalStateException when code naming one of them is left, when none of it is there
-     *     to cut, or when the call or Fabric's hook is not left
+     * @throws IllegalStateException when the instruction is not there once, or an instruction that
+     *     names one of {@code after} is left
      */
-    public static String[] main(byte[] bytes, String[] after, String owner, String name) {
-        ClassModel model = ClassFile.of().parse(bytes);
-        CodeModel code = null;
-        for (MethodModel method : model.methods()) {
-            if (method.methodName().equalsString("main") && method.methodType().equalsString("([Ljava/lang/String;)V")) {
-                code = method.code().orElseThrow();
+    public static byte[] stopMain(byte[] bytes, String[] after, String type, ClassLoader game) {
+        int[] found = {0};
+        // A frame may need the common superclass of two game classes. Only their files are read.
+        ClassFile file = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
+                ClassHierarchyResolver.defaultResolver().orElse(ClassHierarchyResolver.ofResourceParsing(game))));
+        byte[] changed = method(file, bytes, "main", MAIN, (code, element) -> {
+            if (makes(element, type)) {
+                found[0]++;
+                code.invokestatic(GATE, "stop", NOTHING).aconst_null().athrow();
+            }
+            code.with(element);
+        });
+        if (found[0] != 1) throw new IllegalStateException("the game's main makes " + type + " in " + found[0] + " places");
+        int stops = 0;
+        for (CodeElement element : code(ClassFile.of().parse(changed)).elementList()) {
+            if (!(element instanceof Instruction instruction)) continue;
+            if (calls(instruction, "decaf/rt/real/launch/Gate", "stop")) stops++;
+            for (String late : after) {
+                if (names(text(instruction), late)) throw new IllegalStateException("the game's main still names " + late);
             }
         }
-        if (code == null) throw new IllegalStateException("the game's Main has no main(String[])");
+        if (stops != 1) throw new IllegalStateException("the game's main has " + stops + " stops");
+        return changed;
+    }
+
+    private static CodeModel code(ClassModel model) {
+        for (MethodModel method : model.methods()) {
+            if (method.methodName().equalsString("main") && method.methodType().equalsString(MAIN)) {
+                return method.code().orElseThrow();
+            }
+        }
+        throw new IllegalStateException("the game's Main has no main(String[])");
+    }
+
+    private static String text(Instruction instruction) {
+        String text = instruction.toString();
+        if (instruction instanceof InvokeInstruction call) {
+            text += " " + call.owner().asInternalName() + "." + call.name().stringValue() + call.type().stringValue();
+        }
+        return text;
+    }
+
+    /**
+     * What {@code main(String[])} of the game's class {@code bytes}, as Knot defines it (Fabric's
+     * own patches and every Mixin applied), runs before the {@code new type} that the launch stops
+     * at. It follows every branch, switch and exception handler from the first instruction and
+     * ends at that one. Rows: the instruction counts, the calls left in code order, the calls of
+     * handlers that Mixins put into code that is cut, and which of the classes {@code after} only
+     * cut code names.
+     *
+     * @throws IllegalStateException when code naming one of them is left, when none of it is there
+     *     to cut, or when the stop or Fabric's hook is not left
+     */
+    public static String[] main(byte[] bytes, String[] after, String type) {
+        ClassModel model = ClassFile.of().parse(bytes);
+        CodeModel code = code(model);
         List<CodeElement> elements = code.elementList();
         Map<Label, Integer> at = new HashMap<>();
         for (int i = 0; i < elements.size(); i++) {
@@ -219,7 +253,7 @@ public final class Patch {
                 }
                 case ReturnInstruction end -> next = false;
                 case ThrowInstruction end -> next = false;
-                default -> next = !calls(instruction, owner, name);
+                default -> next = !makes(instruction, type);
             }
             if (next) work.add(i + 1);
         }
@@ -230,24 +264,25 @@ public final class Patch {
         for (int i = 0; i < reached.length; i++) {
             if (!(elements.get(i) instanceof Instruction instruction)) continue;
             if (reached[i]) left++; else cut++;
-            String text = instruction.toString();
+            if (makes(instruction, type)) {
+                if (reached[i]) stops++;
+                continue;
+            }
             if (instruction instanceof InvokeInstruction call) {
-                text += " " + call.owner().asInternalName() + "." + call.name().stringValue() + call.type().stringValue();
                 String called = call.owner().asInternalName() + "." + call.name().stringValue();
                 if (reached[i]) {
                     leftCalls.add(called);
                     if (calls(call, HOOKS, "startServer")) hooks++;
-                    if (calls(call, owner, name)) stops++;
                 } else if (call.owner().asInternalName().equals(self) && called.contains("$")) {
                     cutHandlers.add(called);
                 }
             }
             for (String late : after) {
-                if (names(text, late)) (reached[i] ? kept : dropped).add(late);
+                if (names(text(instruction), late)) (reached[i] ? kept : dropped).add(late);
             }
         }
         if (hooks == 0) throw new IllegalStateException("the game's main does not call Fabric's hook");
-        if (stops == 0) throw new IllegalStateException("the game's main does not call " + owner + "." + name);
+        if (stops == 0) throw new IllegalStateException("the game's main does not make " + type);
         if (dropped.isEmpty()) throw new IllegalStateException("the game's main names nothing after the stop");
         if (!kept.isEmpty()) throw new IllegalStateException("the game's main reaches " + kept + " without passing the stop");
         List<String> rows = new ArrayList<>();

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 /// How a launch ended, or what its shutdown then did.
 pub(super) enum Event {
-    /// The game froze its registries after the last `server` entrypoint and Rust has the main thread.
+    /// The game's `main` is past its entrypoints and its registry freeze, and Rust has its thread.
     Stopped(Box<AtStop>),
     /// `KnotServer.main` returned: the game's own `main` came to an end before the stop, which is
     /// what it does when an entrypoint throws.
@@ -171,8 +171,8 @@ impl Record {
     }
 
     /// Whether this thread is where Fabric's hook leaves the game's `main`: the last stage it ran
-    /// is `server`, which returned, and it is inside no stage. `Gate.stop` is public, and so is the
-    /// game's method that ends in it, so the caller is checked.
+    /// is `server`, which returned, and it is inside no stage. `Gate.stop` is public, so its caller
+    /// is checked.
     fn may_stop(&self, thread: ThreadId) -> Result<(), String> {
         let open = self.open.get(&thread).is_some_and(|open| !open.is_empty());
         let server = self.ended.get(&thread).is_some_and(|&at| {
@@ -250,11 +250,6 @@ pub(super) fn changed(class: &'static str) {
 
 pub(super) fn is_changed(class: &str) -> bool {
     read(|record| record.changed.contains(&class)).unwrap_or(false)
-}
-
-/// Whether the game's `Main` has been checked.
-pub(super) fn is_checked() -> bool {
-    read(|record| record.game.is_some()).unwrap_or(false)
 }
 
 pub(super) fn checked(rows: Vec<String>, game: GlobalRef) {

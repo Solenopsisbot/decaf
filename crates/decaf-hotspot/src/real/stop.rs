@@ -27,8 +27,8 @@ pub(super) struct AtStop {
     pub heap: Option<crate::vm::HeapUsage>,
     pub registries: Vec<Registry>,
     pub classes: Vec<(String, u64)>,
-    /// Classes of `GAME.after` the JVM has loaded all the same.
-    pub after_loaded: Vec<String>,
+    /// Classes of `GAME.after` the JVM has loaded all the same, and whether any code of them ran.
+    pub after_loaded: Vec<(String, bool)>,
     pub threads: Vec<String>,
     pub stack: Vec<String>,
     /// [`super::data`]'s measurement, when asked for.
@@ -76,14 +76,7 @@ pub(super) fn at_stop(
             .iter()
             .map(|n| n.replace('/', "."))
             .collect();
-        let after = crate::jstrings(env, &after)?;
-        read.after_loaded = rows(
-            env,
-            READER,
-            "loaded",
-            "([Ljava/lang/Class;[Ljava/lang/String;)[Ljava/lang/String;",
-            &[JValue::Object(&loaded), JValue::Object(&after)],
-        )?;
+        read.after_loaded = jvmti::initialized(env, &loaded, &after)?;
         let keys = match keys {
             Some(path) => env.new_string(path).map_err(|e| e.to_string())?.into(),
             None => JObject::null(),

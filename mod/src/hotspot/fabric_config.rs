@@ -244,6 +244,11 @@ pub(crate) struct FabricConfig {
     pub client_game_cwd: bool,
     pub client_version: Option<ClientVersion>,
     pub install_view: Option<InstallView>,
+    /// `--fabric-real-startup` (`real/mod.rs`). The modelled launch never sees a configuration
+    /// with it, so it is neither part of [`Self::is_empty`] nor of the cache key.
+    pub real_startup: bool,
+    /// `--fabric-server-game-jar`: the user's own `server.jar`, which the real startup runs.
+    pub server_game_jar: Option<std::path::PathBuf>,
 }
 
 impl FabricConfig {
@@ -354,6 +359,22 @@ impl FabricConfig {
             }
         }
         Ok(())
+    }
+
+    /// Whether nothing here configures a modelled launch, but for the declared temporary directory,
+    /// which the real startup has too.
+    pub fn is_only_a_real_startup(&self) -> bool {
+        self.files.is_empty()
+            && self.session_files.is_empty()
+            && self.session_folders.is_empty()
+            && self.withheld_folders.is_empty()
+            && self.load_late.is_none()
+            && !self.undeclared
+            && !self.epoch_ladder
+            && self.game_effects.is_none()
+            && !self.client_game_cwd
+            && self.client_version.is_none()
+            && self.install_view.is_none()
     }
 
     pub fn is_empty(&self) -> bool {

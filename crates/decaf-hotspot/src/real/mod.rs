@@ -1,7 +1,7 @@
 //! The real startup (`--fabric-real-startup`, docs/hotspot/real-startup.md): one process that runs
 //! real Fabric Loader, real Mixin and the game's own classes from the user's own jar, past
-//! the last `server` entrypoint to the freeze of the registries, and there hands the main thread to
-//! Rust for good.
+//! the last `server` entrypoint and the freeze of the registries to where the game would read its
+//! `server.properties`, and there hands the main thread to Rust for good.
 //!
 //! It shares nothing with the modelled launch but the command line, the JVM options and the
 //! report's field names: no shim, no host model, no sandbox, no Decaf class on the class path.
@@ -41,10 +41,11 @@ pub(super) struct Game {
     pub version: &'static str,
     /// The class whose `main` Knot calls, internal name.
     pub main: &'static str,
-    /// The static method, class and name, whose return is the stop: the last thing that `main`
-    /// calls before it reads `server.properties`. Loader puts its entrypoint hook before this call
-    /// and Fabric API freezes the registries at it (docs/hotspot/real-startup.md, "The stop").
-    pub last: (&'static str, &'static str),
+    /// The class whose `new` in that `main` is the stop: the settings, whose constructor is the
+    /// first to read `server.properties`. By then Loader's entrypoint hook, Fabric API's freeze of
+    /// the registries and what mods hang on the game's start have run
+    /// (docs/hotspot/real-startup.md, "The stop").
+    pub stop: &'static str,
     /// Classes that only code after the stop may name in that `main`: the server settings, the
     /// EULA, the services lookup, the world and the server itself.
     pub after: &'static [&'static str],
@@ -54,7 +55,7 @@ pub(super) struct Game {
 pub(super) const GAME: Game = Game {
     version: "26.3",
     main: "net/minecraft/server/Main",
-    last: ("net/minecraft/util/Util", "startTimerHackThread"),
+    stop: "net/minecraft/server/dedicated/DedicatedServerSettings",
     after: &[
         "net/minecraft/server/dedicated/DedicatedServerSettings",
         "net/minecraft/server/Eula",

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Compare one `--fabric-real-startup` launch with launches of the real Fabric server.
 
-    compare.py REPORT KEPT_FOLDER --reference RUN [--reference RUN ...] [--outcomes TABLE] [--json OUT]
+    compare.py REPORT KEPT_FOLDER --reference RUN [--reference RUN ...] [--registry-reference RUN ...]
+               [--keys REGISTRY_TSV] [--outcomes TABLE] [--json OUT]
 
 REPORT is Decaf's report. KEPT_FOLDER is the game folder it left, without mods, libraries, versions
 and .fabric. A RUN is a folder of the reference rig (docs/hotspot/real-startup.md): `entries.jsonl`
 (what each entrypoint did), `registry.tsv` (every key of every registry when the JVM ended) and
-`game` (the folder it left, kept the same way). TABLE is a tab separated table of outcomes with the
+`game` (the folder it left, kept the same way). Runs that started from another folder, such as cold
+ones for a warm launch, are references for the registries alone. REGISTRY_TSV is what Decaf wrote
+for `DECAF_REAL_REGISTRY_KEYS`. TABLE is a tab separated table of outcomes with the
 columns `stage`, `class` and `real_without_loadLate`.
 
 Nothing is excused by name. What two real launches write or order differently is found by
@@ -80,38 +83,59 @@ def compare_outcomes(ours, reference):
     }
 
 
-def reference_registries(run):
+def registry_keys(path):
+    """The keys of every registry in its own order, from rows `all`, registry, index, key."""
     found = defaultdict(list)
-    with open(run / "registry.tsv") as rows:
+    with open(path) as rows:
         for row in rows:
             parts = row.rstrip("\n").split("\t")
             if parts[0] == "all":
                 found[parts[1]].append(parts[3])
-    return {name: (len(keys), digest(keys), digest(sorted(keys))) for name, keys in found.items()}
+    return found
 
 
-def compare_registries(report, references):
+def moving_keys(orders):
+    """Every key that is not in one and the same place in all of `orders`."""
+    places = defaultdict(set)
+    for order in orders:
+        for i, key in enumerate(order):
+            places[key].add(i)
+    return {key for key, at in places.items() if len(at) > 1}
+
+
+def compare_registries(report, references, keys=None):
+    """Compare by the report's digests. A registry in an order no reference has needs `keys`, every key
+    in Decaf's order: it passes only when real launches order it differently too, and every key they
+    all keep in one place is in that place."""
     ours = {
         r["registry"]: (r["size"], r["sha256_ordered"], r["sha256_sorted"])
         for r in report.get("registries") or []
     }
-    empty = (0, digest([]), digest([]))
     names = set(ours).union(*references)
     result = {"registries": len(names), "keys": sum(r[0] for r in ours.values()), "equal": 0}
-    moved, different = [], []
+    moved, different = {}, []
     for name in sorted(names):
         # The rig writes a row per key, so an empty registry has none there.
-        real = [reference.get(name, empty) for reference in references]
+        real = [reference.get(name, []) for reference in references]
         mine = ours.get(name)
-        if mine in real:
+        if mine in [(len(r), digest(r), digest(sorted(r))) for r in real]:
             result["equal"] += 1
-        elif mine and len(set(real)) > 1 and all(mine[2] == r[2] for r in real):
-            moved.append(name)
+            continue
+        order, moving = (keys or {}).get(name, []), moving_keys(real)
+        fixed = [[(i, key) for i, key in enumerate(o) if key not in moving] for o in (order, real[0])]
+        if (
+            mine
+            and moving
+            and mine[1] == digest(order)
+            and all(sorted(order) == sorted(r) for r in real)
+            and fixed[0] == fixed[1]
+        ):
+            moved[name] = len(moving)
         else:
-            different.append({"registry": name, "decaf": mine and mine[0], "reference": [r[0] for r in real]})
+            different.append({"registry": name, "decaf": mine and mine[0], "reference": [len(r) for r in real]})
     result["same_keys_in_an_order_real_launches_vary"] = moved
     result["order_varies_between_real_launches"] = sorted(
-        name for name in names if len({r.get(name, empty)[1] for r in references}) > 1
+        name for name in names if moving_keys([r.get(name, []) for r in references])
     )
     result["different"] = different
     return result
@@ -184,7 +208,7 @@ def reported_files_agree(report, ours):
     ]
 
 
-def compare(report, kept, runs, table=None):
+def compare(report, kept, runs, table=None, more=(), keys=None):
     result = {"verdict": report.get("verdict"), "error": report.get("error")}
     reference = reference_outcomes(runs[0])
     result["reference_outcomes_agree"] = all(reference_outcomes(run) == reference for run in runs)
@@ -195,7 +219,9 @@ def compare(report, kept, runs, table=None):
         found = {key: "returned" if what == "returned" else "threw" for key, what in ours}
         equal = sum(1 for stage, name, what in rows if found.get((stage, name)) == what.split(" ")[0])
         result["table"] = {"rows": len(rows), "equal": equal}
-    result["registries"] = compare_registries(report, [reference_registries(run) for run in runs])
+    result["registries"] = compare_registries(
+        report, [registry_keys(run / "registry.tsv") for run in [*runs, *more]], keys and registry_keys(keys)
+    )
     files = folder(kept)
     result["files"] = compare_files(files, [folder(run / "game") for run in runs])
     result["reported_digests_wrong"] = reported_files_agree(report, files)
@@ -232,10 +258,15 @@ def main(words):
     parser.add_argument("report", type=Path)
     parser.add_argument("kept", type=Path)
     parser.add_argument("--reference", type=Path, action="append", required=True)
+    parser.add_argument("--registry-reference", type=Path, action="append", default=[])
+    parser.add_argument("--keys", type=Path)
     parser.add_argument("--outcomes", type=Path)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(words)
-    result = compare(json.loads(args.report.read_text()), args.kept, args.reference, args.outcomes)
+    report = json.loads(args.report.read_text())
+    result = compare(
+        report, args.kept, args.reference, args.outcomes, args.registry_reference, args.keys
+    )
     if args.json:
         args.json.write_text(json.dumps(result, indent=1) + "\n")
     print(summary(result))

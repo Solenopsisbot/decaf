@@ -46,8 +46,8 @@ class CompareTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         for name, files, moved in (
-            ("one", config(28, '"p", "q"', "winter"), "b:x b:y"),
-            ("two", config(29, '"q", "p"', "summer"), "b:y b:x"),
+            ("one", config(28, '"p", "q"', "winter"), "b:x b:y b:z b:last"),
+            ("two", config(29, '"q", "p"', "summer"), "b:y b:z b:x b:last"),
         ):
             rows = "".join(f"all\tr:fixed\t{i}\t{k}\n" for i, k in enumerate(["a:1", "a:2"]))
             rows += "".join(f"all\tr:moved\t{i}\t{k}\n" for i, k in enumerate(moved.split()))
@@ -74,13 +74,22 @@ class CompareTest(unittest.TestCase):
                 {"stage": "main", "class": "a.A", "definition": "a.A::init", "returned": True},
                 {"stage": "main", "class": "a.B", "definition": "a.B", "returned": True},
             ],
-            "registries": [registry("r:fixed", ["a:1", "a:2"]), registry("r:moved", ["b:x", "b:y"]),
+            "registries": [registry("r:fixed", ["a:1", "a:2"]), registry("r:moved", ["b:x", "b:y", "b:z", "b:last"]),
                            registry("r:empty", [])],
         }
 
-    def run_it(self, report=None, table=None):
+    def run_it(self, report=None, table=None, keys=None):
         runs = [self.root / "one", self.root / "two"]
-        return compare.compare(report or self.report, self.root / "kept", runs, table)
+        return compare.compare(report or self.report, self.root / "kept", runs, table, (), keys)
+
+    def moved(self, order, written=None):
+        """The report with `r:moved` in `order`, and the key file that says so."""
+        report = copy.deepcopy(self.report)
+        report["registries"][1] = self.registry("r:moved", order.split())
+        keys = self.root / "keys.tsv"
+        rows = enumerate((written or order).split())
+        keys.write_text("".join(f"all\tr:moved\t{i}\t{k}\n" for i, k in rows))
+        return report, keys
 
     def test_a_launch_that_differs_only_as_real_ones_do_is_equal(self):
         result = self.run_it()
@@ -108,15 +117,28 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(result["table"], {"rows": 2, "equal": 1})
         self.assertFalse(result["equal"])
 
-    def test_registry_order_and_keys_count_unless_real_launches_vary(self):
+    def test_registry_keys_and_a_fixed_order_count(self):
         report = copy.deepcopy(self.report)
         report["registries"][0] = self.registry("r:fixed", ["a:2", "a:1"])
         self.assertEqual(self.run_it(report)["registries"]["different"][0]["registry"], "r:fixed")
-        report["registries"][0] = self.report["registries"][0]
-        report["registries"][1] = self.registry("r:moved", ["b:x", "b:z"])
-        self.assertFalse(self.run_it(report)["equal"])
+        report = copy.deepcopy(self.report)
         del report["registries"][1]
         self.assertFalse(self.run_it(report)["equal"])
+
+    def test_only_keys_real_launches_move_may_be_in_a_new_order(self):
+        report, keys = self.moved("b:z b:y b:x b:last")
+        result = self.run_it(report, keys=keys)
+        self.assertTrue(result["equal"], result)
+        self.assertEqual(result["registries"]["same_keys_in_an_order_real_launches_vary"], {"r:moved": 3})
+        self.assertFalse(self.run_it(report)["equal"], "nothing shows the order")
+        for order, written in (
+            ("b:z b:last b:y b:x", None),  # a key every real launch keeps in place
+            ("b:z b:y b:other b:last", None),  # another key
+            ("b:z b:y b:x b:last", "b:y b:x b:z b:last"),  # a key file of another launch
+        ):
+            with self.subTest(order):
+                report, keys = self.moved(order, written)
+                self.assertFalse(self.run_it(report, keys=keys)["equal"])
 
     def test_a_file_may_differ_only_in_a_way_real_launches_do(self):
         for name, text in (
