@@ -12,13 +12,17 @@
 //!
 //! **What the façade does:**
 //!
-//! - **The fact** is [`crate::runtime::events::EventContext::break_block_tags`]: every block tag the live
-//!   server binds as this break starts, each with whether it holds the block
-//!   (`mod/src/server_facts.rs`). It is read for each break and kept for none, so a reload is seen
-//!   at the next one.
-//! - **A tag the server does not bind refuses** (counted). Vanilla would answer false, but here the
-//!   tag may be missing because a jar's data is not served, which is no proof that the block is
-//!   outside it. A tag that is bound and empty answers false.
+//! - **The read is counted.** The game server's tags are not the ones Fabric binds: its `c:` tags
+//!   are NeoForge's, mods' additions to vanilla tags and Fabric's tag aliases are not in them, and
+//!   code that changes how tags load is not run there. So the game reads none of them, and the
+//!   façade answers only a firing whose tags are proven to be Fabric's
+//!   ([`crate::runtime::events::EventContext::tags_proven`]), which no embedder can show yet.
+//! - **The fact** of such a firing is [`crate::runtime::events::EventContext::break_block_tags`]: every
+//!   block tag bound as this break starts, each with whether it holds the block. It is read for
+//!   each break and kept for none, so a reload is seen at the next one.
+//! - **A tag that is not listed refuses** (counted). Vanilla would answer false, but a tag missing
+//!   from the fact is no proof that the block is outside it. A tag that is bound and empty answers
+//!   false.
 //! - **The receiver** is the state this firing hands its listeners. Every other state refuses, and
 //!   so does this one in any other event, outside a firing, and after a call that may have changed
 //!   the world or its data and had no answer ([`StdHost::note_unanswered_world_call`]).
@@ -133,7 +137,7 @@ impl StdHost {
             return None;
         }
         let (registry, tag) = crate::runtime::recipe_models::tag_key_parts(tag)?;
-        if registry != "minecraft:block" {
+        if registry != "minecraft:block" || !firing.context.tags_proven {
             return None;
         }
         let held = *firing.context.break_block_tags.as_ref()?.get(&tag)?;
@@ -185,6 +189,8 @@ mod tests {
             pos: Some([1, 64, -3]),
             block: Some(state.block.clone()),
             break_snapshot: Some(state),
+            // As an embedder that had proven them would say, so that what else refuses is seen.
+            tags_proven: true,
             break_block_tags: tags.map(|tags| {
                 Arc::new(
                     tags.iter()
@@ -254,6 +260,21 @@ mod tests {
         }
         assert!(!is_read(&method("demo/State", IN_TAG)));
         assert!(!is_read(&method(STATE, ("is", "(Ljava/lang/Object;)Z"))));
+    }
+
+    /// The facts a game server's own tags give, which are not Fabric's: nothing is answered,
+    /// neither a member nor an outsider, through any class of the call.
+    #[test]
+    fn tags_not_proven_fabrics_are_counted() {
+        for held in [false, true] {
+            let mut host = strict();
+            let mut broken = breaking(LOG, &[(PREVENT, held)]);
+            broken.context.tags_proven = false;
+            let (_, state) = enter(&mut host, &mut broken);
+            for owner in [STATE, BASE, TYPED] {
+                assert_eq!(ask_as(&mut host, owner, &state, tag(PREVENT)), None);
+            }
+        }
     }
 
     #[test]

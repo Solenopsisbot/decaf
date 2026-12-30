@@ -1900,10 +1900,10 @@ pub struct EventContext {
     /// `facade_held.rs`). `None` makes
     /// those reads refuse.
     pub held: Option<HeldItems>,
-    /// Every item tag the live server binds as a `UseBlock` starts, and whether it holds the item
-    /// in the clicked hand of `held`. `None`, and a tag that is not listed, refuse the read
-    /// (counted): neither says that the item is outside the tag. Nothing here is about the other
-    /// hand.
+    /// Every item tag bound as a `UseBlock` starts, and whether it holds the item in the clicked
+    /// hand of `held`. `None`, and a tag that is not listed, refuse the read (counted): neither
+    /// says that the item is outside the tag. Nothing here is about the other hand. An answer
+    /// only under [`Self::tags_proven`].
     pub clicked_item_tags: Option<Arc<BTreeMap<String, bool>>>,
     /// A clone's old player, for `PlayerEvent.Clone#getOriginal` and `COPY_FROM`'s `oldPlayer`.
     /// `None` refuses `getOriginal` (counted).
@@ -1944,10 +1944,18 @@ pub struct EventContext {
     /// `Entity.entityTags()` of the current body (`facade_tags.rs`). An empty set was read;
     /// `None` refuses the read (counted).
     pub break_tags: Option<std::collections::BTreeSet<String>>,
-    /// Every block tag the live server binds as a `BlockBreakBefore` starts, and whether it holds
-    /// `block` (`facade_block_tags.rs`). `None`, and a tag that is not listed, refuse the read
-    /// (counted): neither says that the block is outside the tag.
+    /// Every block tag bound as a `BlockBreakBefore` starts, and whether it holds `block`
+    /// (`facade_block_tags.rs`). `None`, and a tag that is not listed, refuse the read (counted):
+    /// neither says that the block is outside the tag. An answer only under [`Self::tags_proven`].
     pub break_block_tags: Option<Arc<BTreeMap<String, bool>>>,
+    /// Whether the tag facts of this firing ([`Self::clicked_item_tags`],
+    /// [`Self::break_block_tags`], [`BreakHand::tags`] and [`BreakHand::cuts_oak_log`]) are what
+    /// Fabric binds in this launch. That takes the contents Fabric's rules build from vanilla
+    /// data, every mod jar and nested jar, tag aliases, the world's data packs and load-time
+    /// code, and a game server shown to hold exactly those. No embedder can show it: the game
+    /// server's tags are its own (NeoForge's `c:` tags, no mod's additions, no aliases). So none
+    /// sets this, and every read of those facts is counted.
+    pub tags_proven: bool,
     /// What the breaking player's main hand holds (`facade_break_hand.rs`), apart from `held`:
     /// only a listener the embedder admits reads it ([`StdHost::admit_break_hand`]). `None`
     /// refuses the read (counted), whether the slot was empty or not read.

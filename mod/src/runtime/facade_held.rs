@@ -17,8 +17,11 @@
 //!   keeps never answers from a later click's hand. It answers what
 //!   [`crate::runtime::facade_world::stack_member`] does: whether it is empty, its count, its item and its
 //!   text. Its components are not carried, so every read of them, and every write, refuses.
-//!   The nonempty clicked stack also answers `is(TagKey)` from the server's bound item tags
-//!   at that click. An unbound tag may simply be missing from the installed data and refuses.
+//! - **`is(TagKey)` is counted.** The game server's tags are not the ones Fabric binds (its `c:`
+//!   tags are NeoForge's, and mods' additions and Fabric's tag aliases are not in them), so the
+//!   game reads none. The nonempty clicked stack answers only from facts proven to be Fabric's
+//!   ([`crate::runtime::events::EventContext::tags_proven`]), which no embedder can show yet. A tag not in
+//!   such facts may simply be missing from them and refuses.
 //! - **A write the game never saw.** Once the running listener has made a call that may have
 //!   changed a hand and got no real answer, or anything of its own was refused, neither the hands
 //!   nor their stacks answer until the next listener ([`StdHost::note_unanswered_world_call`]).
@@ -279,7 +282,7 @@ impl StdHost {
             return None;
         }
         let (registry, tag) = crate::runtime::recipe_models::tag_key_parts(key)?;
-        if registry != "minecraft:item" {
+        if registry != "minecraft:item" || !firing.context.tags_proven {
             return None;
         }
         let member = *firing.context.clicked_item_tags.as_ref()?.get(&tag)?;
@@ -561,6 +564,8 @@ mod tests {
         firing.context.off_hand = Some(off);
         firing.context.clicked_item_tags =
             Some(Arc::new([("minecraft:axes".into(), member)].into()));
+        // As an embedder that had proven them would say, so that what else refuses is seen.
+        firing.context.tags_proven = true;
         firing
     }
 
@@ -595,6 +600,21 @@ mod tests {
             let new = hand(&mut host, "2.1", clicked).unwrap();
             assert_eq!(member(&mut host, &new, axes()), Some(Value::Int(1)));
             assert_eq!(member(&mut host, &old, axes()), None);
+        }
+    }
+
+    /// The facts a game server's own tags give, which are not Fabric's: the clicked stack of
+    /// either hand is counted whether they list it in the tag or not.
+    #[test]
+    fn tags_not_proven_fabrics_are_counted() {
+        for (off, clicked) in [(false, MAIN), (true, OFF)] {
+            for listed in [false, true] {
+                let mut firing = tagged_click(off, listed);
+                firing.context.tags_proven = false;
+                let mut host = host_with(firing);
+                let read = hand(&mut host, "2.1", clicked).unwrap();
+                assert_eq!(member(&mut host, &read, axes()), None);
+            }
         }
     }
 

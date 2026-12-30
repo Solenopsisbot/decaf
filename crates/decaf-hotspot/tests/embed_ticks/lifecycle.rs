@@ -775,6 +775,12 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
             )])))
         };
         let unbound = Some(Arc::new(std::collections::BTreeMap::new()));
+        // A game server's own tags, which are not Fabric's. The second name only tells this row
+        // apart from the others below.
+        let unproven = Some(Arc::new(std::collections::BTreeMap::from([
+            ("tick-w:tools".to_owned(), true),
+            ("tick-w:server".to_owned(), true),
+        ])));
         // Java keeps the first stack. On a later click the same item could be
         // held in that very stack or a new one. Require the identity refusal
         // independently of GC. Use different items to reach the same Java tag
@@ -809,6 +815,16 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
                 2,
                 Some("#is("),
             ),
+            // Tags that are not proven to be Fabric's are no answer, though they list one.
+            (
+                false,
+                with_item("minecraft:potato"),
+                unproven.clone(),
+                3,
+                8,
+                2,
+                Some("#is("),
+            ),
             // An empty hand cannot prove identity with ItemStack.EMPTY.
             (true, Some(hands), None, 3, 8, 2, Some("no shim class")),
             (false, None, None, 3, 8, 2, Some("getItemInHand")),
@@ -823,6 +839,8 @@ fn run(inputs: &Inputs, jar: &Path, case: &str) {
                     face: Some([0, 1, 0]),
                     off_hand: Some(off),
                     held,
+                    // As an embedder that had proven them would give them, but for the one row.
+                    tags_proven: clicked_item_tags != unproven,
                     clicked_item_tags,
                     ..Default::default()
                 },

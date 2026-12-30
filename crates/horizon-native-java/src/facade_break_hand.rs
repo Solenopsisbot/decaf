@@ -24,9 +24,12 @@
 //!   answers. A part of it the game did not give refuses alone.
 //! - **One stack per break**, `game/stack/<uuid>/click/<n>/main`, with the identity rules of
 //!   `facade_held.rs`: the same object within the break, unknown against another break's.
-//! - **What it answers.** The four reads above, `isEmpty`, `getCount`, `getItem` and `toString`.
-//!   Tags are the live server's. The tool is judged against the default oak log state alone, and
-//!   only for a vanilla item, since a mod's `Item` may override the method.
+//! - **What it answers.** `isEmpty`, `getCount`, `getItem`, `toString` and the damage reads.
+//! - **`is(TagKey)` and `isCorrectToolForDrops` are counted.** Both are decided by tags, and the
+//!   game server's tags are not the ones Fabric binds, so the game reads neither fact. They answer
+//!   only from facts proven to be Fabric's ([`crate::events::EventContext::tags_proven`]), which
+//!   no embedder can show yet. Such a tool is judged against the default oak log state alone,
+//!   and only for a vanilla item, since a mod's `Item` may override the method.
 //! - **When it refuses** (counted): the off hand, another player, life, login or event, every
 //!   other call, and everything after a call that may have changed the hand and had no answer
 //!   ([`StdHost::note_unanswered_world_call`]).
@@ -45,10 +48,12 @@ use std::collections::BTreeSet;
 pub struct BreakHand {
     /// Never empty: a slot that gave no stack proves nothing.
     pub stack: FacadeStack,
-    /// Every item tag the server binds to the item now (`minecraft:axes`). `None`: not read.
+    /// Every item tag bound to the item now (`minecraft:axes`). `None`: not read. An answer
+    /// only under [`crate::events::EventContext::tags_proven`].
     pub tags: Option<BTreeSet<String>>,
     pub durability: Durability,
-    /// `ItemStack.isCorrectToolForDrops` of the default oak log state. `None`: not read.
+    /// `ItemStack.isCorrectToolForDrops` of the default oak log state, which the tool's rules
+    /// decide by block tags. `None`: not read. Answered as `tags` is.
     pub cuts_oak_log: Option<bool>,
 }
 
@@ -239,6 +244,10 @@ impl StdHost {
     }
 
     fn break_stack_answer(&self, hand: &BreakHand, r: &MethodRef, args: &[Value]) -> Option<Value> {
+        // The tag facts answer only when they are Fabric's (module docs).
+        let proven = self
+            .admitted_break()
+            .is_some_and(|firing| firing.context.tags_proven);
         let kept = |reads: &[Method]| {
             reads.iter().all(|(owner, name, descriptor)| {
                 self.game_method_untouched(owner, name, descriptor, &|_| false)
@@ -249,14 +258,15 @@ impl StdHost {
             [tag] if call == IN_TAG => {
                 let (registry, tag) = crate::recipe_models::tag_key_parts(tag)?;
                 let tags = hand.tags.as_ref()?;
-                (registry == ITEM_REGISTRY && kept(TAG_READS)).then(|| boolean(tags.contains(&tag)))
+                (registry == ITEM_REGISTRY && proven && kept(TAG_READS))
+                    .then(|| boolean(tags.contains(&tag)))
             }
             [state] if call == CORRECT => {
                 let oak =
                     crate::game_object::text(state)?.strip_prefix(DEFAULT_BLOCK_STATE)? == OAK_LOG;
                 let vanilla = hand.stack.item.starts_with("minecraft:");
                 let correct = hand.cuts_oak_log?;
-                (oak && vanilla && kept(COMPONENT_READS) && kept(TOOL_READS))
+                (oak && vanilla && proven && kept(COMPONENT_READS) && kept(TOOL_READS))
                     .then(|| boolean(correct))
             }
             [] if [DAMAGEABLE, MAX_DAMAGE, DAMAGE].contains(&call) => {
@@ -356,7 +366,10 @@ mod tests {
     }
 
     fn breaking(hand: BreakHand) -> EventFiring {
-        firing(GameEvent::BlockBreakBefore, Some(hand))
+        let mut firing = firing(GameEvent::BlockBreakBefore, Some(hand));
+        // As an embedder that had proven the tags would say, so that what else refuses is seen.
+        firing.context.tags_proven = true;
+        firing
     }
 
     fn admitted(firing: EventFiring) -> StdHost {
@@ -536,6 +549,46 @@ mod tests {
         }
         let mut host = admitted(breaking(axe()));
         assert_eq!(ask(&mut host, &player("2.1"), PLAYER, OFF, &[]), None);
+    }
+
+    /// The tags a game server's own facts hold are not Fabric's, so neither the tag nor the tool
+    /// answers from them, whether they would say yes or no. The rest of the stack does.
+    #[test]
+    fn tags_not_proven_fabrics_are_counted() {
+        for (held, listed) in [
+            (axe(), true),
+            (
+                holding(
+                    "minecraft:iron_pickaxe",
+                    &["minecraft:pickaxes"],
+                    Durability::None,
+                    false,
+                ),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                held.tags.as_ref().unwrap().contains("minecraft:axes"),
+                listed
+            );
+            for call in [IN_TAG, CORRECT] {
+                let mut unproven = breaking(held.clone());
+                unproven.context.tags_proven = false;
+                let mut host = admitted(unproven);
+                let stack = hand(&mut host).unwrap();
+                let args = if call == IN_TAG {
+                    vec![axes()]
+                } else {
+                    vec![default_state(&mut host, "OAK_LOG")]
+                };
+                assert_eq!(on(&mut host, &stack, call, &args), None, "{call:?}");
+            }
+            let mut unproven = breaking(held);
+            unproven.context.tags_proven = false;
+            let mut host = admitted(unproven);
+            let stack = hand(&mut host).unwrap();
+            assert_eq!(on(&mut host, &stack, COUNT, &[]), Some(1));
+        }
     }
 
     /// Each part the game left out refuses, and none reads as false or zero.

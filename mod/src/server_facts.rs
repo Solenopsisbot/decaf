@@ -21,8 +21,12 @@
 //!   other hand from `LivingRef::with_hand_item`, and `PlayerRef::is_creative`.
 //!   A block click's two hands come from the player's inventory instead ([`clicked_hands`],
 //!   `runtime/facade_held.rs`), and so does an attack's main hand ([`attacking_hand`]).
-//! - **Clicked item's tags.** Every item tag the server binds as a block click starts, and whether
-//!   `Tags::item_tags` lists it for the item in the clicked hand ([`clicked_item_tags`]).
+//! - **No tags of the game's items or blocks.** Sunrise's are not the tags Fabric binds (its
+//!   `c:` tags are NeoForge's, and mods' additions to vanilla tags and Fabric's tag aliases are
+//!   not in them), so none is read, and neither is the tool check they decide. A listener's
+//!   `is(TagKey)` and `isCorrectToolForDrops` are counted (`runtime/facade_block_tags.rs`,
+//!   `runtime/facade_held.rs`, `runtime/facade_break_hand.rs`;
+//!   `EventContext::tags_proven`).
 //! - **Abilities.** `PlayerRef::abilities` of every online player (Sunrise's `player_abilities`,
 //!   the server player's own `Abilities`), read at each firing that has a server host, for
 //!   `Player.getAbilities()` (`runtime/facade_abilities.rs`).
@@ -30,12 +34,8 @@
 //!   `isCreative()` in a `BEFORE` listener ([`player_creative`], `runtime/facade_break_mode.rs`).
 //! - **Breaking player's tags.** `EntityRef::tags` of the same player's current body, for
 //!   `entityTags()` ([`player_tags`], `runtime/facade_tags.rs`).
-//! - **Broken block's tags.** Every block tag the server binds as the break starts, and whether
-//!   `Tags::block_in_tag` finds the block in it, for `BlockState.is(TagKey)`
-//!   ([`broken_block_tags`], `runtime/facade_block_tags.rs`).
-//! - **Breaking player's main hand.** The same player's selected hotbar slot, with the item's live
-//!   tags, its durability and whether it is the right tool for an oak log ([`breaking_hand`],
-//!   `runtime/facade_break_hand.rs`).
+//! - **Breaking player's main hand.** The same player's selected hotbar slot, with its durability
+//!   ([`breaking_hand`], `runtime/facade_break_hand.rs`).
 //! - **Interaction ranges.** The clicking player's own `block_interaction_range` and
 //!   `entity_interaction_range`, value and base ([`interaction_ranges`],
 //!   `runtime/facade_attributes.rs`).
@@ -68,10 +68,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mod_api::{
-    BlockKey, BlockMetadata, Hand, Host, HostBlockStates, ItemKey, ItemStack, PlayerRef,
-    ScoreHolder, ServerHost, Tag, Tags,
-};
+use mod_api::{Hand, Host, ItemKey, ItemStack, PlayerRef, ScoreHolder, ServerHost, Tag};
 
 use crate::runtime::events::{
     BreakHand, Durability, FacadeAbilities, FacadeFrame, FacadeRange, FacadeStack, FacadeTeam,
@@ -680,57 +677,6 @@ pub(crate) fn clicked_hands(
     .flatten()
 }
 
-/// Every item tag the live server binds as a block click starts, and whether it holds the item in
-/// the `clicked` hand. `held` is what [`clicked_hands`] answered for the same click: it has checked
-/// `stack` against the live inventory, so the item is taken from `stack` and no slot is read again.
-///
-/// `None`, which refuses the tag reads alone: a click whose hands were refused, an empty clicked
-/// hand, or a host that does not give the tags' names or the item's own. It is read again at each
-/// click, so no answer outlives a data reload. Best-effort, as in [`player_abilities`].
-pub(crate) fn clicked_item_tags(
-    host: &dyn ServerHost,
-    held: Option<&HeldItems>,
-    clicked: Hand,
-    stack: Option<&ItemStack>,
-) -> Option<Arc<BTreeMap<String, bool>>> {
-    static TAGS: AtomicBool = AtomicBool::new(false);
-    clicked_stack(held, clicked)?;
-    let item = stack?.item();
-    read_or_warn("Tags::item_tags", &TAGS, || {
-        let tags = host.tags();
-        bound_item_tags(tags.item_tag_names(), tags.item_tags(item))
-    })
-    .flatten()
-    .map(Arc::new)
-}
-
-/// What the `clicked` hand of `held` has, never the other hand's stack. `None` for an empty hand
-/// and for a click whose hands were refused.
-fn clicked_stack(held: Option<&HeldItems>, clicked: Hand) -> Option<&FacadeStack> {
-    let held = held?;
-    match clicked {
-        Hand::Main => held.main_hand.as_ref(),
-        _ => held.off_hand.as_ref(),
-    }
-}
-
-/// [`clicked_item_tags`] of the `bound` tags and those `holding` the item. Only a bound tag is
-/// listed: the façade must tell one the item is outside from one that is not bound.
-fn bound_item_tags(
-    bound: Option<Vec<mod_api::Identifier>>,
-    holding: Option<Vec<mod_api::Identifier>>,
-) -> Option<BTreeMap<String, bool>> {
-    let mut rows: BTreeMap<_, _> = bound?
-        .into_iter()
-        .map(|name| (name.to_string(), false))
-        .collect();
-    for name in holding? {
-        // A tag missing from the list of bound names contradicts the membership read.
-        *rows.get_mut(&name.to_string())? = true;
-    }
-    Some(rows)
-}
-
 /// The main hand of the player `uuid` as their attack starts: the selected hotbar slot of their live
 /// inventory. The hook names no stack to check it against, so a slot that gives none, empty or
 /// unreadable, is `None`, which refuses the read. So does an item the host cannot name. The off hand
@@ -764,9 +710,7 @@ pub(crate) fn attacking_hand(host: &dyn ServerHost, uuid: u128) -> Option<HeldIt
 /// out and refuses alone. Best-effort, as in [`player_abilities`].
 pub(crate) fn breaking_hand(host: &dyn ServerHost, uuid: u128) -> Option<BreakHand> {
     static HAND: AtomicBool = AtomicBool::new(false);
-    static TAGS: AtomicBool = AtomicBool::new(false);
     static DURABILITY: AtomicBool = AtomicBool::new(false);
-    static TOOL: AtomicBool = AtomicBool::new(false);
     let (held, stack) = read_or_warn("PlayerRef::with_inventory", &HAND, || {
         let player = host.player(uuid)?;
         let selected = u32::try_from(player.selected_slot(host)?).ok()?;
@@ -780,28 +724,16 @@ pub(crate) fn breaking_hand(host: &dyn ServerHost, uuid: u128) -> Option<BreakHa
         Some((held, stack))
     })
     .flatten()?;
-    let tags = read_or_warn("Tags::item_tags", &TAGS, || {
-        let tags = host.tags().item_tags(held.item())?;
-        Some(tags.iter().map(ToString::to_string).collect())
-    })
-    .flatten();
     let durability = read_or_warn("ItemsHost::item_default_component", &DURABILITY, || {
         durability(host, &held)
     })
     .unwrap_or_default();
-    let cuts_oak_log = read_or_warn("BlockStates::is_correct_tool_for_drops", &TOOL, || {
-        let states = host.block_states();
-        let oak = states
-            .default_state(states.key("minecraft:oak_log")?)
-            .ok()?;
-        states.is_correct_tool_for_drops(&held, oak)
-    })
-    .flatten();
     Some(BreakHand {
         stack,
-        tags,
+        // Sunrise's tags, which also decide the tool, are not Fabric's (module docs).
+        tags: None,
         durability,
-        cuts_oak_log,
+        cuts_oak_log: None,
     })
 }
 
@@ -865,35 +797,6 @@ pub(crate) fn player_tags(host: &dyn ServerHost, uuid: u128) -> Option<BTreeSet<
             .collect()
     })
     .flatten()
-}
-
-/// Every block tag the live server binds as a break of `block` starts, and whether it holds the
-/// block. `None`, which refuses every read (counted), when the host does not give the tags' names
-/// or one of the answers. It is read again at each break, so no answer outlives a data reload.
-/// Best-effort, as in [`player_abilities`].
-pub(crate) fn broken_block_tags(
-    host: &dyn ServerHost,
-    block: BlockKey,
-) -> Option<Arc<BTreeMap<String, bool>>> {
-    static TAGS: AtomicBool = AtomicBool::new(false);
-    read_or_warn("Tags::block_in_tag", &TAGS, || {
-        bound_block_tags(host.tags(), block)
-    })
-    .flatten()
-    .map(Arc::new)
-}
-
-/// [`broken_block_tags`] of one tag service. `Tags::block_in_tag` says false for a tag that is not
-/// bound, so only the bound names are asked: the façade must tell those two apart.
-fn bound_block_tags(tags: &dyn Tags, block: BlockKey) -> Option<BTreeMap<String, bool>> {
-    let registry = mod_api::Identifier::parse("minecraft:block").ok()?;
-    tags.registry_tag_names(&registry)?
-        .iter()
-        .map(|name| {
-            let held = tags.block_in_tag(block, tags.key(name)?.typed())?;
-            Some((name.to_string(), held))
-        })
-        .collect()
 }
 
 /// `Player.isCreative()` of the player `uuid` as a block break starts, from the server player's own
@@ -1043,135 +946,6 @@ fn range_fact(value: Option<f64>, base: Option<f64>) -> Option<FacadeRange> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-
-    /// A server that binds `bound`, and answers no other tag's membership but with a false.
-    struct BlockTagService {
-        fake: mod_api::testing::FakeHost,
-        bound: Option<Vec<&'static str>>,
-        holding: Vec<&'static str>,
-        unmapped: Option<&'static str>,
-    }
-
-    impl Tags for BlockTagService {
-        fn key(&self, id: &mod_api::Identifier) -> Option<mod_api::TagKey> {
-            Tags::key(&self.fake.registries, id)
-        }
-        fn registry_tag_names(
-            &self,
-            registry: &mod_api::Identifier,
-        ) -> Option<Vec<mod_api::Identifier>> {
-            assert_eq!(registry.to_string(), "minecraft:block");
-            let id = |name: &&str| mod_api::Identifier::parse(name).unwrap();
-            Some(self.bound.as_ref()?.iter().map(id).collect())
-        }
-        fn block_in_tag(&self, _: BlockKey, tag: mod_api::TagKey<BlockKey>) -> Option<bool> {
-            let is = |id: &str| {
-                let id = mod_api::Identifier::parse(id).unwrap();
-                self.key(&id).unwrap() == tag.untyped()
-            };
-            if self.unmapped.is_some_and(is) {
-                return None;
-            }
-            Some(self.holding.iter().any(|id| is(id)))
-        }
-    }
-
-    /// A bound tag is told whether it holds the block or not, an unbound one is left out, and one
-    /// answer the host does not have leaves nothing to read.
-    #[test]
-    fn a_broken_blocks_tags_are_the_bound_ones_as_they_stand() {
-        const PREVENT: &str = "lootr:prevent_break";
-        const ENABLE: &str = "lootr:enable_break";
-        let block = mod_api::__private::parts_installation::block_key(0);
-        let mut tags = BlockTagService {
-            fake: mod_api::testing::FakeHost::new(),
-            bound: Some(vec![PREVENT, ENABLE]),
-            holding: vec![PREVENT],
-            unmapped: None,
-        };
-        let read = |tags: &BlockTagService| bound_block_tags(tags, block);
-        let expected = |rows: &[(&str, bool)]| {
-            let rows = rows.iter().map(|(tag, held)| ((*tag).to_owned(), *held));
-            Some(rows.collect::<BTreeMap<_, _>>())
-        };
-        assert_eq!(read(&tags), expected(&[(PREVENT, true), (ENABLE, false)]));
-
-        // After a reload that empties the one and drops the other.
-        tags.holding.clear();
-        tags.bound = Some(vec![PREVENT]);
-        assert_eq!(read(&tags), expected(&[(PREVENT, false)]));
-
-        tags.unmapped = Some(PREVENT);
-        assert_eq!(read(&tags), None);
-        tags.unmapped = None;
-        tags.bound = None;
-        assert_eq!(read(&tags), None);
-    }
-
-    fn tag_names(names: &[&str]) -> Option<Vec<mod_api::Identifier>> {
-        let id = |name: &&str| mod_api::Identifier::parse(name).unwrap();
-        Some(names.iter().map(id).collect())
-    }
-
-    /// Each click's rows are the tags bound then: a reload that moves the item or drops a tag shows
-    /// at the next one, and an unbound tag is left out, not false.
-    #[test]
-    fn a_clicked_items_tags_are_the_bound_ones_as_they_stand() {
-        const FIRST: &str = "example:first";
-        const SECOND: &str = "example:second";
-        let expected = |rows: &[(&str, bool)]| {
-            let rows = rows.iter().map(|(tag, held)| ((*tag).to_owned(), *held));
-            Some(rows.collect::<BTreeMap<_, _>>())
-        };
-        let read = |bound: &[&str], holding: &[&str]| {
-            bound_item_tags(tag_names(bound), tag_names(holding))
-        };
-        assert_eq!(
-            read(&[FIRST, SECOND], &[FIRST]),
-            expected(&[(FIRST, true), (SECOND, false)])
-        );
-        assert_eq!(
-            read(&[FIRST, SECOND], &[SECOND]),
-            expected(&[(FIRST, false), (SECOND, true)])
-        );
-        assert_eq!(read(&[FIRST], &[]), expected(&[(FIRST, false)]));
-        // Read, and nothing is bound: a map with no rows, which is not an unread one.
-        assert_eq!(read(&[], &[]), expected(&[]));
-    }
-
-    /// Either list missing leaves nothing to read, never a map of false answers.
-    #[test]
-    fn a_clicked_items_tags_need_both_of_the_hosts_lists() {
-        let some = || tag_names(&["example:first"]);
-        assert_eq!(bound_item_tags(None, some()), None);
-        assert_eq!(bound_item_tags(some(), None), None);
-        assert_eq!(bound_item_tags(None, None), None);
-        assert_eq!(bound_item_tags(tag_names(&[]), some()), None);
-    }
-
-    /// Only the clicked hand's stack lets its tags be read: an empty one is not answered from the
-    /// other hand, and a click whose stack the hand no longer holds has no hands (`clicked_hands`).
-    #[test]
-    fn only_a_validated_clicked_stack_has_tags_to_read() {
-        let stack = FacadeStack {
-            item: "minecraft:stick".to_owned(),
-            count: 1,
-        };
-        let main = HeldItems {
-            main_hand: Some(stack.clone()),
-            ..HeldItems::default()
-        };
-        let off = HeldItems {
-            off_hand: Some(stack.clone()),
-            ..HeldItems::default()
-        };
-        assert_eq!(clicked_stack(Some(&main), Hand::Main), Some(&stack));
-        assert_eq!(clicked_stack(Some(&main), Hand::Off), None);
-        assert_eq!(clicked_stack(Some(&off), Hand::Off), Some(&stack));
-        assert_eq!(clicked_stack(Some(&off), Hand::Main), None);
-        assert_eq!(clicked_stack(None, Hand::Main), None);
-        assert_eq!(clicked_stack(None, Hand::Off), None);
-    }
 
     /// A mod's own frame, or another hanging entity, has no facts to read.
     #[test]
