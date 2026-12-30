@@ -15501,24 +15501,38 @@ fn the_real_graph_mixins_are_proven_until_another_jar_interferes() {
             with("class.jar", json!({}), vec![(TABLE, changed)]),
             "is another version",
         ),
-        (
-            "a library class the pinned code uses",
-            with(
-                "library.jar",
-                json!({}),
-                vec![(
-                    "com/google/common/collect/ImmutableMap.class",
-                    neutral.clone(),
-                )],
-            ),
-            "a mod supplies its own copy of a library class",
-        ),
     ];
     for (what, beside, why) in &cases {
         let (proven, lines) = gate(&[beside, &ferrite, &modernfix]);
         assert!(proven < alone, "{what}: {lines}");
         assert!(lines.contains(why), "{what}: {lines}");
     }
+    // A mod supplying its own copy of a non-logging library class (Guava) that sits on Decaf's
+    // parent class path: real Fabric's Knot adds Guava after mods (`unlockClassPath`), so real
+    // Fabric defines the mod's copy while Decaf's parent-first loader would define Guava's.
+    // `refuse_shadowed_mods` refuses the launch at resolve instead of running with the wrong class.
+    let library = with(
+        "library.jar",
+        json!({}),
+        vec![(
+            "com/google/common/collect/ImmutableMap.class",
+            neutral.clone(),
+        )],
+    );
+    let (refused, _, _) = rt.launch_output(
+        &cwd,
+        &[&library, &ferrite, &modernfix, &idle],
+        "idle",
+        &extra,
+    );
+    assert_eq!(refused["verdict"], "refused", "{refused}");
+    assert_eq!(refused["stage"], "resolve", "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("both hold com/google/common/collect/ImmutableMap")),
+        "{refused}"
+    );
     // A jar a manifest's `Class-Path` adds, which no list of the launch's jars has.
     let hidden = with("hidden.jar", json!({}), vec![]);
     let names_it = with(
@@ -15658,14 +15672,24 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
         ] {
             run(&mods, &extra, counted, false);
         }
-        // Same mod bytes. A different parent-first definition makes the
-        // proof ambiguous. Check both directions and reuse each settled row.
+        // Same mod bytes. Putting a conflicting copy of a mod-held `net/fabricmc/fabric/*` class
+        // (not a Fabric API stand-in) on the parent class path is refused at resolve: real Fabric's
+        // Knot searches mods before parent jars, whereas Decaf delegates `net.fabricmc.fabric.*`
+        // parent-first. The refusal must leave the warm cache entry for `&extra` intact.
         let changed = [extra[0].clone(), earlier];
-        for parent in [&extra[..], &changed[..], &extra[..]] {
-            for hit in [false, true] {
-                run(&[jar], parent, parent.len() == 2, hit);
-            }
+        for hit in [false, true] {
+            run(&[jar], &extra, false, hit);
         }
+        let (refused, _, _) = rt.launch_output(&cwd, &[jar], "main", &changed);
+        assert_eq!(refused["verdict"], "refused", "{refused}");
+        assert_eq!(refused["stage"], "resolve", "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(&format!("both hold {name}"))),
+            "{refused}"
+        );
+        run(&[jar], &extra, false, true);
     }
     // A parent-only ancestor is usable if the JVM can prove it safe.
     // This exercises P -> P with different bytes as well as absence.
@@ -15695,6 +15719,31 @@ fn block_initialization_follows_the_loaders_mixin_and_interface_winners() {
             // expected cache miss proves we followed the soft edge.
             run(&[&soft], parent, true, hit);
         }
+    }
+    // A Fabric API stand-in (`facts.txt`) is permitted by `refuse_shadowed_mods`, so a mod
+    // carrying its own (different, `<clinit>`-free) copy of one still exercises `Service.supplied`'s
+    // `"a mod supplies its own copy of a library class"` ambiguity check on a non-refused launch.
+    const SHIM_IFACE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentTarget";
+    rt.compile_with(
+        &[
+            (
+                "net/fabricmc/fabric/mixin/Probe.java",
+                r#"package net.fabricmc.fabric.mixin;
+                @org.spongepowered.asm.mixin.Mixin(net.minecraft.world.level.block.Block.class)
+                public abstract class Probe implements net.fabricmc.fabric.api.attachment.v1.AttachmentTarget {}"#,
+            ),
+            (
+                "net/fabricmc/fabric/api/attachment/v1/AttachmentTarget.java",
+                "package net.fabricmc.fabric.api.attachment.v1; public interface AttachmentTarget { int MARKER = 1; }",
+            ),
+        ],
+        &extra,
+    );
+    let shim_mod = child("shim-iface.jar", rt.class(PROBE).1);
+    let shim_copy = copy("mod_shim", SHIM_IFACE, &rt.class(SHIM_IFACE).1, false);
+    for hit in [false, true] {
+        run(&[&shim_mod], &extra, false, hit);
+        run(&[&shim_mod, &shim_copy], &extra, true, hit);
     }
 }
 
@@ -21921,6 +21970,76 @@ public class Main {
             .collect();
         assert_eq!(returned, expected, "{report}");
     }
+}
+
+/// B2 & NB4 without shims (runs in the sandbox): a class miss through a parent library's class
+/// loader for a name that only MAY exist (`Declared.MAYBE`) is counted once, a mod loader miss is
+/// still counted once (not double-counted), and `ServiceLoader.load` on an unproven launch counts.
+#[test]
+fn non_mod_loader_class_miss_counts_once_without_double_counting_mod_loader() {
+    let work = work("non-mod-class-miss");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[
+        (
+            "demo/LocalSvc.java",
+            "package demo; public interface LocalSvc {}",
+        ),
+        (
+            "demo/Main.java",
+            r#"package demo;
+public class Main {
+    public static void libMiss() {
+        try {
+            org.spongepowered.asm.mixin.Mixins.class.getClassLoader().loadClass("oshi.SystemInfo");
+            throw new AssertionError("unexpected oshi.SystemInfo");
+        } catch (ClassNotFoundException expected) {}
+    }
+    public static void modMiss() {
+        try {
+            Class.forName("oshi.SystemInfo");
+            throw new AssertionError("unexpected oshi.SystemInfo");
+        } catch (ClassNotFoundException expected) {}
+    }
+    public static void serviceUnproven() {
+        java.util.ServiceLoader.load(LocalSvc.class);
+    }
+}"#,
+        ),
+    ]);
+    let jar = rt.jar(
+        "probe.jar",
+        json!({"schemaVersion":1,"id":"probe","version":"1",
+        "entrypoints":{
+            "lib":["demo.Main::libMiss"],
+            "mod":["demo.Main::modMiss"],
+            "svc":["demo.Main::serviceUnproven"]
+        }}),
+        &["demo/Main", "demo/LocalSvc"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    for stage in ["lib", "mod"] {
+        let (report, _, _) = rt.run_output(&rt.work, &[&jar], stage, &parent, "", &[]);
+        assert_eq!(report["failed"], json!([]), "{stage}: {report}");
+        assert_eq!(
+            report["unknown_host_calls"],
+            json!([["oshi/SystemInfo#<load>()V", 1]]),
+            "{stage}: {report}"
+        );
+    }
+    let (report, _, _) = rt.run_output(&rt.work, &[&jar], "svc", &parent, "", &[]);
+    assert_eq!(report["verdict"], "refused", "{report}");
+    assert_eq!(
+        report["unknown_host_calls"],
+        json!([[
+            "java/util/ServiceLoader#load(Ljava/lang/Class;)Ljava/util/ServiceLoader;",
+            1
+        ]]),
+        "{report}"
+    );
 }
 
 #[test]
