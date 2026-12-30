@@ -5998,6 +5998,831 @@ public class Main {
     }
 }
 
+/// Relative `Files.newInputStream` (including proven-absent default opens) and
+/// `Files.newOutputStream` paths depend on the working directory, so an undeclared
+/// client counts them while answering absolute `/horizon/game/...` paths. Declaring
+/// `--fabric-client-game-cwd` answers relative paths too.
+#[test]
+fn relative_new_input_stream_requires_declared_client_cwd() {
+    let work = work("client-game-cwd-streams");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+public class Main {
+    public static void absMissing() throws Exception {
+        try (var in = Files.newInputStream(Path.of("/horizon/game/config/missing.ini"))) {
+            throw new AssertionError("absolute path was not absent");
+        } catch (NoSuchFileException expected) {
+        }
+    }
+    public static void absPresent() throws Exception {
+        try (var in = Files.newInputStream(Path.of("/horizon/game/config/present.txt"))) {
+            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            if (!"hello".equals(text)) throw new AssertionError(text);
+        }
+    }
+    public static void absOut() throws Exception {
+        try (var out = Files.newOutputStream(Path.of("/horizon/game/config/abs_out.txt"))) {
+            out.write('a');
+        }
+    }
+    public static void relMissing() throws Exception {
+        try (var in = Files.newInputStream(Path.of("config/missing.ini"))) {
+            throw new AssertionError("relative path was not absent");
+        } catch (NoSuchFileException expected) {
+        }
+    }
+    public static void relPresent() throws Exception {
+        try (var in = Files.newInputStream(Path.of("config/present.txt"))) {
+            String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            if (!"hello".equals(text)) throw new AssertionError(text);
+        }
+    }
+    public static void relOut() throws Exception {
+        try (var out = Files.newOutputStream(Path.of("config/rel_out.txt"))) {
+            out.write('b');
+        }
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-streams.jar",
+        json!({"schemaVersion":1,"id":"cwdstreams","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absMissing",
+            "demo.Main::absPresent",
+            "demo.Main::absOut",
+            "demo.Main::relMissing",
+            "demo.Main::relPresent",
+            "demo.Main::relOut"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec![
+            "--fabric-production-client",
+            "--fabric-config",
+            "present.txt=hello",
+        ];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        for i in 0..3 {
+            assert_eq!(
+                r["entrypoint_results"][i]["returned"], true,
+                "slot {i}: {r}"
+            );
+        }
+        for i in 3..6 {
+            assert_eq!(
+                r["entrypoint_results"][i]["returned"], declared,
+                "slot {i}: {r}"
+            );
+        }
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            assert!(calls.contains("java/nio/file/Files#newInputStream"), "{r}");
+            assert!(calls.contains("java/nio/file/Files#newOutputStream"), "{r}");
+            assert_eq!(r["unknown_host_call_count"], 3, "{r}");
+        }
+    }
+}
+
+/// Relative `java.nio.file.Files` queries, reads, readers, writers and mutations depend on the
+/// working directory and stay counted on an undeclared client while absolute paths answer.
+#[test]
+fn relative_nio_files_queries_and_reads_require_declared_client_cwd() {
+    let work = work("client-game-cwd-nio");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+public class Main {
+    public static void absAll() throws Exception {
+        Path p = Path.of("/horizon/game/config/present.txt");
+        if (!Files.exists(p)) throw new AssertionError("exists");
+        if (!Files.notExists(Path.of("/horizon/game/config/missing.ini"))) throw new AssertionError("notExists");
+        if (!Files.isRegularFile(p)) throw new AssertionError("isRegularFile");
+        if (!Files.isDirectory(Path.of("/horizon/game/config"))) throw new AssertionError("isDirectory");
+        if (!"hello".equals(new String(Files.readAllBytes(p), StandardCharsets.UTF_8))) throw new AssertionError("readAllBytes");
+        if (!"hello".equals(Files.readString(p))) throw new AssertionError("readString");
+        if (!List.of("hello").equals(Files.readAllLines(p))) throw new AssertionError("readAllLines");
+        try (var r = Files.newBufferedReader(p)) {
+            if (!"hello".equals(r.readLine())) throw new AssertionError("newBufferedReader");
+        }
+        Path bw = Path.of("/horizon/game/config/abs_bw.txt");
+        try (var w = Files.newBufferedWriter(bw)) { w.write("ok"); }
+        Path ws = Files.writeString(Path.of("/horizon/game/config/abs_ws.txt"), "ok");
+        if (!ws.toString().endsWith("abs_ws.txt")) throw new AssertionError("writeString");
+        Path dir = Files.createDirectories(Path.of("/horizon/game/config/abs_sub"));
+        if (!dir.toString().endsWith("abs_sub")) throw new AssertionError("createDirectories");
+        if (!Files.deleteIfExists(ws)) throw new AssertionError("deleteIfExists");
+    }
+    public static void relExists() {
+        if (!Files.exists(Path.of("config/present.txt"))) throw new AssertionError("exists");
+    }
+    public static void relNotExists() {
+        if (!Files.notExists(Path.of("config/missing.ini"))) throw new AssertionError("notExists");
+    }
+    public static void relIsRegularFile() {
+        if (!Files.isRegularFile(Path.of("config/present.txt"))) throw new AssertionError("isRegularFile");
+    }
+    public static void relIsDirectory() {
+        if (!Files.isDirectory(Path.of("config"))) throw new AssertionError("isDirectory");
+    }
+    public static void relReadAllBytes() throws Exception {
+        if (!"hello".equals(new String(Files.readAllBytes(Path.of("config/present.txt")), StandardCharsets.UTF_8))) {
+            throw new AssertionError("readAllBytes");
+        }
+    }
+    public static void relReadString() throws Exception {
+        if (!"hello".equals(Files.readString(Path.of("config/present.txt")))) {
+            throw new AssertionError("readString");
+        }
+    }
+    public static void relReadAllLines() throws Exception {
+        if (!List.of("hello").equals(Files.readAllLines(Path.of("config/present.txt")))) {
+            throw new AssertionError("readAllLines");
+        }
+    }
+    public static void relBufferedReader() throws Exception {
+        try (var r = Files.newBufferedReader(Path.of("config/present.txt"))) {
+            if (!"hello".equals(r.readLine())) throw new AssertionError("newBufferedReader");
+        }
+    }
+    public static void relBufferedWriter() throws Exception {
+        try (var w = Files.newBufferedWriter(Path.of("config/rel_bw.txt"))) { w.write("ok"); }
+    }
+    public static void relWriteString() throws Exception {
+        if (!Files.writeString(Path.of("config/rel_ws.txt"), "ok").toString().endsWith("rel_ws.txt")) {
+            throw new AssertionError("writeString");
+        }
+    }
+    public static void relCreateDirectories() throws Exception {
+        if (!Files.createDirectories(Path.of("config/rel_sub")).toString().endsWith("rel_sub")) {
+            throw new AssertionError("createDirectories");
+        }
+    }
+    public static void relDeleteIfExists() throws Exception {
+        if (!Files.deleteIfExists(Path.of("config/rel_ws.txt"))) throw new AssertionError("deleteIfExists");
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-nio.jar",
+        json!({"schemaVersion":1,"id":"cwdnio","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absAll",
+            "demo.Main::relExists",
+            "demo.Main::relNotExists",
+            "demo.Main::relIsRegularFile",
+            "demo.Main::relIsDirectory",
+            "demo.Main::relReadAllBytes",
+            "demo.Main::relReadString",
+            "demo.Main::relReadAllLines",
+            "demo.Main::relBufferedReader",
+            "demo.Main::relBufferedWriter",
+            "demo.Main::relWriteString",
+            "demo.Main::relCreateDirectories",
+            "demo.Main::relDeleteIfExists"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec![
+            "--fabric-production-client",
+            "--fabric-config",
+            "present.txt=hello",
+        ];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        for i in 1..13 {
+            assert_eq!(
+                r["entrypoint_results"][i]["returned"], declared,
+                "slot {i}: {r}"
+            );
+        }
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            for member in [
+                "java/nio/file/Files#exists",
+                "java/nio/file/Files#notExists",
+                "java/nio/file/Files#isRegularFile",
+                "java/nio/file/Files#isDirectory",
+                "java/nio/file/Files#readAllBytes",
+                "java/nio/file/Files#readString",
+                "java/nio/file/Files#readAllLines",
+                "java/nio/file/Files#newBufferedReader",
+                "java/nio/file/Files#newBufferedWriter",
+                "java/nio/file/Files#writeString",
+                "java/nio/file/Files#createDirectories",
+                "java/nio/file/Files#deleteIfExists",
+            ] {
+                assert!(calls.contains(member), "missing {member} in {r}");
+            }
+        }
+    }
+}
+
+/// Relative `Files.copy(ResourceStream, Path)` and atomic sibling `Files.move(Path, Path)`
+/// require a declared working directory.
+#[test]
+fn relative_files_copy_and_move_require_declared_client_cwd() {
+    let work = work("client-game-cwd-copymove");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+public class Main {
+    public static void absCopyAndMove() throws Exception {
+        try (var in = Main.class.getResourceAsStream("/default.txt")) {
+            if (Files.copy(in, Path.of("/horizon/game/config/copy_abs.txt")) != 5L) {
+                throw new AssertionError("abs copy");
+            }
+        }
+        Files.writeString(Path.of("/horizon/game/config/src_abs.txt"), "a");
+        Files.writeString(Path.of("/horizon/game/config/src_rel.txt"), "b");
+        Files.move(
+            Path.of("/horizon/game/config/src_abs.txt"),
+            Path.of("/horizon/game/config/dst_abs.txt"),
+            StandardCopyOption.ATOMIC_MOVE
+        );
+    }
+    public static void relCopy() throws Exception {
+        try (var in = Main.class.getResourceAsStream("/default.txt")) {
+            if (Files.copy(in, Path.of("config/copy_rel.txt")) != 5L) {
+                throw new AssertionError("rel copy");
+            }
+        }
+    }
+    public static void relMove() throws Exception {
+        Path moved = Files.move(
+            Path.of("config/src_rel.txt"),
+            Path.of("config/dst_rel.txt"),
+            StandardCopyOption.ATOMIC_MOVE
+        );
+        if (!moved.toString().endsWith("dst_rel.txt")) throw new AssertionError("rel move");
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-copymove.jar",
+        json!({"schemaVersion":1,"id":"cwdcm","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absCopyAndMove",
+            "demo.Main::relCopy",
+            "demo.Main::relMove"
+        ]}}),
+        &["demo/Main"],
+        vec![("default.txt", b"hello".to_vec())],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec!["--fabric-production-client"];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        assert_eq!(r["entrypoint_results"][1]["returned"], declared, "{r}");
+        assert_eq!(r["entrypoint_results"][2]["returned"], declared, "{r}");
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            assert!(calls.contains("java/nio/file/Files#copy"), "{r}");
+            assert!(calls.contains("java/nio/file/Files#move"), "{r}");
+        }
+    }
+}
+
+/// Relative `FileChannel.open` and `AsynchronousFileChannel.open` require a declared working
+/// directory.
+#[test]
+fn relative_channels_require_declared_client_cwd() {
+    let work = work("client-game-cwd-channels");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+public class Main {
+    public static void absChannels() throws Exception {
+        try (var ch = FileChannel.open(Path.of("/horizon/game/config/missing.ini"), StandardOpenOption.READ)) {
+            throw new AssertionError("abs missing");
+        } catch (NoSuchFileException expected) {
+        }
+        try (var ch = FileChannel.open(Path.of("/horizon/game/config/present.txt"), StandardOpenOption.READ)) {
+            ByteBuffer buf = ByteBuffer.allocate(5);
+            if (ch.read(buf) != 5 || !"hello".equals(new String(buf.array(), StandardCharsets.UTF_8))) {
+                throw new AssertionError("abs read");
+            }
+        }
+        try (var ch = AsynchronousFileChannel.open(
+                Path.of("/horizon/game/config/async_abs.toml"),
+                StandardOpenOption.WRITE, StandardOpenOption.CREATE)) {
+            if (!ch.isOpen()) throw new AssertionError("abs async");
+        }
+    }
+    public static void relFileChannelMissing() throws Exception {
+        try (var ch = FileChannel.open(Path.of("config/missing.ini"), StandardOpenOption.READ)) {
+            throw new AssertionError("rel missing");
+        } catch (NoSuchFileException expected) {
+        }
+    }
+    public static void relFileChannelPresent() throws Exception {
+        try (var ch = FileChannel.open(Path.of("config/present.txt"), StandardOpenOption.READ)) {
+            ByteBuffer buf = ByteBuffer.allocate(5);
+            if (ch.read(buf) != 5) throw new AssertionError("rel read");
+        }
+    }
+    public static void relAsyncChannel() throws Exception {
+        try (var ch = AsynchronousFileChannel.open(
+                Path.of("config/async_rel.toml"),
+                StandardOpenOption.WRITE, StandardOpenOption.CREATE)) {
+            if (!ch.isOpen()) throw new AssertionError("rel async");
+        }
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-channels.jar",
+        json!({"schemaVersion":1,"id":"cwdch","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absChannels",
+            "demo.Main::relFileChannelMissing",
+            "demo.Main::relFileChannelPresent",
+            "demo.Main::relAsyncChannel"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec![
+            "--fabric-production-client",
+            "--fabric-config",
+            "present.txt=hello",
+        ];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        for i in 1..4 {
+            assert_eq!(
+                r["entrypoint_results"][i]["returned"], declared,
+                "slot {i}: {r}"
+            );
+        }
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            assert!(calls.contains("java/nio/channels/FileChannel#open"), "{r}");
+            assert!(
+                calls.contains("java/nio/channels/AsynchronousFileChannel#open"),
+                "{r}"
+            );
+        }
+    }
+}
+
+/// Relative `java.io.File` modelled methods require a declared working directory.
+#[test]
+fn relative_io_file_methods_require_declared_client_cwd() {
+    let work = work("client-game-cwd-iofile");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.io.File;
+public class Main {
+    public static void absFile() throws Exception {
+        File f = new File("/horizon/game/config/present.txt");
+        File dir = new File("/horizon/game/config");
+        if (!f.exists() || !f.isFile() || !dir.isDirectory() || f.length() != 5L) {
+            throw new AssertionError("abs stats");
+        }
+        if (!"/horizon/game/config/present.txt".equals(f.getAbsolutePath())) throw new AssertionError("abs path");
+        if (!"/horizon/game/config/present.txt".equals(f.getCanonicalPath())) throw new AssertionError("canon path");
+        File empty = new File("/horizon/game/config/empty_dir");
+        if (!empty.mkdir()) throw new AssertionError("abs mkdir");
+        String[] entries = empty.list();
+        if (entries == null || entries.length != 0) {
+            throw new AssertionError("abs list");
+        }
+    }
+    public static void relExists() {
+        if (!new File("config/present.txt").exists()) throw new AssertionError("exists");
+    }
+    public static void relIsFile() {
+        if (!new File("config/present.txt").isFile()) throw new AssertionError("isFile");
+    }
+    public static void relIsDirectory() {
+        if (!new File("config").isDirectory()) throw new AssertionError("isDirectory");
+    }
+    public static void relLength() {
+        if (new File("config/present.txt").length() != 5L) throw new AssertionError("length");
+    }
+    public static void relList() {
+        String[] entries = new File("config/empty_dir").list();
+        if (entries == null || entries.length != 0) throw new AssertionError("list");
+    }
+    public static void relCanonicalPath() throws Exception {
+        if (!"/horizon/game/config/present.txt".equals(new File("config/present.txt").getCanonicalPath())) {
+            throw new AssertionError("canonical");
+        }
+    }
+    public static void relAbsolutePath() {
+        if (!"/horizon/game/config/present.txt".equals(new File("config/present.txt").getAbsolutePath())) {
+            throw new AssertionError("absolute");
+        }
+    }
+    public static void relMkdir() {
+        if (!new File("config/rel_dir").mkdir()) throw new AssertionError("mkdir");
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-iofile.jar",
+        json!({"schemaVersion":1,"id":"cwdiofile","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absFile",
+            "demo.Main::relExists",
+            "demo.Main::relIsFile",
+            "demo.Main::relIsDirectory",
+            "demo.Main::relLength",
+            "demo.Main::relList",
+            "demo.Main::relCanonicalPath",
+            "demo.Main::relAbsolutePath",
+            "demo.Main::relMkdir"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec![
+            "--fabric-production-client",
+            "--fabric-config",
+            "present.txt=hello",
+        ];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        for i in 1..9 {
+            assert_eq!(
+                r["entrypoint_results"][i]["returned"], declared,
+                "slot {i}: {r}"
+            );
+        }
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            for member in [
+                "java/io/File#exists",
+                "java/io/File#isFile",
+                "java/io/File#isDirectory",
+                "java/io/File#length",
+                "java/io/File#list",
+                "java/io/File#getCanonicalPath",
+                "java/io/File#getAbsolutePath",
+                "java/io/File#mkdir",
+            ] {
+                assert!(calls.contains(member), "missing {member} in {r}");
+            }
+        }
+    }
+}
+
+/// Relative `FileInputStream`, `FileOutputStream`, `FileReader` and `FileWriter` opens require
+/// a declared working directory.
+#[test]
+fn relative_file_streams_require_declared_client_cwd() {
+    let work = work("client-game-cwd-iostreams");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.nio.charset.StandardCharsets;
+public class Main {
+    public static void absStreams() throws Exception {
+        try (var in = new FileInputStream("/horizon/game/config/present.txt")) {
+            if (!"hello".equals(new String(in.readAllBytes(), StandardCharsets.UTF_8))) throw new AssertionError("fis str");
+        }
+        try (var in = new FileInputStream(new File("/horizon/game/config/present.txt"))) {
+            if (!"hello".equals(new String(in.readAllBytes(), StandardCharsets.UTF_8))) throw new AssertionError("fis file");
+        }
+        try (var r = new FileReader("/horizon/game/config/present.txt")) {
+            if (r.read() != 'h') throw new AssertionError("fr");
+        }
+        try (var out = new FileOutputStream("/horizon/game/config/fos_abs.txt")) {
+            out.write('x');
+        }
+        try (var w = new FileWriter("/horizon/game/config/fw_abs.txt")) {
+            w.write("y");
+        }
+    }
+    public static void relFisString() throws Exception {
+        try (var in = new FileInputStream("config/present.txt")) {
+            if (!"hello".equals(new String(in.readAllBytes(), StandardCharsets.UTF_8))) throw new AssertionError("rel fis str");
+        }
+    }
+    public static void relFisFile() throws Exception {
+        try (var in = new FileInputStream(new File("config/present.txt"))) {
+            if (!"hello".equals(new String(in.readAllBytes(), StandardCharsets.UTF_8))) throw new AssertionError("rel fis file");
+        }
+    }
+    public static void relFileReader() throws Exception {
+        try (var r = new FileReader("config/present.txt")) {
+            if (r.read() != 'h') throw new AssertionError("rel fr");
+        }
+    }
+    public static void relFosString() throws Exception {
+        try (var out = new FileOutputStream("config/fos_rel.txt")) {
+            out.write('x');
+        }
+    }
+    public static void relFileWriter() throws Exception {
+        try (var w = new FileWriter("config/fw_rel.txt")) {
+            w.write("y");
+        }
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-iostreams.jar",
+        json!({"schemaVersion":1,"id":"cwdiostr","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absStreams",
+            "demo.Main::relFisString",
+            "demo.Main::relFisFile",
+            "demo.Main::relFileReader",
+            "demo.Main::relFosString",
+            "demo.Main::relFileWriter"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec![
+            "--fabric-production-client",
+            "--fabric-config",
+            "present.txt=hello",
+        ];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        for i in 1..4 {
+            assert_eq!(
+                r["entrypoint_results"][i]["returned"], declared,
+                "slot {i}: {r}"
+            );
+        }
+        if declared {
+            assert_eq!(r["entrypoint_results"][4]["returned"], true, "{r}");
+            assert_eq!(r["entrypoint_results"][5]["returned"], true, "{r}");
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            for member in [
+                "java/io/FileInputStream#<init>(Ljava/lang/String;)V",
+                "java/io/FileInputStream#<init>(Ljava/io/File;)V",
+                "java/io/FileReader#<init>(Ljava/lang/String;)V",
+                "java/io/FileOutputStream#<init>(Ljava/lang/String;)V",
+                "java/io/FileWriter#<init>(Ljava/lang/String;)V",
+            ] {
+                assert!(calls.contains(member), "missing {member} in {r}");
+            }
+        }
+    }
+}
+
+/// Relative `Path#toRealPath` and `Path#toAbsolutePath` require a declared working directory.
+#[test]
+fn relative_path_to_real_and_absolute_require_declared_client_cwd() {
+    let work = work("client-game-cwd-path");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    rt.compile(&[(
+        "demo/Main.java",
+        r#"package demo;
+import java.nio.file.Path;
+public class Main {
+    public static void absPath() throws Exception {
+        if (!Path.of("/horizon/game/config").equals(Path.of("/horizon/game/config").toRealPath())) {
+            throw new AssertionError("abs real");
+        }
+        if (!Path.of("/horizon/game/config/x").equals(Path.of("/horizon/game/config/x").toAbsolutePath())) {
+            throw new AssertionError("abs absolute");
+        }
+    }
+    public static void relToRealPath() throws Exception {
+        if (!Path.of("/horizon/game/config").equals(Path.of("config").toRealPath())) {
+            throw new AssertionError("rel real");
+        }
+    }
+    public static void relToAbsolutePath() {
+        if (!Path.of("/horizon/game/config/x").equals(Path.of("config/x").toAbsolutePath())) {
+            throw new AssertionError("rel absolute");
+        }
+    }
+}"#,
+    )]);
+    let jar = rt.jar(
+        "cwd-path.jar",
+        json!({"schemaVersion":1,"id":"cwdpath","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absPath",
+            "demo.Main::relToRealPath",
+            "demo.Main::relToAbsolutePath"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec!["--fabric-production-client"];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        assert_eq!(r["entrypoint_results"][1]["returned"], declared, "{r}");
+        assert_eq!(r["entrypoint_results"][2]["returned"], declared, "{r}");
+        if declared {
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            assert!(calls.contains("java/nio/file/Path#toRealPath"), "{r}");
+            assert!(calls.contains("java/nio/file/Path#toAbsolutePath"), "{r}");
+        }
+    }
+}
+
+/// Relative `commons-io` `FileUtils.readFileToString` and Guava `CharSink.write` require a
+/// declared working directory.
+#[test]
+fn relative_commons_and_guava_files_require_declared_client_cwd() {
+    let work = work("client-game-cwd-libs");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let extra: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("guava-") || n.starts_with("commons-io-"))
+        })
+        .collect();
+    if extra.len() < 2 {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing guava/commons-io jars in {:?}",
+            rt.libs
+        );
+        return;
+    }
+    rt.compile_with(
+        &[(
+            "demo/Main.java",
+            r#"package demo;
+import com.google.common.io.Files;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import org.apache.commons.io.FileUtils;
+public class Main {
+    @SuppressWarnings("deprecation")
+    public static void absLibs() throws Exception {
+        if (!"hello".equals(FileUtils.readFileToString(new File("/horizon/game/config/present.txt")))) {
+            throw new AssertionError("abs commons");
+        }
+        Files.asCharSink(new File("/horizon/game/config/g_abs.txt"), StandardCharsets.UTF_8).write("ok");
+    }
+    @SuppressWarnings("deprecation")
+    public static void relCommons() throws Exception {
+        if (!"hello".equals(FileUtils.readFileToString(new File("config/present.txt")))) {
+            throw new AssertionError("rel commons");
+        }
+    }
+    public static void relGuava() throws Exception {
+        Files.asCharSink(new File("config/g_rel.txt"), StandardCharsets.UTF_8).write("ok");
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let jar = rt.jar(
+        "cwd-libs.jar",
+        json!({"schemaVersion":1,"id":"cwdlibs","version":"1","environment":"client",
+        "entrypoints":{"main":[
+            "demo.Main::absLibs",
+            "demo.Main::relCommons",
+            "demo.Main::relGuava"
+        ]}}),
+        &["demo/Main"],
+        vec![],
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(extra.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for declared in [false, true] {
+        let mut flags = vec![
+            "--fabric-production-client",
+            "--fabric-config",
+            "present.txt=hello",
+        ];
+        if declared {
+            flags.push("--fabric-client-game-cwd");
+        }
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &flags);
+        assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+        assert_eq!(r["entrypoint_results"][1]["returned"], declared, "{r}");
+        if declared {
+            assert_eq!(r["entrypoint_results"][2]["returned"], true, "{r}");
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+        } else {
+            let calls = r["unknown_host_calls"].to_string();
+            assert!(
+                calls.contains("org/apache/commons/io/FileUtils#readFileToString"),
+                "{r}"
+            );
+            assert!(calls.contains("com/google/common/io/CharSink#write"), "{r}");
+        }
+    }
+}
+
 /// Refused before a JVM starts, so this needs no libraries.
 #[test]
 fn client_game_cwd_refuses_duplicates_and_other_launches() {

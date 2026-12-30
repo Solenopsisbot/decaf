@@ -83,6 +83,7 @@ final class FileChannels {
     /** {@code FileChannel.open(Path, OpenOption...)} (Policy's MODEL row). */
     static Object open(Object[] args) throws IOException {
         if (!(args[0] instanceof Path path) || path.getClass() != Models.DEFAULT_PATH
+                || (!path.isAbsolute() && !SystemProperties.isGameCwd())
                 || !(args[1] instanceof OpenOption[] options)) {
             return counted("open", OPEN, FileChannel.class, args);
         }

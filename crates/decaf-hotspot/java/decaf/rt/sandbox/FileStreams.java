@@ -306,6 +306,12 @@ public final class FileStreams {
                 return track(stream, COUNTED_STREAM);
             }
         }
+        if (!SystemProperties.isGameCwd() && args.length > 0
+                && (args[0] instanceof File file && !file.isAbsolute()
+                        || args[0] instanceof String name && !name.startsWith("/"))) {
+            Boundary.count(owner, "<init>", desc, Boundary.operandTier(owner, "<init>", desc, args));
+            return track(stream, COUNTED_STREAM);
+        }
         Object marker = Boundary.io(CONSTRUCTOR, owner, "<init>", desc, null, operands(args), collected());
         return track(stream, (String) marker);
     }
@@ -344,6 +350,12 @@ public final class FileStreams {
      */
     static Object openChannel(String name, String desc, Path path, OpenOption[] options) {
         String owner = "java/nio/file/Files";
+        if (path != null && path.getClass() == Models.DEFAULT_PATH
+                && !path.isAbsolute() && !SystemProperties.isGameCwd()) {
+            Class<?> type = name.equals("newOutputStream") ? OutputStream.class : InputStream.class;
+            return Boundary.counted(owner, name, desc, type,
+                    Boundary.operandTier(owner, name, desc, new Object[] {path, options}));
+        }
         Object result = Boundary.io(STATIC, owner, name, desc, null, operands(new Object[] {path, options}),
                 collected());
         if (result == COUNTED) {

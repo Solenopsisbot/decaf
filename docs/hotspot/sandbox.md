@@ -1333,8 +1333,9 @@ call before the interpreter sees it.
   - `raise` throws a null message as null, and a class with no `(String)` constructor
     (`ClosedChannelException`) is built with its no-arg one.
 - **Allow-list.** `HostContext::stream_verdict` decides each call before the interpreter runs
-  it, under the rules in "Files": every path an open names must pass the strict path rule, and
-  nothing at or above it may be unknown. HotSpot answers only:
+  it, under the rules in "Files": every path an open names must pass the strict path rule,
+  relative paths require a declared game working directory (stock server or
+  `--fabric-client-game-cwd`), and nothing at or above the path may be unknown. HotSpot answers only:
 
   | Call | Answered when |
   |---|---|
@@ -1343,7 +1344,7 @@ call before the interpreter sees it.
   | `FileWriter(String\|File[, boolean])`, `FileWriter(…, UTF_8[, boolean])` | as `FileOutputStream`, and an append starts from a known file whose bytes are UTF-8 |
   | `Files.newBufferedReader(p[, UTF_8])` | a `BufferedReader` over the `FileReader` stand-in for `p` (a missing file answers the model's `NoSuchFileException`) |
   | `Files.newBufferedWriter(p[, UTF_8][, CREATE, TRUNCATE_EXISTING, …])` | a `BufferedWriter` over the `FileWriter` stand-in for `p`, with the options `newOutputStream` takes (round 11: night-config's `WRITE, CREATE, TRUNCATE_EXISTING` is the default open, `Models.createOrTruncate`) |
-  | `Files.newInputStream(p[, CREATE])` | Existing files follow the `FileInputStream` rules. With no options, a proven missing file throws `NoSuchFileException` with the given path, even below missing directories. The nearest existing ancestor must be a known directory. With `CREATE` alone the immediate parent must be known. Neither open creates a file (`FileProbe.channelDefaultMissing`, `FileProbe.channelCreateMissing`). |
+  | `Files.newInputStream(p[, CREATE])` | Existing files follow the `FileInputStream` rules. With no options, a proven missing file throws `NoSuchFileException` with the given path, even below missing directories (relative paths require a declared game working directory: stock server or `--fabric-client-game-cwd`). The nearest existing ancestor must be a known directory. With `CREATE` alone the immediate parent must be known. Neither open creates a file (`FileProbe.channelDefaultMissing`, `FileProbe.channelCreateMissing`). |
   | `Files.newOutputStream(p[, CREATE, TRUNCATE_EXISTING, …])` | no options, or `CREATE` and `TRUNCATE_EXISTING` with only `WRITE`/`SYNC`/`DSYNC`/`SPARSE` (Sound Physics' configs), under the `FileOutputStream` conditions; over a file only readers hold, the readers are retired (rule 4) |
   | `write(int)`, `write(byte[])`, `write(byte[], int, int)` on a byte stream | the stream is open, its file known, the array non-null and the range valid |
   | `FileWriter.write(int\|String\|String, int, int\|char[]\|char[], int, int)` | open, known file, valid range, and no surrogate anywhere in the text written |

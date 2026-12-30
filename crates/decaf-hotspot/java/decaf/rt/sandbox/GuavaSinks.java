@@ -69,7 +69,8 @@ final class GuavaSinks {
             Target target = SINKS.get(args[0]);
             // Guava's checkNotNull, before it opens anything.
             if (target != null && args[1] == null) throw new NullPointerException();
-            if (target != null && args[1] instanceof String text) {
+            if (target != null && args[1] instanceof String text
+                    && (target.file.isAbsolute() || SystemProperties.isGameCwd())) {
                 write(target, text);
                 return null;
             }

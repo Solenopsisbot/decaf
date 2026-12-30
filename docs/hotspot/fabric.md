@@ -607,8 +607,11 @@ default returns the virtual `/horizon/game` that `getGameDir` names. The report 
 `"fabric_client_game_cwd": true` and the cache key changes. Reads through
 `System.getProperties()` or parent libraries and writes to the property stay counted.
 A counted write makes subsequent direct reads count too. Relative paths passed to
-`Files.readAttributes` require this declaration (or the stock server model); other
-pre-existing VFS path rules and permissions are unchanged.
+modelled file routes (`Files.*`, `File.*`, `Path#toAbsolutePath`/`toRealPath`,
+`FileInputStream`/`FileOutputStream`/`FileReader`/`FileWriter`, `FileChannel.open`,
+`AsynchronousFileChannel.open`, `FileUtils.readFileToString`, `CharSink.write`)
+require this declaration (or the stock server model); absolute paths under
+`/horizon/game` continue to answer on any side.
 
 Loader 0.20.1 selects all 198 roots on this side. Its `Hooks.startClient`
 requests `main` followed by `client`. A declaration in the plan alone
@@ -1046,7 +1049,7 @@ The answers live in an allow-list, `horizon-native-java/src/fabric_exact.rs`, wh
 | `ContactInfoBackedPerson` | yes | — | the same for an object in `authors` |
 | `CustomValueImpl$ObjectImpl`, `ArrayImpl`, `StringImpl`, `NumberImpl`, `BooleanImpl`, `NullImpl` | yes | `equals`, `hashCode` (`StringImpl`/`NumberImpl`), `toString` (`ObjectImpl`/`ArrayImpl`) | all six final concrete `CustomValue` types; global singletons `BOOLEAN_TRUE`, `BOOLEAN_FALSE`, `NULL`; host answers every member and exact `ClassCastException` / `IndexOutOfBoundsException` |
 
-`tests/modmeta/shapes.txt` pins each class's modifiers, superclass, interfaces and the class declaring `equals`, `hashCode` and `toString`. A unit test in `exact.rs` ties the list to that file, and `tests/fabric_modmeta.rs` (`every_loader_exact_shim_matches_the_real_loader`) checks that the real loader jar and the production shim jar both print exactly it. The launcher turns the exact surface on only when the facts hold all four as concrete, non-adapter shims (`loader_exact_shims_present`); the spike facts in `facts/fabric.txt` hold none, and a run on them keeps the base behaviour. With the gate on, a container crosses as `ModContainerImpl` on every path that returns one (`getModContainer`, `getAllMods`, `EntrypointContainer.getProvider`, whatever the declared type), never as a `ModContainer$$Impl` carrier. A metadata or origin handle whose class is not on the list, or not in the facts, is counted where it was answered and crosses as that call's placeholder. This list is the loader half of the single allow-list `hotspot-gamemodels-r2` builds for bare allocation (`is_verified_exact_shim`), and its entries carry over as they are.
+`tests/modmeta/shapes.txt` pins each class's modifiers, superclass, interfaces and the class declaring `equals`, `hashCode` and `toString`. A unit test in `exact.rs` ties the list to that file, and `tests/fabric_modmeta.rs` (`every_loader_exact_shim_matches_the_real_loader`) checks that the real loader jar and the production shim jar both print exactly it. The launcher turns the exact surface on only when the facts hold all listed exact shims as concrete, non-adapter shims (`loader_exact_shims_present`); the spike facts in `facts/fabric.txt` hold none, and a run on them keeps the base behaviour. With the gate on, a container crosses as `ModContainerImpl` on every path that returns one (`getModContainer`, `getAllMods`, `EntrypointContainer.getProvider`, whatever the declared type), never as a `ModContainer$$Impl` carrier. A metadata or origin handle whose class is not on the list, or not in the facts, is counted where it was answered and crosses as that call's placeholder. This list is the loader half of the single allow-list `hotspot-gamemodels-r2` builds for bare allocation (`is_verified_exact_shim`), and its entries carry over as they are.
 
 **Identity.** Real Fabric keeps every container, its metadata and its origin strongly for the JVM's lifetime. The bridge pins each such Java object with a JNI global reference for the session (`State::pin_loader_singleton`), so `==`, `WeakHashMap` and `IdentityHashMap` hold after a collection. The probe checks this under allocation pressure, without `System.gc()`: a control weak reference minted alongside must clear first.
 

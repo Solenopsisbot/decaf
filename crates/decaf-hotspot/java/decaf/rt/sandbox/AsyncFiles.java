@@ -134,6 +134,7 @@ public final class AsyncFiles {
      */
     static Object open(Object[] args) throws java.io.IOException {
         if (!(args[0] instanceof Path path) || path.getClass() != Models.DEFAULT_PATH
+                || (!path.isAbsolute() && !SystemProperties.isGameCwd())
                 || !(args[1] instanceof OpenOption[] options)) {
             return counted("open", OPEN, AsynchronousFileChannel.class, args);
         }

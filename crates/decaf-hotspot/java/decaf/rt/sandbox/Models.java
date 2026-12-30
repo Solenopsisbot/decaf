@@ -249,6 +249,9 @@ final class Models {
             // `getPath`, which this model would have read: every call on one is counted, and
             // (its tier being OTHER) sets the epoch.
             if (file.getClass() != File.class) return counted("java/io/File", name, desc, Boundary.OTHER);
+            if (!file.isAbsolute() && !SystemProperties.isGameCwd()) {
+                return counted("java/io/File", name, desc, Boundary.operandTier("java/io/File", name, desc, args));
+            }
             String path = file.getPath();
             // Review round 3: a NUL makes the JDK's `File` invalid (`exists` false, `length` 0,
             // `mkdir` false, …). Round 4 (review round 3, H5): a lone surrogate is a name the
@@ -297,6 +300,7 @@ final class Models {
                 && ModThreads.onDispatchOutsideTask()
                 && args[0] instanceof ResourceStream stream
                 && args[1] instanceof Path path && path.getClass() == DEFAULT_PATH
+                && (path.isAbsolute() || SystemProperties.isGameCwd())
                 && args[2] instanceof CopyOption[] options && options.length == 0) {
             String text = pathText(path);
             if (plainText(text)) {
@@ -314,6 +318,7 @@ final class Models {
                 && ModThreads.onDispatchOutsideTask()
                 && args[0] != null && args[0].getClass() == DEFAULT_PATH
                 && args[1] != null && args[1].getClass() == DEFAULT_PATH
+                && (((Path) args[0]).isAbsolute() && ((Path) args[1]).isAbsolute() || SystemProperties.isGameCwd())
                 && args[2] instanceof CopyOption[] options && options.length <= 2
                 && Boundary.optionsAllowed(owner, name, desc, args)) {
             String code = atomicMoveOptions(options);
@@ -372,6 +377,9 @@ final class Models {
             // Round 4 (review round 3, M1): a null path is counted, never this code's own NPE
             // (`new File(null)` for `newBufferedWriter`) in place of the JDK's.
             if (path == null) return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+            if (path.getClass() == DEFAULT_PATH && !path.isAbsolute() && !SystemProperties.isGameCwd()) {
+                return counted(owner, name, desc, Boundary.operandTier(owner, name, desc, args));
+            }
             String text = pathText(path);
             String payload = null;
             int options = 0;
@@ -454,6 +462,10 @@ final class Models {
             // and an option off its list (`io_epoch::option_allowed`) is never answered: counted.
             if (!Boundary.optionsAllowed("java/nio/file/Path", name, desc, args)) {
                 return counted("java/nio/file/Path", name, desc, Boundary.OTHER);
+            }
+            if (path.getClass() == DEFAULT_PATH && !path.isAbsolute() && !SystemProperties.isGameCwd()) {
+                return counted("java/nio/file/Path", name, desc,
+                        Boundary.operandTier("java/nio/file/Path", name, desc, args));
             }
             Object result = Boundary.model("java/nio/file/Path", name, desc, new String[] { pathText(path) });
             return result == null ? null : Path.of((String) result);
@@ -569,13 +581,20 @@ final class Models {
 
     static String[] plainPaths(Object[] args, int first, int length) {
         String[] paths = new String[length];
+        boolean gameCwd = SystemProperties.isGameCwd();
         for (int i = 0; i < length; ++i) {
             Object arg = args[first + i];
             if (arg == null) return null;
             String text;
-            if (arg.getClass() == DEFAULT_PATH) text = pathText((Path) arg);
-            else if (arg.getClass() == File.class) text = ((File) arg).getPath();
-            else return null;
+            if (arg.getClass() == DEFAULT_PATH) {
+                Path path = (Path) arg;
+                if (!path.isAbsolute() && !gameCwd) return null;
+                text = pathText(path);
+            } else if (arg.getClass() == File.class) {
+                File file = (File) arg;
+                if (!file.isAbsolute() && !gameCwd) return null;
+                text = file.getPath();
+            } else return null;
             if (!plainText(text) || text.indexOf('\uFFFD') >= 0) return null;
             paths[i] = text;
         }
