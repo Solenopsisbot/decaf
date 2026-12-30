@@ -228,6 +228,10 @@ pub(crate) struct FabricConfig {
     pub undeclared_reason: Option<&'static str>,
     /// The declared launch's inputs as the JVM answered them right after it was created.
     pub launch: std::sync::OnceLock<Value>,
+    /// The mods' bootstrap callbacks run in the JVM alone, and the interpreter's pass runs none
+    /// (docs/hotspot/mixin.md, "Callbacks inside the game's bootstrap"). `run` sets it.
+    /// An embedded start and `ticks` do not, so it is neither part of [`Self::is_empty`] nor of the cache key.
+    pub bootstrap_in_jvm: bool,
     /// `--fabric-epoch-ladder`: the opt-in first-mark diagnostic (`fabric_epoch_ladder`).
     /// Changes no answer, so it is neither part of [`Self::is_empty`] nor of the cache key.
     pub epoch_ladder: bool,

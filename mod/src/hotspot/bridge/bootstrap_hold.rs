@@ -171,6 +171,14 @@ fn uses_no_game_code(key: &str) -> bool {
     ) || crate::runtime::counted_without_caller_code(key)
 }
 
+impl Hold {
+    /// A callback counted under `key` before anything ran it, which uses nothing.
+    pub(super) fn counted_by_pass(&mut self, key: String) {
+        *self.before.entry(key).or_default() += 1;
+        self.looked_at += 1;
+    }
+}
+
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
@@ -241,7 +249,7 @@ impl Backend {
     }
 
     /// The first sign that game code may have run, if any (module docs).
-    fn game_use(&mut self) -> Option<String> {
+    pub(super) fn game_use(&mut self) -> Option<String> {
         if let Some(name) = &*BY_NAME.lock().unwrap_or_else(|e| e.into_inner()) {
             return Some(format!("a lookup of {name} by name"));
         }
@@ -274,6 +282,7 @@ impl Backend {
 
     /// Before a routed member runs or is answered.
     pub(super) fn use_game(&mut self, owner: &str, name: &str) {
+        self.use_in_window(owner, name);
         if self.hold.active && game_owner(owner) {
             self.release_bootstrap_effects(&format!("a call of {owner}#{name}"));
         }

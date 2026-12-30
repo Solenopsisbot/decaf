@@ -97,9 +97,10 @@ pub(super) fn invoke<const N: usize>(
     state.translations.close();
     // w1220 P5 re-check (R-P1-2): before any answer path.
     if let Some(route) = state.routes.get(id) {
-        state.backend.note_hooked_route_entry(route);
+        let route = Arc::clone(route);
+        state.backend.note_hooked_route_entry(&route);
+        state.enter_window(&route.member)?;
         if super::entity_data::needs_boxed_route(&route.member) {
-            let route = Arc::clone(route);
             return state.count_entity_call(&route.member);
         }
     }

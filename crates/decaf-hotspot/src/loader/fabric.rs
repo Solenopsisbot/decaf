@@ -1,11 +1,12 @@
 //! Assemble one shared Fabric class path from Decaf's checked resolver. A selected JiJ
 //! archive is both a class path entry and an entrypoint provider.
 use crate::bridge::bootstrap_hold::BootstrapPass;
+use crate::bridge::bootstrap_window::DueCallback;
 use horizon_native_java::{
     BootstrapUnit, Entrypoint, ExecutionBudget, FabricExactJar, FabricExactMod, FabricExactOrigin,
     FabricJarKind, Host, LinkedClassTable, MethodRef, MixinInjectionPlan, MixinSide,
-    MixinSkipReason, ModLanguage, NativeJar, StdHost, dependencies, is_platform_class,
-    run_selected_bootstrap_injectors,
+    MixinSkipReason, ModLanguage, NativeJar, PlannedCallback, StdHost, dependencies,
+    is_platform_class, plan_selected_bootstrap_injectors, run_selected_bootstrap_injectors,
 };
 use jni::JNIEnv;
 use jni::objects::{JObject, JObjectArray, JValue};
@@ -122,6 +123,9 @@ pub struct Plan {
     /// interpreter's pass counted instead of running ([`left_at_bootstrap_tail`]): the only ones
     /// [`BootstrapTail`] may run.
     pub bootstrap_left: Vec<(String, String)>,
+    /// Every callback of that pass, when the JVM runs them instead
+    /// (`FabricConfig::bootstrap_in_jvm`); empty otherwise.
+    bootstrap_planned: Vec<PlannedCallback>,
     /// What the interpreter's bootstrap pass left in the host (`bridge/bootstrap_hold.rs`).
     pub(crate) bootstrap_pass: BootstrapPass,
     pub entry_failures: BTreeMap<usize, String>,
@@ -293,6 +297,7 @@ impl Plan {
             nested_entrypoints: self.nested_entrypoints,
             bootstrap_failures: self.bootstrap_failures.to_vec(),
             bootstrap_left: self.bootstrap_left.to_vec(),
+            bootstrap_planned: self.bootstrap_planned.to_vec(),
             bootstrap_pass: self.bootstrap_pass,
             entry_failures: self
                 .entry_failures
@@ -2008,14 +2013,17 @@ fn resolve(
         horizon_native_java::epoch_ladder::enable_causes("bootstrap callbacks");
     }
     let files_before_bootstrap = host.files_snapshot();
-    let bootstrap_failures = run_selected_bootstrap_injectors(
-        &mut [BootstrapUnit {
-            runner: primary,
-            host: &mut host,
-            sources: providers.iter().collect(),
-        }],
-        &ExecutionBudget::UNBOUNDED,
-    );
+    let mut unit = BootstrapUnit {
+        runner: primary,
+        host: &mut host,
+        sources: providers.iter().collect(),
+    };
+    let (bootstrap_planned, bootstrap_failures) = if config.bootstrap_in_jvm {
+        (plan_selected_bootstrap_injectors(&mut unit), Vec::new())
+    } else {
+        let failures = run_selected_bootstrap_injectors(&mut [unit], &ExecutionBudget::UNBOUNDED);
+        (Vec::new(), failures)
+    };
     // Before the epoch is held below: the root mark the pass made is one of its changes.
     let changed = files_before_bootstrap.changed_since(&host.files_snapshot());
     let bootstrap_pass = BootstrapPass::of(&host, &changed);
@@ -2128,6 +2136,7 @@ fn resolve(
             nested_entrypoints,
             bootstrap_failures,
             bootstrap_left,
+            bootstrap_planned,
             bootstrap_pass,
             entry_failures,
             steps,
@@ -2371,6 +2380,12 @@ pub struct BootstrapTail {
     hooks: Vec<LaunchHook>,
 }
 
+/// Whether `plan` is at the `TAIL` of `Bootstrap.bootStrap()`, in the form
+/// [`left_at_bootstrap_tail`] takes.
+fn at_bootstrap_tail(plan: &MixinInjectionPlan) -> bool {
+    !left_at_bootstrap_tail(std::slice::from_ref(plan)).is_empty()
+}
+
 /// (Mixin, handler) of each of the pass's counted callbacks at the `TAIL` of
 /// `Bootstrap.bootStrap()`. One counted for another target or point says nothing about this one:
 /// a Mixin into `Bootstrap` and `BuiltInRegistries` can have run here and been counted there. So
@@ -2405,6 +2420,8 @@ fn left_at_bootstrap_tail(left: &[MixinInjectionPlan]) -> Vec<(String, String)> 
 /// then every hook after one that is left. What an earlier hook did in the interpreter is not in
 /// the JVM's statics, so a later one would start from a state the game never has. The later ones
 /// stay counted, as the pass counted them.
+///
+/// With [`Plan::bootstrap_planned`] the pass ran none, and `left` has all of them.
 fn leave_unready(hooks: &mut [LaunchHook], left: &[(String, String)]) {
     let mut stop: Option<String> = None;
     for hook in hooks {
@@ -2439,15 +2456,254 @@ pub fn bootstrap_tail_hooks(
     Ok(BootstrapTail { hooks })
 }
 
-impl BootstrapTail {
-    /// Whether [`Self::run`] runs anything.
-    pub fn ready(&self) -> bool {
-        self.hooks.iter().any(|hook| hook.left.is_none())
+/// The callbacks of [`Plan::bootstrap_planned`]: those that run in the JVM, where the game runs
+/// them, and those that are counted (docs/hotspot/mixin.md, "Callbacks inside the game's
+/// bootstrap"). The ones at the end of `Bootstrap.bootStrap()` are [`BootstrapTail`]'s to run.
+pub struct BootstrapCallbacks {
+    client: bool,
+    rows: Vec<BootstrapCallback>,
+}
+
+struct BootstrapCallback {
+    planned: PlannedCallback,
+    provider: String,
+    /// Its place among the callbacks at its own point.
+    order: usize,
+    at_tail: bool,
+    state: CallbackState,
+}
+
+enum CallbackState {
+    /// Mixin's selection does not apply it: the game has no such callback.
+    Absent,
+    /// It runs, unless something keeps it from doing so exactly.
+    Due,
+    /// Counted before anything ran.
+    Left(String),
+    Ran(Option<String>),
+}
+
+/// What the JVM says of one callback.
+struct CallbackAnswer {
+    provider: String,
+    order: usize,
+    applies: bool,
+    left: Option<String>,
+}
+
+fn ask_callbacks<'a>(
+    env: &mut JNIEnv,
+    planned: impl Iterator<Item = &'a PlannedCallback>,
+) -> Result<Vec<CallbackAnswer>, String> {
+    let mut asked = Vec::new();
+    let mut handlers = Vec::new();
+    for PlannedCallback { plan, .. } in planned {
+        let target = plan.target.owner.replace('/', ".");
+        let mixin = plan.callback.owner.replace('/', ".");
+        asked.extend([target, plan.target.name.clone()]);
+        asked.extend([mixin.clone(), plan.callback.name.clone()]);
+        handlers.push(mixin);
+    }
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cells = crate::mixin::strings_for(env, "bootstrapCallbacks", &asked)?;
+    let (rows, remainder) = cells.as_chunks::<4>();
+    if !remainder.is_empty() || rows.len() != handlers.len() {
+        return Err("incomplete bootstrapCallbacks rows".into());
+    }
+    let ready = rows
+        .iter()
+        .zip(&handlers)
+        .filter(|(row, _)| row[3].is_empty());
+    let ready: Vec<String> = ready.map(|(_, mixin)| mixin.clone()).collect();
+    let spared = ready.is_empty() || crate::bridge::mixin_extensions_spare(env, &ready);
+    rows.iter()
+        .map(|row| {
+            let left = (!row[3].is_empty()).then(|| row[3].clone());
+            Ok(CallbackAnswer {
+                provider: row[0].clone(),
+                order: row[1].parse().map_err(|_| "unreadable callback order")?,
+                applies: row[2] == "applies",
+                left: left.or_else(|| {
+                    (!spared).then(|| "a live Mixin extension may change it".to_owned())
+                }),
+            })
+        })
+        .collect()
+}
+
+impl BootstrapCallbacks {
+    /// Mixin's selection is over (`selected`: without an error). Count each callback that applies,
+    /// or may, and cannot run in the JVM. Call it before what the pass did to the files is
+    /// settled (`bridge/bootstrap_hold.rs`).
+    pub fn settle(env: &mut JNIEnv, plan: &Plan, selected: bool) -> Result<Self, String> {
+        let planned = &plan.bootstrap_planned;
+        let answers = if selected {
+            ask_callbacks(env, planned.iter())?
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            planned.iter().map(|_| None).collect::<Vec<_>>()
+        };
+        let rows: Vec<_> = planned
+            .iter()
+            .zip(answers)
+            .map(|(planned, answer)| {
+                let at_tail = at_bootstrap_tail(&planned.plan);
+                let provider = answer
+                    .as_ref()
+                    .map(|a| a.provider.clone())
+                    .unwrap_or_default();
+                let order = answer.as_ref().map_or(0, |answer| answer.order);
+                let state = match answer {
+                    None => CallbackState::Left("Mixin's selection failed".into()),
+                    Some(answer) if !answer.applies => CallbackState::Absent,
+                    Some(CallbackAnswer {
+                        left: Some(why), ..
+                    }) => CallbackState::Left(why),
+                    Some(_) if planned.turn.is_none() => CallbackState::Left(
+                        "the bootstrap does not reach it at one known time".into(),
+                    ),
+                    // As the pass: with a second mod in `Bootstrap`, or a config plugin, what
+                    // runs before it there and not here is not known to leave it alone.
+                    Some(_) if at_tail && !planned.interpreted => {
+                        CallbackState::Left("what runs before it there is not known".into())
+                    }
+                    Some(_) => CallbackState::Due,
+                };
+                BootstrapCallback {
+                    planned: planned.clone(),
+                    provider,
+                    order,
+                    at_tail,
+                    state,
+                }
+            })
+            .collect();
+        let mut left = Vec::new();
+        let mut due = Vec::new();
+        for row in &rows {
+            let plan = row.planned.plan.clone();
+            match (&row.state, row.planned.turn) {
+                (CallbackState::Left(why), _) => left.push((plan, why.clone())),
+                (CallbackState::Due, Some(turn)) => due.push(DueCallback {
+                    plan,
+                    turn,
+                    inside: !row.at_tail,
+                }),
+                _ => {}
+            }
+        }
+        let client = plan.side == "CLIENT";
+        crate::bridge::try_with(|s| s.settle_bootstrap_callbacks(client, left, due))
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(Self { client, rows })
     }
 
+    /// Run the callbacks the game reaches before the end of `Bootstrap.bootStrap()` (`before`),
+    /// or after it, in its order. Answers the failures; the entrypoints still run, as after a
+    /// failed [`BootstrapTail`] hook, and the callback is counted.
+    pub fn run(&mut self, env: &mut JNIEnv, before: bool) -> Result<Vec<String>, String> {
+        let end = horizon_native_java::bootstrap_end(self.client);
+        let mut turns: Vec<usize> = (0..self.rows.len())
+            .filter(|&at| {
+                let row = &self.rows[at];
+                matches!(row.state, CallbackState::Due)
+                    && !row.at_tail
+                    && (row.planned.turn < end) == before
+            })
+            .collect();
+        if turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        turns.sort_by_key(|&at| (self.rows[at].planned.turn, self.rows[at].order));
+        // A `preLaunch` entrypoint can have added a config: ask again, for the last word.
+        let planned: Vec<_> = turns
+            .iter()
+            .map(|&at| self.rows[at].planned.clone())
+            .collect();
+        let answers = ask_callbacks(env, planned.iter())?;
+        let mut failures = Vec::new();
+        for (index, (at, answer)) in turns.into_iter().zip(answers).enumerate() {
+            let row = &mut self.rows[at];
+            let plan = &row.planned.plan;
+            if let Some(why) = answer.left {
+                crate::bridge::try_with(|s| s.drop_bootstrap_callback(plan, &why))
+                    .map_err(|e| format!("{e:?}"))?;
+                row.state = CallbackState::Left(why);
+                continue;
+            }
+            crate::bridge::try_with(|s| s.open_bootstrap_callback(plan))
+                .map_err(|e| format!("{e:?}"))?;
+            let failure = run_hook(env, "bootstrapCallback", index);
+            let failed = !matches!(failure, Ok(None));
+            crate::bridge::try_with(|s| s.close_bootstrap_callback(failed))
+                .map_err(|e| format!("{e:?}"))?;
+            let failure = failure?;
+            if let Some(text) = &failure {
+                failures.push(format!(
+                    "bootstrap {}#{}: {text}",
+                    plan.callback.owner.replace('/', "."),
+                    plan.callback.name
+                ));
+            }
+            row.state = CallbackState::Ran(failure);
+        }
+        Ok(failures)
+    }
+
+    /// The due callback at the end of `Bootstrap.bootStrap()` that `hook` is.
+    fn at_tail(&mut self, hook: &LaunchHook) -> Option<&mut BootstrapCallback> {
+        self.rows.iter_mut().find(|row| {
+            let callback = &row.planned.plan.callback;
+            row.at_tail
+                && matches!(row.state, CallbackState::Due)
+                && callback.name == hook.handler
+                && callback.owner.replace('/', ".") == hook.mixin
+        })
+    }
+
+    /// One row per callback that applies or may, with why it is counted, if it is.
+    pub fn report(&self) -> Result<Value, String> {
+        let counted = crate::bridge::try_with(|s| s.counted_bootstrap_callbacks().to_vec())
+            .map_err(|e| format!("{e:?}"))?;
+        let rows = self.rows.iter().filter_map(|row| {
+            let plan = &row.planned.plan;
+            let (ran, failed) = match &row.state {
+                CallbackState::Absent => return None,
+                CallbackState::Ran(failure) => (true, failure.clone()),
+                CallbackState::Due | CallbackState::Left(_) => (false, None),
+            };
+            let why = counted.iter().find(|row| row.plan == *plan);
+            Some(json!({
+                "mod": row.provider,
+                "target": format!("{}#{}", plan.target.owner, plan.target.name),
+                "mixin": plan.callback.owner.replace('/', "."),
+                "handler": plan.callback.name,
+                "turn": row.planned.turn,
+                "ran": ran,
+                "failed": failed,
+                "counted": why.map(|row| row.why.clone()),
+            }))
+        });
+        let rows: Vec<Value> = rows.collect();
+        Ok(json!({
+            "not_applied": self.rows.len() - rows.len(),
+            "callbacks": rows,
+        }))
+    }
+}
+
+impl BootstrapTail {
     /// Run the hooks Decaf can run, up to the first failure, which `Some` describes. The
-    /// entrypoints still run after it.
-    pub fn run(&mut self, env: &mut JNIEnv) -> Result<Option<String>, String> {
+    /// entrypoints still run after it. A hook of `callbacks` is not counted unless it fails.
+    pub fn run(
+        &mut self,
+        env: &mut JNIEnv,
+        mut callbacks: Option<&mut BootstrapCallbacks>,
+    ) -> Result<Option<String>, String> {
         let mut failure: Option<String> = None;
         for (index, hook) in self.hooks.iter_mut().enumerate() {
             if hook.left.is_some() {
@@ -2458,8 +2714,29 @@ impl BootstrapTail {
                 continue;
             }
             hook.ran = true;
-            if let Some(text) = run_hook(env, "bootstrapTail", index)? {
+            let mut row = callbacks.as_mut().and_then(|all| all.at_tail(hook));
+            if let Some(row) = &row {
+                crate::bridge::try_with(|s| s.open_bootstrap_callback(&row.planned.plan))
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            let thrown = run_hook(env, "bootstrapTail", index);
+            if let Some(row) = &mut row {
+                let failed = !matches!(thrown, Ok(None));
+                crate::bridge::try_with(|s| s.close_bootstrap_callback(failed))
+                    .map_err(|e| format!("{e:?}"))?;
+                row.state = CallbackState::Ran(thrown.clone().ok().flatten());
+            }
+            if let Some(text) = thrown? {
                 failure = Some(format!("bootstrap {}#{}: {text}", hook.mixin, hook.handler));
+            }
+        }
+        // One the last look at the selection leaves does not run after all.
+        for row in callbacks.iter_mut().flat_map(|all| &mut all.rows) {
+            if row.at_tail && matches!(row.state, CallbackState::Due) {
+                let why = "it is left at the end of the bootstrap";
+                crate::bridge::try_with(|s| s.drop_bootstrap_callback(&row.planned.plan, why))
+                    .map_err(|e| format!("{e:?}"))?;
+                row.state = CallbackState::Left(why.into());
             }
         }
         Ok(failure)

@@ -578,6 +578,8 @@ pub(crate) fn run<'vm>(
         let nested_dir = std::env::temp_dir().join(format!("decaf-hotspot-{}", std::process::id()));
         let jfacts = env.new_string(&args.facts).map_err(|e| e.to_string())?;
         let mut fabric_boot = None;
+        // The mods' callbacks inside the game's bootstrap, once Mixin has selected.
+        let mut bootstrap_callbacks = None;
         if let Some(plan) = &mut fabric {
             // Restrict the refusal window to this open on the dispatch thread.
             // Missing diagnostics must never become an additional launch failure.
@@ -639,9 +641,13 @@ pub(crate) fn run<'vm>(
             // here, or waits for that use (`bridge/bootstrap_hold.rs`): the file epoch it set
             // (`loader/fabric.rs` held it) and its registrations' listener verdicts, against the
             // hooks just settled.
-            crate::runtime::epoch_ladder::stage("bootstrap effects after Mixin selection");
             let pass = plan.bootstrap_pass;
             let selected = opened.is_ok();
+            crate::runtime::epoch_ladder::slot("bootstrap");
+            crate::runtime::epoch_ladder::stage("bootstrap callbacks");
+            bootstrap_callbacks = Some(fabric::BootstrapCallbacks::settle(env, plan, selected)?);
+            crate::runtime::epoch_ladder::slot("open");
+            crate::runtime::epoch_ladder::stage("bootstrap effects after Mixin selection");
             bridge::try_with(|s| s.backend.settle_bootstrap_effects(pass, selected))
                 .map_err(|e| format!("{e:?}"))?;
             opened?;
@@ -696,6 +702,7 @@ pub(crate) fn run<'vm>(
         let mut launch_main = None;
         // Then the end of the game's bootstrap, before the first `main` entrypoint.
         let mut bootstrap_tail = None;
+        let callbacks = &mut bootstrap_callbacks;
         // What a mod adds to the loader's own storage runs in its stage, after the declared entries.
         if fabric.is_some() {
             env.call_static_method("decaf/rt/fabric/LoaderStorage", "enable", "()V", &[])
@@ -720,9 +727,10 @@ pub(crate) fn run<'vm>(
                         .map_err(|e| format!("{e:?}"))?;
                 }
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
-                let failure =
-                    run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
-                failures.extend(failure);
+                let plan = fabric.as_ref();
+                let failed =
+                    run_bootstrap(env, plan, &mut pre_launch, callbacks, &mut bootstrap_tail)?;
+                failures.extend(failed);
             }
             if let Some(plan) = fabric.as_mut()
                 && stage.replace(kind.clone()).as_ref() != Some(kind)
@@ -811,9 +819,10 @@ pub(crate) fn run<'vm>(
             // Only `preLaunch` entrypoints, or none.
             let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
             if failure.is_none() {
-                let failure =
-                    run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
-                failures.extend(failure);
+                let plan = fabric.as_ref();
+                let failed =
+                    run_bootstrap(env, plan, &mut pre_launch, callbacks, &mut bootstrap_tail)?;
+                failures.extend(failed);
             }
             failures.extend(failure);
         }
@@ -1078,6 +1087,10 @@ pub(crate) fn run<'vm>(
             report["mixin_configs"] = json!(plan.configs);
             report["mixin"] = mixin_summary.into();
             report["launch_main"] = launch_main.as_ref().map(fabric::LaunchMain::report).into();
+            report["bootstrap_callbacks"] = match &bootstrap_callbacks {
+                Some(callbacks) => callbacks.report()?,
+                None => serde_json::Value::Null,
+            };
             report["bootstrap_tail"] = bootstrap_tail
                 .as_ref()
                 .map(fabric::BootstrapTail::report)
@@ -1187,20 +1200,31 @@ fn run_launch_main(
     Ok(failure)
 }
 
-/// [`fabric::BootstrapTail`], in the state the game's bootstrap leaves; `Some` when a hook failed.
-fn run_bootstrap_tail(
+/// The game's bootstrap, of which Decaf runs the mods' callbacks: those inside it, then
+/// [`fabric::BootstrapTail`] in the state it leaves, then those the client reaches later. Answers
+/// what failed.
+fn run_bootstrap(
     env: &mut jni::JNIEnv,
     plan: Option<&fabric::Plan>,
     pre_launch: &mut bool,
+    callbacks: &mut Option<fabric::BootstrapCallbacks>,
     report: &mut Option<fabric::BootstrapTail>,
-) -> Result<Option<String>, String> {
+) -> Result<Vec<String>, String> {
+    enter_pre_launch(env, pre_launch, false)?;
+    bridge::try_with(|s| s.begin_bootstrap_callbacks()).map_err(|e| format!("{e:?}"))?;
+    crate::runtime::epoch_ladder::stage("callbacks inside the bootstrap");
+    let mut failures = Vec::new();
+    if let Some(callbacks) = callbacks {
+        failures.extend(callbacks.run(env, true)?);
+    }
+    crate::runtime::epoch_ladder::stage("the end of the bootstrap");
     let left = plan.map_or(&[][..], |plan| plan.bootstrap_left.as_slice());
     let hooks = report.insert(fabric::bootstrap_tail_hooks(env, left)?);
-    if !hooks.ready() {
-        return Ok(None);
+    failures.extend(hooks.run(env, callbacks.as_mut())?);
+    if let Some(callbacks) = callbacks {
+        failures.extend(callbacks.run(env, false)?);
     }
-    enter_pre_launch(env, pre_launch, false)?;
-    hooks.run(env)
+    Ok(failures)
 }
 
 /// The CLI has already serialized the host by teardown. Apply the same delta

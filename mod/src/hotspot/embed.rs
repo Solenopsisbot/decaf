@@ -464,6 +464,10 @@ pub(crate) fn prepare_fabric_with_config(
     selection: Selection,
     config: &crate::hotspot::fabric_config::FabricConfig,
 ) -> Result<Prepared, String> {
+    // This start neither runs nor counts what `loader::run` settles, so it needs the pass.
+    if config.bootstrap_in_jvm {
+        return Err("an embedded start runs the bootstrap callbacks before the JVM".into());
+    }
     let facts = facts::Facts::read(launch.facts)?;
     // A stale shim surface throws where it should count (r21 review F5): refused before any
     // of the pack is seeded, as `decaf-hotspot run` refuses it.
@@ -589,7 +593,8 @@ pub fn start_prepared(
                 // Then the end of the game's bootstrap, as in `loader::run`.
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let before = marks();
-                let failure = fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(env)?;
+                let failure =
+                    fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(env, None)?;
                 if let Some(text) = failure {
                     causes.push(failure_cause(hook_exception(&text), before));
                     failures.push(text);

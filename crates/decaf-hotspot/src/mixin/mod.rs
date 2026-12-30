@@ -24,7 +24,7 @@ pub mod compat;
 pub mod game;
 
 use horizon_native_java::{Host, MethodRef};
-use jni::objects::{JClass, JObjectArray, JString};
+use jni::objects::{JClass, JObjectArray, JString, JValue};
 use jni::sys::jobjectArray;
 use jni::{JNIEnv, NativeMethod};
 use serde_json::Value;
@@ -406,6 +406,25 @@ pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, Str
             method,
             "()[Ljava/lang/String;",
             &[],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::java_error(env))?;
+    string_array(env, &JObjectArray::from(array))
+}
+
+/// [`strings`] of `Entrypoints.<method>(String[])`.
+pub(crate) fn strings_for(
+    env: &mut JNIEnv,
+    method: &str,
+    asked: &[String],
+) -> Result<Vec<String>, String> {
+    let asked = crate::jstrings(env, asked)?;
+    let array = env
+        .call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            method,
+            "([Ljava/lang/String;)[Ljava/lang/String;",
+            &[JValue::Object(&asked)],
         )
         .and_then(|v| v.l())
         .map_err(|_| crate::java_error(env))?;

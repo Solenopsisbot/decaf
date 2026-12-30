@@ -17,7 +17,8 @@
 mod javac_fixture;
 
 use horizon_native_java::{
-    DfuCodecResult, ExecutionBudget, JarComponentType, Nbt, StdHost, Value, content::declarations,
+    DfuCodecResult, ExecutionBudget, Host, JarComponentType, Nbt, StdHost, Value,
+    content::declarations,
 };
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -1129,6 +1130,99 @@ fn the_selected_pass_marks_a_hooked_answer_its_callbacks_got() {
         ("net/minecraft/resources/Identifier", "fromNamespaceAndPath")
     );
     assert!(!pass(false).io_file_unknown("/"), "the interpreter's pass");
+}
+
+/// An embedder that runs the callbacks itself gets each with its turn, and the pass runs, counts
+/// and marks nothing: no class of the mod is initialized here.
+#[test]
+fn the_planned_pass_runs_and_counts_nothing() {
+    let end = |name: &str, at: &str| {
+        let body = register("DATA_COMPONENT_PREDICATE_TYPE", "alpha:end");
+        tail_method_mixin(
+            name,
+            "net.minecraft.server.Bootstrap",
+            "bootStrap",
+            at,
+            &body,
+        )
+    };
+    let fixture = mod_jar(
+        "bootstrap_planned",
+        "alpha",
+        &[
+            (
+                "AlphaPredicates",
+                tail_mixin(
+                    "AlphaPredicates",
+                    "net.minecraft.core.component.predicates.DataComponentPredicates",
+                    &register("DATA_COMPONENT_PREDICATE_TYPE", "alpha:predicate"),
+                ),
+            ),
+            ("AlphaEnd", end("AlphaEnd", "TAIL")),
+            ("AlphaHead", end("AlphaHead", "HEAD")),
+        ],
+    );
+    let mut host = server_host(&fixture);
+    let mut unit = horizon_native_java::BootstrapUnit {
+        runner: &fixture.jar,
+        host: &mut host,
+        sources: vec![&fixture.jar],
+    };
+    let planned = horizon_native_java::plan_selected_bootstrap_injectors(&mut unit);
+    assert!(
+        horizon_native_java::plan_selected_bootstrap_injectors(&mut unit).is_empty(),
+        "one pass per host"
+    );
+    let end = horizon_native_java::bootstrap_end(false).unwrap();
+    let mut seen: Vec<_> = planned
+        .iter()
+        .map(|entry| {
+            (
+                entry.plan.callback.owner.as_str(),
+                entry.turn.map(|turn| turn.cmp(&end)),
+                entry.interpreted,
+            )
+        })
+        .collect();
+    seen.sort();
+    use std::cmp::Ordering::{Equal, Less};
+    assert_eq!(
+        seen,
+        [
+            ("demo/mixin/AlphaEnd", Some(Equal), true),
+            ("demo/mixin/AlphaHead", Some(Equal), false),
+            ("demo/mixin/AlphaPredicates", Some(Less), true),
+        ]
+    );
+    assert!(rows(&host).is_empty() && unknown(&host).is_empty());
+    assert!(!host.io_file_unknown("/"));
+    assert!(host.persistent_class_state_shared().1.is_empty());
+    assert_eq!(host.bootstrap_callbacks_left().len(), 3);
+    let key = host.count_bootstrap_callback(&planned[0].plan);
+    assert_eq!(unknown(&host), BTreeMap::from([(key, 1)]));
+}
+
+/// Which rows a callback's registration finds complete: none of a built-in registry's before the
+/// class that fills it, and none after the freeze. A mod's own registry has no others.
+#[test]
+fn a_registration_is_exact_only_where_the_earlier_rows_are_known() {
+    use horizon_native_java::{bootstrap_end, bootstrap_registration_exact as exact};
+    const COMPONENTS: &str = "net/minecraft/core/component/DataComponents";
+    const TYPES: &str = "minecraft:data_component_type";
+    for client in [false, true] {
+        let ended = |class: &str| {
+            (0..5000)
+                .find(|&turn| horizon_native_java::bootstrap_initialized(client, class, turn))
+                .unwrap()
+        };
+        let components = ended(COMPONENTS);
+        assert!(ended("net/minecraft/core/registries/BuiltInRegistries") < components);
+        assert!(exact(client, TYPES, components));
+        assert!(!exact(client, TYPES, components - 1));
+        assert!(!exact(client, TYPES, bootstrap_end(client).unwrap()));
+        assert!(!exact(client, "minecraft:item", components));
+        assert!(exact(client, "alpha:things", 0));
+    }
 }
 
 /// Callbacks of two mods into different classes run in the order the server's bootstrap finishes

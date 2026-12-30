@@ -21550,12 +21550,10 @@ public class Main {
     );
     assert_eq!(trace["gaps"]["window_closed"], true, "{trace}");
     assert_eq!(trace["gaps"]["incomplete_samples"], json!([]), "{trace}");
-    assert!(
-        trace["bootstrap_pass_changed"]["paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["path"] == "/" && row["what"] == "path_unknown"),
+    // No pass runs before the JVM. The held mark above is of the callback counted after selection.
+    assert_eq!(
+        trace["bootstrap_pass_changed"]["paths"],
+        json!([]),
         "{trace}"
     );
 }
@@ -21934,30 +21932,29 @@ fn bootstrap_tail_runs_before_main_and_keeps_its_count() {
         }
         assert_ne!(report["verdict"], "ran-clean", "{side}: {report}");
     }
-    // Alone in `Bootstrap`, the callback runs in the interpreter's pass: never a second time.
+    // Alone in `Bootstrap`, the callback is as exact here as the entrypoints after it: it runs once,
+    // in the JVM, and nothing is counted (it used to run in the interpreter's pass instead).
     let alone = bootstrap_launch(
         &rt,
         "server",
         json!({"mixins": ["End"]}),
-        json!(["demo.Run::tell"]),
+        json!(["demo.Lib::main", "demo.Run::tell"]),
         false,
         &[],
     );
     assert_eq!(
         bootstrap_hooks(&alone),
-        [(
-            "Lib".to_owned(),
-            false,
-            "the interpreter's bootstrap pass did not leave it to the JVM".to_owned()
-        )],
+        [("Lib".to_owned(), true, String::new())],
         "{alone}"
     );
-    assert_eq!(bootstrap_counts(&alone), 0, "{alone}");
+    assert_eq!(observed(&alone), "preLaunch init read", "{alone}");
+    assert_eq!(alone["unknown_host_calls"], json!([]), "{alone}");
+    assert!(!root_unknown(&alone), "{alone}");
 }
 
 /// A handler into `Bootstrap` and `BuiltInRegistries`, with a second mod in `BuiltInRegistries`
-/// alone: the interpreter's pass runs it for the first and counts it for the second. That count
-/// is not the end of the bootstrap's, so the JVM does not run the handler again.
+/// alone. It is a callback of each target and runs at the end of each, once, as in the game. The
+/// second mod's earlier one is counted, and that count does not make the handler run again.
 #[test]
 fn bootstrap_tail_is_not_run_again_for_a_count_at_another_target() {
     let work = work("bootstrap-tail-targets");
@@ -22012,15 +22009,18 @@ public abstract class Registries {
     let report = rt.launch(&[&boot, &other], "preLaunch,main,server", true, "");
     assert_eq!(
         bootstrap_hooks(&report),
-        [(
-            "Lib".to_owned(),
-            false,
-            "the interpreter's bootstrap pass did not leave it to the JVM".to_owned()
-        )],
+        [("Lib".to_owned(), true, String::new())],
         "{report}"
     );
-    assert!(!observed(&report).contains("init"), "{report}");
-    // It ran for `Bootstrap`; both callbacks into `BuiltInRegistries` are counted.
+    assert_eq!(observed(&report), "preLaunch init init", "{report}");
+    let handlers: Vec<_> = callbacks(&report).0;
+    assert_eq!(handlers.len(), 3, "{report}");
+    for (handler, ran, counted) in handlers {
+        assert_eq!(
+            (ran, counted.is_empty()),
+            (handler == "Lib", handler == "Lib")
+        );
+    }
     assert_eq!(bootstrap_counts(&report), 0, "{report}");
     assert!(
         report["unknown_host_calls"]
@@ -22028,18 +22028,18 @@ public abstract class Registries {
             .unwrap()
             .contains(&json!([
                 "net/minecraft/core/registries/BuiltInRegistries#bootStrap",
-                2
+                1
             ])),
         "{report}"
     );
 }
 
-/// One mod's two hooks at the end: the pass runs the first, and counts the second because its
-/// config has a plugin. The first set the interpreter's statics, not the JVM's, so the second
-/// stays counted and does not run. Without the first, it runs.
+/// One mod's two hooks at the end, the second counted because its config has a plugin. Both run in
+/// the JVM, in order, so the second finds the statics the first set. When the interpreter's pass ran
+/// the first one, the second could not follow it.
 #[test]
-fn bootstrap_tail_does_not_run_after_a_hook_the_interpreter_ran() {
-    let work = work("bootstrap-tail-after-interpreter");
+fn bootstrap_tail_runs_two_hooks_in_one_universe() {
+    let work = work("bootstrap-tail-two");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
@@ -22089,22 +22089,12 @@ fn bootstrap_tail_does_not_run_after_a_hook_the_interpreter_ran() {
             assert_eq!(
                 bootstrap_hooks(&report),
                 [
-                    (
-                        "Next".to_owned(),
-                        false,
-                        "the interpreter's bootstrap pass did not leave it to the JVM".to_owned()
-                    ),
-                    (
-                        "Lib".to_owned(),
-                        false,
-                        "it runs after demo.mixin.First#Next, which does not run in the JVM"
-                            .to_owned()
-                    )
+                    ("Next".to_owned(), true, String::new()),
+                    ("Lib".to_owned(), true, String::new())
                 ],
                 "{report}"
             );
-            let seen = observed(&report);
-            assert!(!seen.contains("init") && !seen.contains("next"), "{report}");
+            assert_eq!(observed(&report), "preLaunch next init read", "{report}");
         } else {
             assert_eq!(
                 bootstrap_hooks(&report),
@@ -22257,6 +22247,314 @@ fn bootstrap_tail_keeps_order_and_refuses_what_may_divert_it() {
         );
         assert!(bootstrap_counts(&report) >= 2, "{mixin}: {report}");
     }
+}
+
+/// A Mixin of `demo.mixin` into the game class `target`.
+fn game_mixin(name: &str, target: &str, members: &str) -> (String, String) {
+    let (path, text) = main_mixin(name, "", members);
+    (path, text.replace("net.minecraft.server.Main", target))
+}
+
+/// A handler at `point` of the target's static initializer with `body`.
+fn at_initializer(name: &str, point: &str, body: &str) -> String {
+    format!(
+        "@Inject(method = \"<clinit>\", {point}) private static void {name}(CallbackInfo ci) {{ {body} }}"
+    )
+}
+
+/// `[handler, ran, why it is counted]` of each callback inside the bootstrap, and how many the
+/// selection does not apply.
+fn callbacks(report: &Value) -> (Vec<(String, bool, String)>, u64) {
+    let all = &report["bootstrap_callbacks"];
+    let rows = all["callbacks"].as_array().unwrap().iter();
+    let rows = rows.map(|row| {
+        (
+            row["handler"].as_str().unwrap().to_owned(),
+            row["ran"].as_bool().unwrap(),
+            row["counted"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
+    (rows.collect(), all["not_applied"].as_u64().unwrap())
+}
+
+/// The classes the callbacks below use: `Once` tells when it is initialized, `Writes` writes a
+/// file and `Reads` reads it back.
+const CALLBACK_CLASSES: [(&str, &str); 5] = [
+    (
+        "demo/Once.java",
+        r#"package demo; public class Once { public static final Object MADE = Log.LOG.add("once"); }"#,
+    ),
+    (
+        "demo/Early.java",
+        r#"package demo; public class Early { public static final Object MADE = Log.LOG.add("early"); }"#,
+    ),
+    (
+        "demo/Writes.java",
+        r#"package demo; public class Writes { public static void init() {
+    try {
+        java.nio.file.Files.createDirectories(java.nio.file.Path.of("config"));
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/boot.txt"), "written");
+    } catch (java.io.IOException e) { throw new RuntimeException(e); }
+} }"#,
+    ),
+    (
+        "demo/Reads.java",
+        r#"package demo; public class Reads {
+    public static void file() {
+        try {
+            Log.LOG.add(java.nio.file.Files.readString(java.nio.file.Path.of("config/boot.txt")));
+        } catch (java.nio.file.NoSuchFileException e) { Log.LOG.add("absent"); }
+        catch (java.io.IOException e) { Log.LOG.add("error"); }
+    }
+    public static void once() { Object made = Once.MADE; Log.LOG.add("main"); }
+    public static void game() throws Exception { Class.forName("net.minecraft.world.Difficulty"); }
+}"#,
+    ),
+    (
+        "demo/Fails.java",
+        r#"package demo; public class Fails { public static void init() { throw new IllegalStateException("broken"); } }"#,
+    ),
+];
+
+const COMPONENTS: &str = "net.minecraft.core.component.DataComponents";
+
+/// A server launch of one jar with the fixture's `mixins`, `plugin` and entrypoints.
+fn callback_launch(
+    rt: &Runtime,
+    mixins: &[&str],
+    plugin: Option<&str>,
+    early: &str,
+    main: &[&str],
+) -> Value {
+    let mut classes = vec!["demo/Log", "demo/Run"];
+    classes.extend(CALLBACK_CLASSES.map(|(path, _)| path.strip_suffix(".java").unwrap()));
+    let mixed: Vec<String> = mixins.iter().map(|m| format!("demo/mixin/{m}")).collect();
+    classes.extend(mixed.iter().map(String::as_str));
+    let mut config = json!({"required": true, "package": "demo.mixin", "mixins": mixins});
+    if let Some(plugin) = plugin {
+        config["plugin"] = plugin.into();
+        classes.push("demo/Plug");
+    }
+    let jar = rt.jar(
+        "callbacks.jar",
+        json!({"schemaVersion":1,"id":"boot","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":[early],"main":main}}),
+        &classes,
+        vec![("boot.mixins.json", config.to_string().into_bytes())],
+    );
+    rt.launch(&[&jar], "preLaunch,main,server", true, "")
+}
+
+/// The game folder is wholly unknown after the entrypoints.
+fn root_unknown(report: &Value) -> bool {
+    report["fabric_boot"]["after_entrypoints"]["root_unknown"] == true
+}
+
+/// Callbacks at the end of static initializers run in the JVM, once, after `preLaunch` and in the
+/// bootstrap's order, not the config's. Each class they use is initialized once, what one writes
+/// is what a later read finds, and nothing is counted or unknown.
+#[test]
+fn callbacks_inside_the_bootstrap_run_once_in_the_jvm() {
+    let work = work("bootstrap-callbacks");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    const REGISTRIES: &str = "net.minecraft.core.registries.BuiltInRegistries";
+    let uses = |class: &str| format!("Object made = demo.{class}.MADE;");
+    launch_main_fixture(
+        &rt,
+        &[
+            game_mixin(
+                "Late",
+                COMPONENTS,
+                &at_initializer("late", TAIL, &uses("Once")),
+            ),
+            game_mixin(
+                "Soon",
+                REGISTRIES,
+                &at_initializer("soon", r#"at = @At("RETURN")"#, &uses("Early")),
+            ),
+            game_mixin(
+                "Files",
+                COMPONENTS,
+                &at_initializer("files", TAIL, "demo.Writes.init();"),
+            ),
+        ],
+        &CALLBACK_CLASSES,
+    );
+    let main = ["demo.Reads::once", "demo.Reads::file", "demo.Run::tell"];
+    let report = callback_launch(
+        &rt,
+        &["Late", "Soon", "Files"],
+        None,
+        "demo.Run::early",
+        &main,
+    );
+    assert_eq!(
+        observed(&report),
+        "preLaunch early once main written",
+        "{report}"
+    );
+    let ran = |handler: &str| (handler.to_owned(), true, String::new());
+    assert_eq!(
+        callbacks(&report),
+        (vec![ran("late"), ran("soon"), ran("files")], 0),
+        "{report}"
+    );
+    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
+    assert!(!root_unknown(&report), "{report}");
+}
+
+/// A callback Decaf cannot run as it is stays counted and is not run, and the folder is unknown
+/// from the end of `preLaunch` on. One a plugin turns down is no callback of the game's.
+#[test]
+fn callbacks_that_need_the_game_class_stay_counted() {
+    let work = work("bootstrap-callbacks-left");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let once = "Object made = demo.Once.MADE;";
+    let handler = |point: &str, body: &str| at_initializer("handler", point, body);
+    launch_main_fixture(
+        &rt,
+        &[
+            game_mixin("Fine", COMPONENTS, &handler(TAIL, once)),
+            game_mixin(
+                "Callback",
+                COMPONENTS,
+                &handler(TAIL, r#"demo.Log.LOG.add(ci.getId());"#),
+            ),
+            game_mixin(
+                "Shadows",
+                COMPONENTS,
+                &format!(
+                    "@Shadow private static Object CODEC; {}",
+                    handler(TAIL, "demo.Log.LOG.add(String.valueOf(CODEC));")
+                ),
+            ),
+            game_mixin(
+                "Branches",
+                COMPONENTS,
+                &handler(TAIL, "if (demo.Log.LOG.isEmpty()) demo.Writes.init();"),
+            ),
+            game_mixin("Head", COMPONENTS, &handler(r#"at = @At("HEAD")"#, once)),
+            game_mixin(
+                "Cancels",
+                COMPONENTS,
+                &handler(r#"at = @At("TAIL"), cancellable = true"#, once),
+            ),
+            game_mixin(
+                "Nowhere",
+                "net.minecraft.world.NeverLoaded",
+                &handler(TAIL, once),
+            ),
+        ],
+        &[
+            &CALLBACK_CLASSES[..],
+            &[("demo/Plug.java", &plugin("", "return false;"))],
+        ]
+        .concat(),
+    );
+    let main = ["demo.Reads::file", "demo.Run::tell"];
+    let own = "it uses more than static members and new objects of the mods";
+    for (mixin, why) in [
+        ("Callback", own),
+        ("Shadows", own),
+        ("Branches", own),
+        ("Head", "it is not at the end of <clinit>"),
+        ("Cancels", "demo.mixin.Cancels may cancel <clinit>"),
+        (
+            "Nowhere",
+            "the bootstrap does not reach it at one known time",
+        ),
+    ] {
+        let report = callback_launch(&rt, &[mixin], None, "demo.Run::early", &main);
+        assert_eq!(
+            callbacks(&report),
+            (vec![("handler".to_owned(), false, why.to_owned())], 0),
+            "{mixin}: {report}"
+        );
+        let counts = report["unknown_host_calls"].to_string();
+        assert!(counts.contains("#<clinit>\",1]"), "{mixin}: {report}");
+        assert_eq!(
+            report["fabric_boot"]["after_open"]["root_unknown"], false,
+            "{mixin}: {report}"
+        );
+        assert!(root_unknown(&report), "{mixin}: {report}");
+        // The file it may have written is not said to be absent.
+        assert!(!report.to_string().contains("absent"), "{mixin}: {report}");
+        assert!(!observed(&report).contains("once"), "{mixin}: {report}");
+    }
+    let turned_down = callback_launch(&rt, &["Fine"], Some("demo.Plug"), "demo.Run::early", &main);
+    assert_eq!(callbacks(&turned_down), (vec![], 1), "{turned_down}");
+    assert_eq!(observed(&turned_down), "preLaunch absent", "{turned_down}");
+    assert!(!root_unknown(&turned_down), "{turned_down}");
+}
+
+/// A mod that uses the game in `preLaunch` may have run the callback there: it is counted, and
+/// still runs once. So is one that fails; the entrypoints run after it.
+#[test]
+fn callbacks_out_of_their_time_or_failed_are_counted() {
+    let work = work("bootstrap-callbacks-counted");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shim = write(
+        &work.0.join("shims/net/minecraft/world/Difficulty.java"),
+        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
+    );
+    javac(&[], &[shim], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        E net/minecraft/world/Difficulty HARD 1\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
+    )
+    .unwrap();
+    launch_main_fixture(
+        &rt,
+        &[
+            game_mixin(
+                "Fine",
+                COMPONENTS,
+                &at_initializer("handler", TAIL, "Object made = demo.Once.MADE;"),
+            ),
+            game_mixin(
+                "Fails",
+                COMPONENTS,
+                &at_initializer("handler", TAIL, "demo.Fails.init();"),
+            ),
+        ],
+        &CALLBACK_CLASSES,
+    );
+    let late = callback_launch(
+        &rt,
+        &["Fine"],
+        None,
+        "demo.Reads::game",
+        &["demo.Run::tell"],
+    );
+    assert_eq!(observed(&late), "once", "{late}");
+    let (rows, _) = callbacks(&late);
+    assert!(rows[0].1 && rows[0].2.ends_with("came before it"), "{late}");
+    assert!(root_unknown(&late), "{late}");
+
+    let main = ["demo.Run::run", "demo.Run::tell"];
+    let failed = callback_launch(&rt, &["Fails"], None, "demo.Run::early", &main);
+    assert_eq!(observed(&failed), "preLaunch main", "{failed}");
+    assert_eq!(
+        callbacks(&failed).0,
+        [("handler".to_owned(), true, "it failed".to_owned())],
+        "{failed}"
+    );
+    assert!(
+        failed["failed"][0].as_str().unwrap().starts_with(
+            "bootstrap demo.mixin.Fails#handler: java.lang.IllegalStateException: broken"
+        ),
+        "{failed}"
+    );
+    assert!(root_unknown(&failed), "{failed}");
 }
 
 /// Hooks at the end that fail, each with its Mixin, its handler, how its reason starts and the

@@ -322,6 +322,7 @@ impl State {
         let brush_unseen = self.backend.brush_behavior_exposed;
         let set_unseen = self.backend.valid_blocks_unseen;
         self.backend.note_hooked_route_entry(&route);
+        self.enter_window(&route.member)?;
         if !set_unseen && super::valid_blocks::adds(&route.member) {
             // `boxed_answer` marks it, unless the receiver turns out to be another type.
             self.backend.valid_blocks_unseen = false;
@@ -353,6 +354,7 @@ impl State {
             ));
         }
         self.backend.note_hooked_route_entry(&route);
+        self.enter_window(&route.member)?;
         if super::entity_data::needs_boxed_route(&route.member) {
             return self.count_entity_call(&route.member);
         }
@@ -509,8 +511,11 @@ pub(super) static FAST_ROUTE_NOTES_DUE: AtomicBool = AtomicBool::new(true);
 
 impl State {
     /// [`Backend::note_hooked_route_entry`] for a route the `call` native answers in Java.
-    pub(super) fn note_fast_route_entry(&mut self, id: i32) {
+    ///
+    /// An error sends the call to its route, which counts it (`bootstrap_window.rs`).
+    pub(super) fn note_fast_route_entry(&mut self, id: i32) -> Result<(), Fail> {
         if let Some(route) = self.routes.get(id) {
+            self.fast_in_window(&route.member)?;
             self.backend.note_hooked_route_entry(route);
         }
         // The runtime's view, which is the one the note reads: the host's own file table only
@@ -520,9 +525,11 @@ impl State {
             .session
             .as_mut()
             .is_some_and(|session| session.enter().file_epoch().0)
+            && !self.backend.window.pending()
         {
             FAST_ROUTE_NOTES_DUE.store(false, Ordering::Release);
         }
+        Ok(())
     }
     /// Before a boxed `route` is dispatched: proves to the host which of its Java arguments
     /// (`raw`, converted to `args`) are objects whose class hierarchy, as the JVM gives it, holds
