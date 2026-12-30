@@ -2712,7 +2712,8 @@ impl BootstrapCallbacks {
             .collect();
         let mut this = Self {
             client,
-            selected,
+            // A failure so far stops the launch before anything of the bootstrap.
+            selected: selected && plan.bootstrap_failures.is_empty(),
             rows,
         };
         let unplanned = this.unplanned(env)?;

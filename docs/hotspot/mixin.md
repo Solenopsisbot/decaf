@@ -1360,7 +1360,8 @@ never considered for that Mixin says that the annotations were misread, not that
 absent: it is counted. The other way round, every injector of every selected Mixin into a game class
 is read with its refmaps (`BootstrapTail.selected`), whatever its kind. One that the bootstrap would
 run and that the list lacks is counted too. So is, once, a config that cannot be listed because it
-was added after the selection. Both are asked again when the bootstrap starts. What a Mixin merges
+was added after the selection. A listed Mixin that no jar has is none: Mixin goes on without it. Both
+are asked again when the bootstrap starts. What a Mixin merges
 into the target without an injector (an `@Overwrite`, its own static initializer) is not counted here.
 
 A callback is due when it is a plain static `@Inject` at `TAIL` (or `RETURN` of a static initializer,

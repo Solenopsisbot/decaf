@@ -244,7 +244,11 @@ final class BootstrapTail {
             }
             if (targets.isEmpty()) {
                 // Mixin applies it nowhere, or to other classes. Without any target it may be anywhere.
-                if (cells[1].equals("0") && cells[2].equals("-")) unread.add(mixin + " has no readable target");
+                // A config may list a Mixin that no jar has: Mixin logs it and goes on without it.
+                if (cells[1].equals("0") && cells[2].equals("-")
+                        && Service.supplied(mixin.replace('.', '/')) != null) {
+                    unread.add(mixin + " has no readable target");
+                }
                 continue;
             }
             ClassModel model;
