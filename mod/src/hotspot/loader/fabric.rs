@@ -85,6 +85,9 @@ pub struct Plan {
     /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
+    /// How many of `source_paths`' pairs come before Loader's own nested MixinExtras in Knot's
+    /// order, which sorts it among the mods by its id (`FabricSources.loaderModAt`).
+    loader_mod_at: i32,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -266,6 +269,7 @@ impl Plan {
             paths: self.paths.to_vec(),
             jar_owner_mods: self.jar_owner_mods.to_vec(),
             source_paths: self.source_paths.to_vec(),
+            loader_mod_at: self.loader_mod_at,
             entries: self
                 .entries
                 .iter()
@@ -447,6 +451,13 @@ impl Plan {
             ),
             None => (JObject::null(), JObject::null()),
         };
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "loaderModAt",
+            "(I)V",
+            &[JValue::Int(self.loader_mod_at)],
+        )
+        .map_err(|_| crate::hotspot::java_error(env))?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
@@ -1289,6 +1300,18 @@ fn fabric_semantic_friendly(text: &str) -> Option<String> {
     Some(friendly)
 }
 
+/// How many of the mods `ids` come before Loader's own nested MixinExtras in Knot's order:
+/// `ModResolver` sorts every selected mod by its id, nested ones and that one alike, and
+/// `fabric.debug.loadLate` (`late`) then moves its ids to the end in its own order.
+fn mods_before_loader_mod<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    late: Option<&BTreeMap<&str, usize>>,
+) -> i32 {
+    let rank = |id: &str| late.and_then(|late| late.get(id).copied());
+    let loader_mod = (rank("mixinextras"), "mixinextras");
+    ids.filter(|id| (rank(id), *id) < loader_mod).count() as i32
+}
+
 /// Fabric Loader 0.20.1's built-in mods: their metadata is `BuiltinModMetadata` (in a
 /// `BuiltinMetadataWrapper`) or the loader's own document, never a jar of the run's, so a jar
 /// claiming one of these ids is never answered exactly.
@@ -1680,6 +1703,12 @@ fn resolve(
             }
         }
     }
+    let loader_mod_at = mods_before_loader_mod(
+        providers
+            .iter()
+            .map(|jar| jar.fabric_id.as_deref().unwrap_or_default()),
+        late.as_ref(),
+    );
     config.configure_plugins(providers.iter_mut());
     let primary = &providers[0];
     let nodes = providers
@@ -2105,6 +2134,7 @@ fn resolve(
             paths: urls,
             jar_owner_mods,
             source_paths,
+            loader_mod_at,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),
