@@ -1630,3 +1630,44 @@ fn b3_clinit_edges_no_slicing_pure_external_and_sealed_virtual_dispatch() {
     );
     assert!(ext_meth.admits_game_member(&style_is_bold));
 }
+
+#[test]
+fn b4_mixin_accessor_getter_and_unique_method_count_static_final_array_field() {
+    const MAP_COLOR: &str = "net/minecraft/world/level/material/MapColor";
+    let arr_field = member((
+        MAP_COLOR,
+        "MATERIAL_COLORS",
+        "[Lnet/minecraft/world/level/material/MapColor;",
+    ));
+    let classes = compile(&[
+        (
+            "MapColorAccessor",
+            "@Mixin(targets = \"net.minecraft.world.level.material.MapColor\") \
+             public interface MapColorAccessor { @Accessor(\"MATERIAL_COLORS\") Object[] getColors(); }",
+        ),
+        (
+            "MapColorMutator",
+            "@Mixin(targets = \"net.minecraft.world.level.material.MapColor\") \
+             public abstract class MapColorMutator { @Shadow private static Object[] MATERIAL_COLORS; public static void corrupt() { MATERIAL_COLORS[0] = null; } }",
+        ),
+    ]);
+    let clean = launch(&classes, &[], &[], &[]);
+    assert!(
+        clean.admits_game_member(&arr_field),
+        "B4 precondition: clean launch must admit MapColor.MATERIAL_COLORS"
+    );
+
+    // 1. A Mixin @Accessor *getter* on a final array field exposes the live mutable array.
+    let accessor_getter = launch(&classes, &[("MapColorAccessor", &[MAP_COLOR])], &[], &[]);
+    assert!(
+        !accessor_getter.admits_game_member(&arr_field),
+        "B4: Mixin @Accessor getter on final array field must count"
+    );
+
+    // 2. A Mixin merged method on MapColor can mutate @Shadow MATERIAL_COLORS elements via aastore.
+    let unique_mutator = launch(&classes, &[("MapColorMutator", &[MAP_COLOR])], &[], &[]);
+    assert!(
+        !unique_mutator.admits_game_member(&arr_field),
+        "B4: Mixin array element mutator on MapColor must count"
+    );
+}

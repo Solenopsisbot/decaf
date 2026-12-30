@@ -511,13 +511,25 @@ fn stores(m: &SelectedMixin, field: &Field) -> Option<String> {
     if s.added_fields.iter().any(named) {
         return Some("it adds a field of that name".into());
     }
+    let is_array = field.descriptor.starts_with('[');
     let written = |member: &MemberSummary| member.walked.may_write(field.name, field.descriptor);
     s.members
         .iter()
         .find(|member| match member.role {
             Role::Accessor => {
-                member.descriptor.ends_with(")V")
+                (is_array || member.descriptor.ends_with(")V"))
                     && (member.selectors.iter()).any(|sel| sel.may_select(field.name))
+            }
+            // Any non-read-only Mixin member on the owner of an array-typed field can obtain
+            // the array via @Shadow or direct access and mutate its elements without putfield/putstatic.
+            _ if is_array => {
+                !matches!(member.role, Role::Shadow | Role::Accessor)
+                    && !only_reads(member)
+                    && !matches!(
+                        member.role,
+                        Role::Initializer | Role::StaticInitializer
+                            if initializer_safe(s, member)
+                    )
             }
             _ if field.open => written(member),
             // The JVM lets a final field be stored by the instructions of its class's own
@@ -926,7 +938,7 @@ impl StdHost {
                 if let Some(why) = stored(owner) {
                     return Some(why);
                 }
-                if open && !fixed {
+                if (open || descriptor.starts_with('[')) && !fixed {
                     // A Mixin below may store what its target inherits.
                     let Some(targets) = targets(selection, runs) else {
                         return Some("target cache lock poisoned".into());

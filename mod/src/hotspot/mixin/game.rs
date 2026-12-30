@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SERVICE: &str = "decaf/rt/mixin/impl/Service";
-const CACHE_MAGIC: &[u8; 8] = b"DCGC0017";
+const CACHE_MAGIC: &[u8; 8] = b"DCGC0018";
 
 /// One manifest `Class-Path` token recorded for cache validation: `(jar_idx, token,
 /// resolved_path_idx)` where `resolved_path_idx` is `None` if the sibling file was absent during

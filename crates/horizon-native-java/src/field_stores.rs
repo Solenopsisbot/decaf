@@ -31,7 +31,7 @@ use crate::{ClassFile, Cp, MethodRef};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bumped whenever the scan's soundness rules change (for `Selection::feed_cache_schema`).
-pub(crate) const SCHEMA_VERSION: &[u8] = b"field-stores-v3";
+pub(crate) const SCHEMA_VERSION: &[u8] = b"field-stores-v4";
 
 /// What [`FieldScan::finish`] proved about field stores across a launch's mod jars.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,9 +100,18 @@ pub struct FieldScan {
     /// Direct bytecode stores that name a class which does not declare an asked field:
     /// `(class, name:descriptor)`.
     inherited: BTreeSet<(String, String)>,
+    /// Direct bytecode reads (`getstatic`/`getfield`) of array-typed fields on a class that may
+    /// inherit a watched game array field: `(class, name:descriptor)`.
+    inherited_array_reads: BTreeSet<(String, String)>,
     /// Reflective `getField` / `getFields` on a class that may inherit game fields:
     /// `(class, Option<field_name>)`.
     inherited_reflective: BTreeSet<(String, Option<String>)>,
+    /// Classes targeted by `Method.invoke`, `Constructor.newInstance`,
+    /// `Lookup.{findVirtual,findStatic,findSpecial,findConstructor}`, or a non-`ConstantBootstraps`
+    /// `ConstantDynamic` bootstrap method. Resolved in `finish()`: scanned non-game mod classes
+    /// whose bytecode was itself scanned are safe; game classes, subclasses of game classes, or
+    /// unscanned JDK/library classes fail closed.
+    method_handle_targets: BTreeSet<String>,
     broken: Option<String>,
 }
 
@@ -153,22 +162,16 @@ impl FieldScan {
             .collect();
         let class = self.classes.entry(file.name.clone()).or_default();
         class.push((file.super_name.clone(), has));
+        self.scan_constant_pool(&file);
         for method in &file.methods {
             let Some(code) = method.code.as_deref() else {
                 continue;
             };
-            let Some(stores) = puts(&file, code) else {
-                self.broken = Some(format!("unreadable code in {entry}"));
-                return;
-            };
-            for (owner, member) in stores {
-                if self.fields.get(&owner).is_some_and(|f| f.contains(&member)) {
-                    self.stores.direct.insert(format!("{owner}#{member}"));
-                } else if self.owners.contains_key(&member) {
-                    self.inherited.insert((owner, member));
-                }
-            }
-            if !self.scan_reflective(&file, code) {
+            let handlers = file
+                .exception_handlers(&method.name, &method.descriptor)
+                .ok()
+                .unwrap_or_default();
+            if !self.scan_method(&file, code, &handlers) {
                 self.broken = Some(format!("unreadable code in {entry}"));
                 return;
             }
@@ -176,117 +179,601 @@ impl FieldScan {
         self.named(&file);
     }
 
-    /// Scan bytecode calls to reflection, `MethodHandles.Lookup`, `Atomic*FieldUpdater`, and
-    /// `Unsafe`. Returns `false` if the bytecode cannot be decoded.
-    fn scan_reflective(&mut self, file: &ClassFile, code: &[u8]) -> bool {
-        let Some(targets) = branch_targets(code) else {
+    /// Scan constant-pool `ConstantDynamic` (tag 17) and field `MethodHandle` (tag 15) entries.
+    fn scan_constant_pool(&mut self, file: &ClassFile) {
+        for entry in &file.pool {
+            match entry {
+                Cp::Dynamic { bootstrap, nt } => {
+                    self.check_constant_dynamic(file, *bootstrap, *nt);
+                }
+                Cp::MethodHandle {
+                    reference_kind,
+                    reference_index,
+                } => match reference_kind {
+                    // REF_putField (3) / REF_putStatic (4)
+                    3 | 4 => match file.field_ref(*reference_index) {
+                        Ok(field) => {
+                            let member = format!("{}:{}", field.name, field.descriptor);
+                            self.record_direct_put(&field.owner, &member);
+                        }
+                        Err(_) => self.stores.any_reflective = true,
+                    },
+                    // REF_getField (1) / REF_getStatic (2): array field reads expose mutable elements.
+                    1 | 2 => match file.field_ref(*reference_index) {
+                        Ok(field) if field.descriptor.starts_with('[') => {
+                            let member = format!("{}:{}", field.name, field.descriptor);
+                            self.record_array_read(&field.owner, &member);
+                        }
+                        Ok(_) => {}
+                        Err(_) => self.stores.any_reflective = true,
+                    },
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn check_constant_dynamic(&mut self, file: &ClassFile, bootstrap: u16, nt: u16) {
+        let Some(bsm) = file.bootstrap_methods.get(usize::from(bootstrap)) else {
+            self.stores.any_reflective = true;
+            return;
+        };
+        let (nt_name, nt_desc) = match file.pool.get(usize::from(nt)) {
+            Some(Cp::NameType { name, descriptor }) => match (
+                file.pool.get(usize::from(*name)),
+                file.pool.get(usize::from(*descriptor)),
+            ) {
+                (Some(Cp::Utf8(n)), Some(Cp::Utf8(d))) => (n.as_str(), d.as_str()),
+                _ => {
+                    self.stores.any_reflective = true;
+                    return;
+                }
+            },
+            _ => {
+                self.stores.any_reflective = true;
+                return;
+            }
+        };
+        let bsm_ref = match file.pool.get(usize::from(bsm.method_ref)) {
+            Some(Cp::MethodHandle {
+                reference_index, ..
+            }) => match file.method_ref(*reference_index) {
+                Ok(m) => m,
+                Err(_) => {
+                    self.stores.any_reflective = true;
+                    return;
+                }
+            },
+            _ => {
+                self.stores.any_reflective = true;
+                return;
+            }
+        };
+        if bsm_ref.owner == "java/lang/invoke/ConstantBootstraps" {
+            match bsm_ref.name.as_str() {
+                "fieldVarHandle" | "staticFieldVarHandle" => {
+                    let cls = bsm
+                        .arguments
+                        .first()
+                        .and_then(|&idx| pool_class_name(file, idx));
+                    self.record_reflective_lookup(cls.as_deref(), Some(nt_name), true);
+                }
+                "arrayVarHandle" => {
+                    let cls = bsm
+                        .arguments
+                        .first()
+                        .and_then(|&idx| pool_class_name(file, idx));
+                    self.mark_array_fields(cls.as_deref());
+                }
+                "getStaticFinal" => {
+                    let cls = match bsm.arguments.first() {
+                        Some(&idx) => pool_class_name(file, idx),
+                        None => Some(file.name.clone()),
+                    };
+                    if nt_desc.starts_with('[') || cls.is_none() {
+                        self.record_reflective_lookup(cls.as_deref(), Some(nt_name), true);
+                    }
+                }
+                "nullConstant" | "primitiveClass" | "enumConstant" | "explicitCast" => {}
+                "invoke" => match bsm
+                    .arguments
+                    .first()
+                    .and_then(|&idx| file.pool.get(usize::from(idx)))
+                {
+                    Some(Cp::MethodHandle {
+                        reference_kind,
+                        reference_index,
+                    }) if matches!(reference_kind, 5..=9) => {
+                        match file.method_ref(*reference_index) {
+                            Ok(m) => {
+                                self.method_handle_targets.insert(m.owner);
+                            }
+                            Err(_) => self.stores.any_reflective = true,
+                        }
+                    }
+                    _ => self.stores.any_reflective = true,
+                },
+                _ => self.stores.any_reflective = true,
+            }
+        } else {
+            self.method_handle_targets.insert(bsm_ref.owner);
+        }
+    }
+
+    fn record_direct_put(&mut self, owner: &str, member: &str) {
+        if self
+            .fields
+            .get(owner)
+            .is_some_and(|f| f.contains(member))
+        {
+            self.stores.direct.insert(format!("{owner}#{member}"));
+        } else if self.owners.contains_key(member) {
+            self.inherited.insert((owner.to_owned(), member.to_owned()));
+        }
+    }
+
+    fn record_array_read(&mut self, owner: &str, member: &str) {
+        if self
+            .fields
+            .get(owner)
+            .is_some_and(|f| f.contains(member))
+        {
+            self.stores.reflective.insert(format!("{owner}#{member}"));
+        } else if self.owners.contains_key(member) {
+            self.inherited_array_reads
+                .insert((owner.to_owned(), member.to_owned()));
+        }
+    }
+
+    fn mark_array_fields(&mut self, arr_desc: Option<&str>) {
+        let primitive_exact = arr_desc.filter(|d| {
+            matches!(
+                *d,
+                "[Z" | "[B" | "[C" | "[S" | "[I" | "[J" | "[F" | "[D"
+            )
+        });
+        for (owner, members) in &self.fields {
+            for member in members {
+                let Some(desc) = member.split(':').nth(1) else {
+                    continue;
+                };
+                if !desc.starts_with('[') {
+                    continue;
+                }
+                let matches = match primitive_exact {
+                    Some(exact) => desc == exact,
+                    None => match arr_desc {
+                        Some(d) if d.starts_with('[') => {
+                            // Java reference arrays are covariant (e.g. Object[] covers MapColor[]),
+                            // while primitive arrays are invariant.
+                            !matches!(
+                                desc,
+                                "[Z" | "[B" | "[C" | "[S" | "[I" | "[J" | "[F" | "[D"
+                            )
+                        }
+                        _ => true,
+                    },
+                };
+                if matches {
+                    self.stores.reflective.insert(format!("{owner}#{member}"));
+                }
+            }
+        }
+    }
+
+    /// Basic-block operand-stack scan of one method: records direct field stores, array-field
+    /// reads, and every reflective / `MethodHandles` / `VarHandle` / `Atomic*FieldUpdater` /
+    /// reflection-helper / `Unsafe` call using exact JVM operand-stack slots (never fragile
+    /// instruction-count offsets). Returns `false` if the bytecode cannot be decoded.
+    fn scan_method(
+        &mut self,
+        file: &ClassFile,
+        code: &[u8],
+        handlers: &[crate::ExceptionHandler],
+    ) -> bool {
+        use crate::reference_identity::{fixed_effect, instruction_length, words};
+        let Some(mut targets) = branch_targets(code) else {
             return false;
         };
+        for h in handlers {
+            targets.insert(usize::from(h.handler_pc));
+        }
+        let mut stack: Vec<Slot> = Vec::new();
         let mut pc = 0usize;
-        let mut prev_pcs: Vec<(usize, u8)> = Vec::new();
         while pc < code.len() {
             if targets.contains(&pc) {
-                prev_pcs.clear();
+                stack.clear();
             }
             let op = code[pc];
-            if matches!(op, 0xb6..=0xb9) {
-                let Some(bytes) = code.get(pc + 1..pc + 3) else {
-                    return false;
-                };
-                let at = u16::from_be_bytes([bytes[0], bytes[1]]);
-                let Ok(call) = file.method_ref(at) else {
-                    return false;
-                };
-                self.check_reflective_call(file, code, &prev_pcs, &call);
+            let Some(len) = instruction_length(code, pc) else {
+                return false;
+            };
+            let u2 = |off: usize| -> Option<u16> {
+                code.get(pc + off..pc + off + 2)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            };
+            match op {
+                0x12 | 0x13 => {
+                    let Some(at) = ldc_index(code, pc, op) else {
+                        return false;
+                    };
+                    let slot = match file.pool.get(usize::from(at)) {
+                        Some(Cp::String(text)) => match file.pool.get(usize::from(*text)) {
+                            Some(Cp::Utf8(s)) => Slot::Str(s.to_string()),
+                            _ => Slot::Unknown,
+                        },
+                        Some(Cp::Class(name)) => match file.pool.get(usize::from(*name)) {
+                            Some(Cp::Utf8(s)) => Slot::Class(s.to_string()),
+                            _ => Slot::Unknown,
+                        },
+                        _ => Slot::Unknown,
+                    };
+                    stack.push(slot);
+                }
+                0x14 => {
+                    stack.push(Slot::Unknown);
+                    stack.push(Slot::WideSecond);
+                }
+                0x15..=0x19 => {
+                    stack.push(Slot::Unknown);
+                    if matches!(op, 0x16 | 0x18) {
+                        stack.push(Slot::WideSecond);
+                    }
+                }
+                0x1a..=0x2d => {
+                    stack.push(Slot::Unknown);
+                    if matches!((op - 0x1a) / 4, 1 | 3) {
+                        stack.push(Slot::WideSecond);
+                    }
+                }
+                0x36..=0x3a => {
+                    let n = 1 + usize::from(matches!(op, 0x37 | 0x39));
+                    pop_words(&mut stack, n);
+                }
+                0x3b..=0x4e => {
+                    let n = 1 + usize::from(matches!((op - 0x3b) / 4, 1 | 3));
+                    pop_words(&mut stack, n);
+                }
+                0xc4 => match code.get(pc + 1).copied() {
+                    Some(inner @ 0x15..=0x19) => {
+                        stack.push(Slot::Unknown);
+                        if matches!(inner, 0x16 | 0x18) {
+                            stack.push(Slot::WideSecond);
+                        }
+                    }
+                    Some(inner @ 0x36..=0x3a) => {
+                        let n = 1 + usize::from(matches!(inner, 0x37 | 0x39));
+                        pop_words(&mut stack, n);
+                    }
+                    Some(0x84) => {}
+                    _ => stack.clear(),
+                },
+                0x57 => {
+                    pop_words(&mut stack, 1);
+                }
+                0x58 => {
+                    pop_words(&mut stack, 2);
+                }
+                0x59..=0x5e => {
+                    let (n, m) =
+                        [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)][usize::from(op - 0x59)];
+                    if stack.len() >= n + m {
+                        let at = stack.len() - (n + m);
+                        let top = stack[stack.len() - n..].to_vec();
+                        stack.splice(at..at, top);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                0x5f => {
+                    let slen = stack.len();
+                    if slen >= 2 {
+                        stack.swap(slen - 1, slen - 2);
+                    } else {
+                        stack.clear();
+                    }
+                }
+                0xb2..=0xb5 => {
+                    let Some(at) = u2(1) else {
+                        return false;
+                    };
+                    let Ok(field) = file.field_ref(at) else {
+                        return false;
+                    };
+                    let size = words(&field.descriptor);
+                    let member = format!("{}:{}", field.name, field.descriptor);
+                    match op {
+                        0xb2 => {
+                            // getstatic
+                            if field.descriptor.starts_with('[') {
+                                self.record_array_read(&field.owner, &member);
+                            }
+                            if field.name == "TYPE" && field.descriptor == "Ljava/lang/Class;" {
+                                stack.push(Slot::PrimitiveType);
+                            } else {
+                                push_unknown(&mut stack, size);
+                            }
+                        }
+                        0xb3 => {
+                            // putstatic
+                            pop_words(&mut stack, size);
+                            self.record_direct_put(&field.owner, &member);
+                        }
+                        0xb4 => {
+                            // getfield
+                            pop_words(&mut stack, 1);
+                            if field.descriptor.starts_with('[') {
+                                self.record_array_read(&field.owner, &member);
+                            }
+                            push_unknown(&mut stack, size);
+                        }
+                        0xb5 => {
+                            // putfield
+                            pop_words(&mut stack, 1 + size);
+                            self.record_direct_put(&field.owner, &member);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                0xb6..=0xba => {
+                    let Some(at) = u2(1) else {
+                        return false;
+                    };
+                    let (call, has_recv) = if op == 0xba {
+                        let Ok(descriptor) = file.invoke_dynamic_descriptor(at) else {
+                            return false;
+                        };
+                        (
+                            MethodRef {
+                                owner: String::new(),
+                                name: String::new(),
+                                descriptor,
+                            },
+                            false,
+                        )
+                    } else {
+                        let Ok(call) = file.method_ref(at) else {
+                            return false;
+                        };
+                        (call, matches!(op, 0xb6 | 0xb7 | 0xb9))
+                    };
+                    let arg_descs = crate::descriptor_arguments(&call.descriptor);
+                    let arg_words: usize = arg_descs.iter().map(|a| words(a)).sum();
+                    let raw = pop_words(&mut stack, arg_words + usize::from(has_recv));
+                    let mut cursor = 0usize;
+                    let recv = if has_recv {
+                        cursor = 1;
+                        Some(raw[0].clone())
+                    } else {
+                        None
+                    };
+                    let mut args = Vec::with_capacity(arg_descs.len());
+                    for desc in &arg_descs {
+                        args.push(raw[cursor].clone());
+                        cursor += words(desc);
+                    }
+                    let produced = if op != 0xba {
+                        self.check_reflective_call(&call, recv.as_ref(), &args)
+                    } else {
+                        None
+                    };
+                    let ret = call.descriptor.rsplit(')').next().unwrap_or_default();
+                    let ret_words = words(ret);
+                    if let Some(slot) = produced {
+                        debug_assert_eq!(ret_words, 1);
+                        stack.push(slot);
+                    } else {
+                        push_unknown(&mut stack, ret_words);
+                    }
+                }
+                0xbb => stack.push(Slot::Unknown),
+                0xc0 => {
+                    // checkcast preserves stack height; keep Unknown conservatively.
+                    pop_words(&mut stack, 1);
+                    stack.push(Slot::Unknown);
+                }
+                0xc5 => {
+                    let Some(&dims) = code.get(pc + 3) else {
+                        return false;
+                    };
+                    pop_words(&mut stack, usize::from(dims));
+                    stack.push(Slot::Unknown);
+                }
+                0x99..=0xb1 | 0xbf | 0xc6..=0xc9 => {
+                    stack.clear();
+                }
+                _ => match fixed_effect(op) {
+                    Some((pops, pushes)) => {
+                        pop_words(&mut stack, pops);
+                        push_unknown(&mut stack, pushes);
+                    }
+                    None => stack.clear(),
+                },
             }
-            prev_pcs.push((pc, op));
-            match crate::reference_identity::instruction_length(code, pc) {
-                Some(length) => pc += length,
-                None => return false,
-            }
+            pc += len;
         }
         true
     }
 
     fn check_reflective_call(
         &mut self,
-        file: &ClassFile,
-        code: &[u8],
-        prev: &[(usize, u8)],
         call: &MethodRef,
-    ) {
+        recv: Option<&Slot>,
+        args: &[Slot],
+    ) -> Option<Slot> {
         let owner = call.owner.as_str();
         let name = call.name.as_str();
         let desc = call.descriptor.as_str();
+
+        // 1. Unsafe (sun.misc.Unsafe & jdk.internal.misc.Unsafe).
         if matches!(owner, "sun/misc/Unsafe" | "jdk/internal/misc/Unsafe") {
+            if !matches!(
+                name,
+                "getUnsafe" | "throwException" | "loadFence" | "storeFence" | "fullFence"
+            ) {
+                self.stores.any_unsafe = true;
+            }
+            return None;
+        }
+
+        // 2. Netty PlatformDependent unsafe / offset / memory mutators.
+        if owner == "io/netty/util/internal/PlatformDependent" {
             if name.starts_with("put")
-                || name.starts_with("compareAndSwap")
-                || name.starts_with("compareAndSet")
-                || name.starts_with("getAndSet")
-                || name.starts_with("getAndAdd")
-                || matches!(
-                    name,
-                    "objectFieldOffset" | "staticFieldOffset" | "staticFieldBase"
-                )
+                || name.starts_with("copyMemory")
+                || name.starts_with("setMemory")
+                || name.starts_with("getObject")
+                || matches!(name, "objectFieldOffset" | "allocateUninitializedArray")
             {
                 self.stores.any_unsafe = true;
             }
-            return;
+            return None;
         }
+
+        // 3. java.lang.Class reflective lookups and Class.forName propagation.
         if owner == "java/lang/Class" {
             match (name, desc) {
-                ("getDeclaredFields", "()[Ljava/lang/reflect/Field;") => {
-                    match literal_class_before(file, code, prev, 0) {
-                        Some(cls) => self.mark_reflective_owner(&cls, false),
-                        None => self.stores.any_reflective = true,
+                (
+                    "forName",
+                    "(Ljava/lang/String;)Ljava/lang/Class;"
+                    | "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                ) => {
+                    if let Some(Slot::Str(s)) = args.first() {
+                        return Some(Slot::Class(s.replace('.', "/")));
                     }
+                    return None;
                 }
-                ("getFields", "()[Ljava/lang/reflect/Field;") => {
-                    match literal_class_before(file, code, prev, 0) {
-                        Some(cls) => self.mark_reflective_owner(&cls, true),
-                        None => self.stores.any_reflective = true,
+                ("forName", "(Ljava/lang/Module;Ljava/lang/String;)Ljava/lang/Class;") => {
+                    if let Some(Slot::Str(s)) = args.get(1) {
+                        return Some(Slot::Class(s.replace('.', "/")));
                     }
+                    return None;
                 }
+                ("getDeclaredFields", "()[Ljava/lang/reflect/Field;") => match recv {
+                    Some(Slot::Class(cls)) => self.mark_reflective_owner(cls, false),
+                    _ => self.stores.any_reflective = true,
+                },
+                ("getFields", "()[Ljava/lang/reflect/Field;") => match recv {
+                    Some(Slot::Class(cls)) => self.mark_reflective_owner(cls, true),
+                    _ => self.stores.any_reflective = true,
+                },
                 (
                     "getDeclaredField" | "getField",
                     "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
                 ) => {
                     let inherited = name == "getField";
-                    let field_lit = literal_string_before(file, code, prev, 0);
-                    let cls_lit = field_lit
-                        .as_ref()
-                        .and_then(|_| literal_class_before(file, code, prev, 1));
-                    self.record_reflective_lookup(
-                        cls_lit.as_deref(),
-                        field_lit.as_deref(),
-                        inherited,
-                    );
+                    let cls = slot_class(recv);
+                    let field_lit = slot_str(args.first());
+                    self.record_reflective_lookup(cls, field_lit, inherited);
+                    if cls.is_some() && field_lit.is_some() {
+                        return Some(Slot::ResolvedField);
+                    }
+                }
+                ("getDeclaredMethod" | "getMethod", _) => {
+                    return Some(Slot::ReflectedTarget(slot_class(recv).map(str::to_owned)));
+                }
+                ("getDeclaredConstructor" | "getConstructor", _) => {
+                    return Some(Slot::ReflectedTarget(slot_class(recv).map(str::to_owned)));
                 }
                 _ => {}
             }
-            return;
+            return None;
+        }
+
+        // 4. java.lang.reflect.{Field, Method, Constructor, Array}.
+        if owner == "java/lang/reflect/Field" {
+            if name.starts_with("set") && name != "setAccessible" {
+                if !matches!(recv, Some(Slot::ResolvedField)) {
+                    self.stores.any_reflective = true;
+                }
+            } else if name == "get" && !matches!(recv, Some(Slot::ResolvedField)) {
+                self.mark_array_fields(None);
+            }
+            return None;
+        }
+        if owner == "java/lang/reflect/Method" && name == "invoke" {
+            match recv {
+                Some(Slot::ReflectedTarget(Some(target))) => {
+                    self.method_handle_targets.insert(target.clone());
+                }
+                _ => self.stores.any_reflective = true,
+            }
+            return None;
+        }
+        if owner == "java/lang/reflect/Constructor" && name == "newInstance" {
+            match recv {
+                Some(Slot::ReflectedTarget(Some(target))) => {
+                    self.method_handle_targets.insert(target.clone());
+                }
+                _ => self.stores.any_reflective = true,
+            }
+            return None;
+        }
+        if owner == "java/lang/reflect/Array" && name.starts_with("set") {
+            self.mark_array_fields(None);
+            return None;
+        }
+
+        // 5. java.lang.invoke.MethodHandles and MethodHandles$Lookup.
+        if owner == "java/lang/invoke/MethodHandles" {
+            match name {
+                "arrayElementVarHandle" | "arrayElementSetter" => {
+                    self.mark_array_fields(slot_class(args.first()));
+                }
+                "privateLookupIn" => match slot_class(args.first()) {
+                    Some(cls) if game_class(cls) || self.fields.contains_key(cls) => {
+                        self.mark_reflective_owner(cls, false);
+                    }
+                    Some(cls) => {
+                        self.method_handle_targets.insert(cls.to_owned());
+                    }
+                    None => self.stores.any_reflective = true,
+                },
+                "reflectAs" => self.stores.any_reflective = true,
+                _ => {}
+            }
+            return None;
         }
         if owner == "java/lang/invoke/MethodHandles$Lookup" {
             match name {
-                "unreflectSetter" | "unreflectVarHandle" => {
-                    self.stores.any_reflective = true;
-                }
                 "findSetter" | "findStaticSetter" | "findVarHandle" | "findStaticVarHandle" => {
-                    // Signature: (Class refc, String name, Class type) -> MethodHandle/VarHandle
-                    // On stack (top to bottom): type (offset 0), name (offset 1), refc (offset 2).
-                    let type_ok = literal_class_or_primitive_before(file, code, prev, 0);
-                    let field_lit = type_ok
-                        .then(|| literal_string_before(file, code, prev, 1))
-                        .flatten();
-                    let cls_lit = field_lit
-                        .as_ref()
-                        .and_then(|_| literal_class_before(file, code, prev, 2));
-                    self.record_reflective_lookup(cls_lit.as_deref(), field_lit.as_deref(), true);
+                    // (Class refc, String name, Class type) -> MethodHandle/VarHandle
+                    let cls = slot_class(args.first());
+                    let field_lit = slot_str(args.get(1));
+                    self.record_reflective_lookup(cls, field_lit, true);
+                }
+                "findGetter" | "findStaticGetter" => {
+                    // Getting an array or unknown/object-typed field can expose a mutable array.
+                    let scalar = matches!(args.get(2), Some(Slot::PrimitiveType))
+                        || matches!(args.get(2), Some(Slot::Class(c)) if c == "java/lang/String");
+                    if !scalar {
+                        let cls = slot_class(args.first());
+                        let field_lit = slot_str(args.get(1));
+                        self.record_reflective_lookup(cls, field_lit, true);
+                    }
+                }
+                "unreflectSetter" | "unreflectVarHandle" | "unreflectGetter" => {
+                    if !matches!(args.first(), Some(Slot::ResolvedField)) {
+                        self.stores.any_reflective = true;
+                    }
+                }
+                "findVirtual" | "findStatic" | "findSpecial" | "findConstructor" => {
+                    match slot_class(args.first()) {
+                        Some(cls) => {
+                            self.method_handle_targets.insert(cls.to_owned());
+                        }
+                        None => self.stores.any_reflective = true,
+                    }
+                }
+                "bind" | "unreflect" | "unreflectSpecial" | "unreflectConstructor" => {
+                    self.stores.any_reflective = true;
                 }
                 _ => {}
             }
-            return;
+            return None;
         }
+
+        // 6. java.util.concurrent.atomic.Atomic*FieldUpdater.newUpdater.
         if matches!(
             owner,
             "java/util/concurrent/atomic/AtomicReferenceFieldUpdater"
@@ -294,18 +781,59 @@ impl FieldScan {
                 | "java/util/concurrent/atomic/AtomicLongFieldUpdater"
         ) && name == "newUpdater"
         {
-            // (Class tclass, [Class vclass,] String fieldName)
-            let field_lit = literal_string_before(file, code, prev, 0);
-            let cls_lit = field_lit.as_ref().and_then(|_| {
-                if owner.ends_with("AtomicReferenceFieldUpdater") {
-                    literal_class_or_primitive_before(file, code, prev, 1)
-                        .then(|| literal_class_before(file, code, prev, 2))
-                        .flatten()
-                } else {
-                    literal_class_before(file, code, prev, 1)
-                }
-            });
-            self.record_reflective_lookup(cls_lit.as_deref(), field_lit.as_deref(), false);
+            // AtomicReferenceFieldUpdater: (Class tclass, Class vclass, String fieldName)
+            // Atomic{Integer,Long}FieldUpdater: (Class tclass, String fieldName)
+            let cls = slot_class(args.first());
+            let name_idx = if owner.ends_with("AtomicReferenceFieldUpdater") {
+                2
+            } else {
+                1
+            };
+            let field_lit = slot_str(args.get(name_idx));
+            self.record_reflective_lookup(cls, field_lit, false);
+            return None;
+        }
+
+        // 7. Reflection helper libraries (commons-lang3/lang FieldUtils, MethodUtils,
+        //    ConstructorUtils, beanutils, objenesis, sun/jdk internal reflect).
+        if matches!(
+            owner,
+            "org/apache/commons/lang3/reflect/FieldUtils"
+                | "org/apache/commons/lang/reflect/FieldUtils"
+        ) {
+            self.check_field_utils_call(desc, args);
+            return None;
+        }
+        if owner.starts_with("org/apache/commons/lang3/reflect/")
+            || owner.starts_with("org/apache/commons/lang/reflect/")
+            || owner.starts_with("org/apache/commons/beanutils/")
+            || owner.starts_with("org/objenesis/")
+            || owner.starts_with("jdk/internal/reflect/")
+            || owner.starts_with("sun/reflect/")
+        {
+            self.stores.any_reflective = true;
+            return None;
+        }
+
+        None
+    }
+
+    fn check_field_utils_call(&mut self, desc: &str, args: &[Slot]) {
+        let arg_descs = crate::descriptor_arguments(desc);
+        match (arg_descs.first().map(String::as_str), arg_descs.get(1).map(String::as_str)) {
+            (Some("Ljava/lang/Class;"), Some("Ljava/lang/String;")) => {
+                self.record_reflective_lookup(slot_class(args.first()), slot_str(args.get(1)), true);
+            }
+            (Some("Ljava/lang/Class;"), _) => match slot_class(args.first()) {
+                Some(cls) => self.mark_reflective_owner(cls, true),
+                None => self.stores.any_reflective = true,
+            },
+            (Some("Ljava/lang/Object;"), Some("Ljava/lang/String;")) => {
+                self.record_reflective_lookup(None, slot_str(args.get(1)), true);
+            }
+            _ => {
+                self.stores.any_reflective = true;
+            }
         }
     }
 
@@ -399,7 +927,11 @@ impl FieldScan {
         self.stores.any_reflective |= other.stores.any_reflective;
         self.stores.any_unsafe |= other.stores.any_unsafe;
         self.inherited.extend(other.inherited);
+        self.inherited_array_reads
+            .extend(other.inherited_array_reads);
         self.inherited_reflective.extend(other.inherited_reflective);
+        self.method_handle_targets
+            .extend(other.method_handle_targets);
         for (class, versions) in other.classes {
             self.classes.entry(class).or_default().extend(versions);
         }
@@ -417,6 +949,13 @@ impl FieldScan {
             for owner in &self.owners[member] {
                 if inherits(&self.classes, class, member, owner, 64) {
                     self.stores.direct.insert(format!("{owner}#{member}"));
+                }
+            }
+        }
+        for (class, member) in &self.inherited_array_reads {
+            for owner in &self.owners[member] {
+                if inherits(&self.classes, class, member, owner, 64) {
+                    self.stores.reflective.insert(format!("{owner}#{member}"));
                 }
             }
         }
@@ -441,6 +980,17 @@ impl FieldScan {
                         }
                     }
                 }
+            }
+        }
+        for target in &self.method_handle_targets {
+            let scanned_non_game = self.classes.contains_key(target)
+                && !game_class(target)
+                && !self
+                    .fields
+                    .keys()
+                    .any(|owner| inherits_owner(&self.classes, target, owner, 64));
+            if !scanned_non_game {
+                self.stores.any_reflective = true;
             }
         }
         Ok(self.stores)
@@ -490,29 +1040,57 @@ fn inherits(
     }
 }
 
-fn ldc_index(code: &[u8], pc: usize, op: u8) -> Option<u16> {
-    match op {
-        0x12 => code.get(pc + 1).map(|&at| u16::from(at)),
-        0x13 => code
-            .get(pc + 1..pc + 3)
-            .map(|b| u16::from_be_bytes([b[0], b[1]])),
+#[derive(Clone, Debug)]
+enum Slot {
+    Unknown,
+    WideSecond,
+    Str(String),
+    Class(String),
+    PrimitiveType,
+    /// A `java.lang.reflect.Field` already recorded at its resolved `getDeclaredField`/`getField`.
+    ResolvedField,
+    /// A `java.lang.reflect.Method` or `Constructor` obtained from `Class.get*Method`/`get*Constructor`.
+    ReflectedTarget(Option<String>),
+}
+
+fn pop_words(stack: &mut Vec<Slot>, count: usize) -> Vec<Slot> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if stack.len() >= count {
+        stack.split_off(stack.len() - count)
+    } else {
+        let missing = count - stack.len();
+        let mut out = vec![Slot::Unknown; missing];
+        out.append(stack);
+        out
+    }
+}
+
+fn push_unknown(stack: &mut Vec<Slot>, words: usize) {
+    if words == 1 {
+        stack.push(Slot::Unknown);
+    } else if words == 2 {
+        stack.push(Slot::Unknown);
+        stack.push(Slot::WideSecond);
+    }
+}
+
+fn slot_str(slot: Option<&Slot>) -> Option<&str> {
+    match slot {
+        Some(Slot::Str(s)) => Some(s.as_str()),
         _ => None,
     }
 }
 
-fn literal_string_at(file: &ClassFile, code: &[u8], pc: usize, op: u8) -> Option<String> {
-    let at = ldc_index(code, pc, op)?;
-    match file.pool.get(usize::from(at)) {
-        Some(Cp::String(text)) => match file.pool.get(usize::from(*text)) {
-            Some(Cp::Utf8(s)) => Some(s.to_string()),
-            _ => None,
-        },
+fn slot_class(slot: Option<&Slot>) -> Option<&str> {
+    match slot {
+        Some(Slot::Class(c)) => Some(c.as_str()),
         _ => None,
     }
 }
 
-fn literal_class_at(file: &ClassFile, code: &[u8], pc: usize, op: u8) -> Option<String> {
-    let at = ldc_index(code, pc, op)?;
+fn pool_class_name(file: &ClassFile, at: u16) -> Option<String> {
     match file.pool.get(usize::from(at)) {
         Some(Cp::Class(name)) => match file.pool.get(usize::from(*name)) {
             Some(Cp::Utf8(s)) => Some(s.to_string()),
@@ -522,66 +1100,14 @@ fn literal_class_at(file: &ClassFile, code: &[u8], pc: usize, op: u8) -> Option<
     }
 }
 
-/// Read the literal string loaded `back` instructions before the current call.
-fn literal_string_before(
-    file: &ClassFile,
-    code: &[u8],
-    prev: &[(usize, u8)],
-    back: usize,
-) -> Option<String> {
-    let &(pc, op) = prev.len().checked_sub(back + 1).and_then(|i| prev.get(i))?;
-    literal_string_at(file, code, pc, op)
-}
-
-/// Read the literal `Class` (either `ldc Class` or `Class.forName("...")`) loaded `back`
-/// instructions before the current call.
-fn literal_class_before(
-    file: &ClassFile,
-    code: &[u8],
-    prev: &[(usize, u8)],
-    back: usize,
-) -> Option<String> {
-    let idx = prev.len().checked_sub(back + 1)?;
-    let (pc, op) = prev[idx];
-    if let Some(cls) = literal_class_at(file, code, pc, op) {
-        return Some(cls);
+fn ldc_index(code: &[u8], pc: usize, op: u8) -> Option<u16> {
+    match op {
+        0x12 => code.get(pc + 1).map(|&at| u16::from(at)),
+        0x13 => code
+            .get(pc + 1..pc + 3)
+            .map(|b| u16::from_be_bytes([b[0], b[1]])),
+        _ => None,
     }
-    if op == 0xb8
-        && let Some(bytes) = code.get(pc + 1..pc + 3)
-        && let Ok(m) = file.method_ref(u16::from_be_bytes([bytes[0], bytes[1]]))
-        && m.owner == "java/lang/Class"
-        && m.name == "forName"
-        && m.descriptor == "(Ljava/lang/String;)Ljava/lang/Class;"
-        && let Some(&(prev_pc, prev_op)) = idx.checked_sub(1).and_then(|i| prev.get(i))
-    {
-        return literal_string_at(file, code, prev_pc, prev_op).map(|s| s.replace('.', "/"));
-    }
-    None
-}
-
-/// Whether the instruction `back` steps before the call pushes a single `Class` literal or
-/// primitive `.TYPE` (`Integer.TYPE`, etc.) — used only to count stack positions cleanly.
-fn literal_class_or_primitive_before(
-    file: &ClassFile,
-    code: &[u8],
-    prev: &[(usize, u8)],
-    back: usize,
-) -> bool {
-    if literal_class_before(file, code, prev, back).is_some() {
-        return true;
-    }
-    let Some(&(pc, op)) = prev.len().checked_sub(back + 1).and_then(|i| prev.get(i)) else {
-        return false;
-    };
-    if op == 0xb2
-        && let Some(bytes) = code.get(pc + 1..pc + 3)
-        && let Ok(f) = file.field_ref(u16::from_be_bytes([bytes[0], bytes[1]]))
-        && f.name == "TYPE"
-        && f.descriptor == "Ljava/lang/Class;"
-    {
-        return true;
-    }
-    false
 }
 
 /// Collect every branch target offset in `code` so straight-line `ldc` matching never crosses a
@@ -841,21 +1367,6 @@ fn handed_to(file: &ClassFile, code: &[u8], mut pc: usize) -> Option<(MethodRef,
         };
         above = above.checked_sub(pops)? + pushes;
     }
-}
-
-/// The fields `code` stores, as `(owner, name:descriptor)`.
-fn puts(file: &ClassFile, code: &[u8]) -> Option<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    let mut pc = 0;
-    while pc < code.len() {
-        if matches!(code[pc], 0xb3 | 0xb5) {
-            let at = u16::from_be_bytes([*code.get(pc + 1)?, *code.get(pc + 2)?]);
-            let field = file.field_ref(at).ok()?;
-            out.push((field.owner, format!("{}:{}", field.name, field.descriptor)));
-        }
-        pc += crate::reference_identity::instruction_length(code, pc)?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]

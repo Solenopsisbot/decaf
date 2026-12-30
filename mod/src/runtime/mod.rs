@@ -26336,6 +26336,11 @@ enum Cp {
     MethodType {
         descriptor: u16,
     },
+    /// A `CONSTANT_Dynamic` (`condy`, tag 17).
+    Dynamic {
+        bootstrap: u16,
+        nt: u16,
+    },
     InvokeDynamic {
         bootstrap: u16,
         nt: u16,
@@ -54039,17 +54044,14 @@ fn read_pool(r: &mut Reader<'_>) -> Result<Vec<Cp>, NativeError> {
                 r.skip(2)?;
                 Cp::Empty
             }
-            17 | 18 => {
-                if tag == 18 {
-                    Cp::InvokeDynamic {
-                        bootstrap: r.u2()?,
-                        nt: r.u2()?,
-                    }
-                } else {
-                    r.skip(4)?;
-                    Cp::Empty
-                }
-            }
+            17 => Cp::Dynamic {
+                bootstrap: r.u2()?,
+                nt: r.u2()?,
+            },
+            18 => Cp::InvokeDynamic {
+                bootstrap: r.u2()?,
+                nt: r.u2()?,
+            },
             _ => return Err(NativeError::InvalidClass("unsupported constant tag")),
         };
         pool.push(c);
