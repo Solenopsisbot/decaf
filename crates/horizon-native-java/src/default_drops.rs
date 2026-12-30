@@ -36,12 +36,32 @@ impl StdHost {
             uncarried::block_setting("noLootTable") | uncarried::block_setting("overrideLootTable");
         // No setting has this facet, so no known write clears what an unknown call marked.
         let made = row.block_factory?.get();
+        let init = MethodRef {
+            owner: BLOCK_PROPERTIES_CLASS.into(),
+            name: "<init>".into(),
+            descriptor: "()V".into(),
+        };
         (!row.unknown(facet::DROPS)
             && row.uncarried() & stored == 0
             && !row.drops_copied
             // A counted access of a builder's field may have been a store into this one.
             && made > self.block_properties_exposed_at
-            && self.game_field_never_stored(BLOCK_PROPERTIES_CLASS, DROPS.0, DROPS.1))
+            && self.game_builder_exact(&init)
+            && self.game_field_never_stored(BLOCK_PROPERTIES_CLASS, DROPS.0, DROPS.1)
+            && self.game_member_untouched(
+                BLOCK_PROPERTIES_CLASS,
+                "noLootTable/overrideLootTable",
+                &|m| {
+                    m.summary
+                        .members
+                        .iter()
+                        .find(|member| {
+                            member.effects.may_call("noLootTable")
+                                || member.effects.may_call("overrideLootTable")
+                        })
+                        .map(|member| format!("{} may call loot-table setter", member.name))
+                },
+            ))
         .then(|| Value::Host(HostRef::new(HostKind::DefaultDrops, "")))
     }
 }

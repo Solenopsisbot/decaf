@@ -85,8 +85,9 @@ fn takes_code(r: &MethodRef) -> bool {
 /// block's place and class alone.
 pub(crate) const BLOCKS_PINS: &[Pin] = crate::fabric_api_0_168_0_26_3::BLOCKS_MIXINS;
 
-/// The classes that `Blocks.<clinit>` leaves to name or make the blocks of a collection.
-const BLOCK_MAKERS: [&str; 8] = [
+/// The classes that `Blocks.<clinit>` leaves to name or make the blocks of a collection, plus the
+/// registry classes whose `register` / lookup / walk behavior must remain unmodified.
+const BLOCK_MAKERS: [&str; 11] = [
     "net/minecraft/world/level/block/ColorCollection",
     "net/minecraft/world/level/block/WeatheringCopperCollection",
     "net/minecraft/world/level/block/WeatheringCopperCollection$ByState",
@@ -95,6 +96,9 @@ const BLOCK_MAKERS: [&str; 8] = [
     "net/minecraft/references/BlockItemIds",
     "net/minecraft/references/BlockIds",
     "net/minecraft/references/BlockItemId",
+    "net/minecraft/core/MappedRegistry",
+    "net/minecraft/core/DefaultedMappedRegistry",
+    "net/minecraft/core/registries/BuiltInRegistries",
 ];
 
 impl StdHost {

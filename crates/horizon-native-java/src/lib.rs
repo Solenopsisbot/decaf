@@ -37135,30 +37135,21 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         }
         self.calls += 1;
         self.host.unknown_operand_call(r)?;
-        // 26.3's two setters are one field store and `return this` (javap), whatever the codec is.
-        // So the codec is counted and forgotten, and the call answers its receiver, unless a Mixin
-        // may be in it. Only a bridge site's receiver is known to be the real builder.
-        // The old codec can no longer answer a later build.
-        let mut fluent = false;
+        // A counted codec placeholder may have been `null` in the real game (or come from a
+        // method invoked on a `null` receiver that would throw NPE), so never assume non-null
+        // presence and never return the live builder as a fluent result.
+        let _ = prepared_site;
         if ContentBuilderEvent::is_codec_setter(r)
             && let Some(Value::Host(handle)) = receiver
             && handle.kind() == HostKind::JarObject
             && handle.class() == Some(r.owner.as_str())
         {
-            let present = args
-                .first()
-                .and_then(unknown_value_call)
-                .is_some_and(|source| ContentBuilderEvent::present_codec(&source));
             self.host
                 .note_content_builder(ContentBuilderEvent::CountedCodec {
                     builder: handle.key().to_owned(),
                     network: r.name == "networkSynchronized",
-                    present,
+                    present: false,
                 });
-            fluent = prepared_site
-                && !self.classes.contains_key(&r.owner)
-                && !self.linked.contains_key(&r.owner)
-                && !self.mixed_for_proof(&r.owner);
         }
         if matches!(
             r.owner.as_str(),
@@ -37179,9 +37170,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         if self.io_refuses_counted_primitive(r, receiver) {
             return Err(NativeError::UnknownValueUsed { call: r.clone() });
         }
-        if fluent && let Some(receiver) = receiver {
-            stack.push(receiver.clone());
-        } else if return_desc(&r.descriptor) != "V" {
+        if return_desc(&r.descriptor) != "V" {
             stack.push(if return_desc(&r.descriptor).starts_with(['L', '[']) {
                 reachable_taint::with_builder_alias(unknown_value(r), alias)
             } else {

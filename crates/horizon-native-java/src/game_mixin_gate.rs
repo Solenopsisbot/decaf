@@ -212,7 +212,7 @@ pub struct Selection {
     /// Nothing in the pack can write the brush's dispenser behavior by name
     /// ([`PackScan::brush_unwritten`]). Unproved until a scan of the pack says so.
     pub(crate) brush_unwritten: bool,
-    /// Nothing in the pack but BCLib itself can store the potion's crafting remainder by name
+    /// Nothing in the pack can store the potion's crafting remainder by name
     /// ([`PackScan::potion_remainder_unwritten`]). Unproved until a scan of the pack says so.
     pub(crate) potion_remainder_unwritten: bool,
     /// Both original category ordering classes in the selected Fabric module match.
@@ -289,6 +289,43 @@ impl SelectedMixin {
     /// Drop what was proved about the targets' statics.
     pub(crate) fn forget_statics(&mut self) {
         self.statics_kept.clear();
+    }
+}
+
+#[cfg(test)]
+impl Selection {
+    /// Build a minimal `Selection` holding a single synthetic `MixinSummary` for unit tests.
+    pub(crate) fn with_summary(summary: MixinSummary) -> Self {
+        let targets = summary.targets.clone();
+        let entry = Arc::new(SelectedMixin {
+            mod_id: "demo".into(),
+            summary: Arc::new(summary),
+            expressions: BTreeMap::new(),
+            unique: BTreeSet::new(),
+            statics_kept: BTreeMap::new(),
+            property_code_kept: false,
+            empty_mixin_chain: false,
+            appends_pose: false,
+            placement_read_kept: false,
+            place_settings_kept: false,
+            super_mixin: None,
+            client_fields: None,
+            main_argument_unread: BTreeSet::new(),
+            late_client_injector: false,
+            lazy_biome_codec: false,
+            locked_pool_codec: false,
+            initializers: crate::inert_initializers::Initializers::default(),
+            separate_biome_codecs: false,
+        });
+        let mut selection = Self::default();
+        for target in targets {
+            selection
+                .by_target
+                .entry(target)
+                .or_default()
+                .push(Arc::clone(&entry));
+        }
+        selection
     }
 }
 
@@ -10949,6 +10986,12 @@ mod tests {
             (
                 "TagBase",
                 "net/minecraft/resources/Identifier",
+                "<clinit>",
+                false,
+            ),
+            (
+                "TagByteBuf",
+                "net/minecraft/network/codec/ByteBufCodecs",
                 "<clinit>",
                 false,
             ),

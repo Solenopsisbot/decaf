@@ -207,6 +207,9 @@ impl StdHost {
     /// the same call, so it claims no more about a Mixin on the class than that one does. `None`
     /// for text the factory does not accept.
     pub fn exact_identifier(&self, at: usize, text: &[&str]) -> Option<Value> {
+        if !self.game_class_exact(crate::host_ids::IDENTIFIER) {
+            return None;
+        }
         let (name, descriptor) = IDENTIFIER_FACTORIES[at];
         let r = MethodRef {
             owner: crate::host_ids::IDENTIFIER.into(),
@@ -511,5 +514,7 @@ mod tests {
             }
         }
         assert!(made > 4 && none > 4, "{made} {none}");
+        host.install_game_mixins(crate::GameMixins::Pending);
+        assert_eq!(host.exact_identifier(0, &["fixture", "a/b"]), None);
     }
 }

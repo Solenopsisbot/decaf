@@ -34,7 +34,7 @@ pub enum Derived {
     Ingredients,
     /// `Block.defaultMapColor()`.
     Builders,
-    /// The potion's `Item.craftingRemainingItem`, for BCLib's accessor.
+    /// The potion's `Item.craftingRemainingItem`.
     PotionRemainder,
 }
 
@@ -383,32 +383,38 @@ impl StdHost {
                 Role::Merged | Role::Overwrite => {
                     let e = &member.effects;
                     unread |= !e.complete() || e.cut || e.reflective();
-                    let owner = |owner: &mixin_handlers::Owner| match owner {
+                    let push_for = |owner: &mixin_handlers::Owner,
+                                    name: &str,
+                                    descriptor: &str,
+                                    out: &mut Vec<MethodRef>| match owner {
                         mixin_handlers::Owner::Target => {
-                            summary.targets.first().cloned().unwrap_or_default()
+                            out.extend(summary.targets.iter().map(|target| MethodRef {
+                                owner: target.clone(),
+                                name: name.to_owned(),
+                                descriptor: descriptor.to_owned(),
+                            }));
                         }
-                        mixin_handlers::Owner::Class(owner) => owner.clone(),
+                        mixin_handlers::Owner::Class(owner) => out.push(MethodRef {
+                            owner: owner.clone(),
+                            name: name.to_owned(),
+                            descriptor: descriptor.to_owned(),
+                        }),
                     };
-                    reached.extend(e.writes.iter().map(|f| MethodRef {
-                        owner: owner(&f.owner),
-                        name: f.name.clone(),
-                        descriptor: format!(":{}", f.descriptor),
-                    }));
-                    reached.extend(e.reads.iter().map(|f| MethodRef {
-                        owner: owner(&f.owner),
-                        name: f.name.clone(),
-                        descriptor: f.descriptor.clone(),
-                    }));
-                    reached.extend(e.calls.iter().map(|c| MethodRef {
-                        owner: owner(&c.owner),
-                        name: c.name.clone(),
+                    for f in &e.writes {
+                        push_for(&f.owner, &f.name, &format!(":{}", f.descriptor), &mut reached);
+                    }
+                    for f in &e.reads {
+                        push_for(&f.owner, &f.name, &f.descriptor, &mut reached);
+                    }
+                    for c in &e.calls {
                         // An invoker's call has none.
-                        descriptor: if c.descriptor.is_empty() {
-                            "()V".to_owned()
+                        let desc = if c.descriptor.is_empty() {
+                            "()V"
                         } else {
-                            c.descriptor.clone()
-                        },
-                    }));
+                            c.descriptor.as_str()
+                        };
+                        push_for(&c.owner, &c.name, desc, &mut reached);
+                    }
                     continue;
                 }
             };
@@ -640,5 +646,41 @@ mod tests {
             )),
             Derived::ALL
         );
+    }
+
+    #[test]
+    fn nb1_multi_target_merged_mixin_notifies_all_targets() {
+        let mut host = StdHost::new();
+        let mut effects = mixin_handlers::Effects::default();
+        effects.writes.insert(mixin_handlers::FieldKey {
+            owner: mixin_handlers::Owner::Target,
+            name: "craftingRemainingItem".into(),
+            descriptor: "Lnet/minecraft/world/item/ItemStackTemplate;".into(),
+        });
+        let summary = mixin_handlers::MixinSummary {
+            mixin: "demo/MultiTarget".into(),
+            targets: vec!["demo/Other".into(), crate::ITEM_CLASS.into()],
+            interfaces: vec![],
+            added_fields: vec![],
+            mutable: vec![],
+            members: vec![mixin_handlers::MemberSummary {
+                name: "demo$write".into(),
+                descriptor: "()V".into(),
+                access: 0x0001,
+                role: Role::Merged,
+                selectors: vec![],
+                points: vec![],
+                cancellable: false,
+                effects,
+            }],
+            opaque: None,
+        };
+        host.install_game_mixins(crate::GameMixins::Selected(std::sync::Arc::new(
+            crate::game_mixin_gate::Selection::with_summary(summary),
+        )));
+        assert!(host.derived_kept(Derived::PotionRemainder));
+        let called = member("demo/MultiTarget", "demo$write", "()V");
+        host.note_mixin_access("demo/MultiTarget", Some(&called));
+        assert!(!host.derived_kept(Derived::PotionRemainder));
     }
 }

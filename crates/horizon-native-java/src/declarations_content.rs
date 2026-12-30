@@ -377,25 +377,6 @@ const ATTACHMENT_BUILDER: &str = "net/fabricmc/fabric/api/attachment/v1/Attachme
 const ATTACHMENT_TYPE: &str = "net/fabricmc/fabric/api/attachment/v1/AttachmentType";
 
 impl ContentBuilderEvent {
-    /// Exact setter slots shared by the interpreter and the bridge's JVM roots.
-    /// Whether the counted call `source` answers a codec that is not null, whatever it was called
-    /// on. DFU 10.0.21 (`javap`): each of these ends in `new`: `listOf` in a `ListCodec`, the
-    /// mappings in `Codec.of`'s `Codec$2`, `MapCodec.codec` in a `MapCodecCodec`. No codec class of
-    /// the game overrides one, and an override of a mod's is mod code, which is run and not counted.
-    pub(crate) fn present_codec(source: &MethodRef) -> bool {
-        source
-            .descriptor
-            .ends_with(")Lcom/mojang/serialization/Codec;")
-            && match source.owner.as_str() {
-                "com/mojang/serialization/Codec" => matches!(
-                    source.name.as_str(),
-                    "listOf" | "xmap" | "comapFlatMap" | "flatComapMap" | "flatXmap"
-                ),
-                "com/mojang/serialization/MapCodec" => source.name == "codec",
-                _ => false,
-            }
-    }
-
     pub fn is_codec_setter(r: &MethodRef) -> bool {
         matches!(
             (r.owner.as_str(), r.name.as_str(), r.descriptor.as_str()),
