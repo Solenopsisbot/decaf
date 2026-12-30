@@ -20,8 +20,7 @@ const REFERENCE: &str = "net/minecraft/core/Holder$Reference";
 const VEC3I: &str = "net/minecraft/core/Vec3i";
 const BLOCK_POS: &str = "net/minecraft/core/BlockPos";
 const HOLDER_STATE: &str = "net/minecraft/world/level/block/state/StateHolder";
-const STATE_BASE: &str =
-    "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
+const STATE_BASE: &str = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
 const STATE: &str = "net/minecraft/world/level/block/state/BlockState";
 
 /// What `StateHolder.toString()` runs besides the block's own text (26.3).
@@ -57,6 +56,8 @@ const POSITION: &[Body] = &[
     (VEC3I, "getX", "()I"),
     (VEC3I, "getY", "()I"),
     (VEC3I, "getZ", "()I"),
+    (VEC3I, "<init>", "(III)V"),
+    (BLOCK_POS, "<init>", "(III)V"),
 ];
 
 /// Whether `handle` is an object whose text no Mixin can change, for a caller without a host: it
@@ -115,14 +116,19 @@ fn class_text_exact(host: &StdHost, class: &str) -> bool {
     match class {
         ITEM_CLASS => recipe_models::item_member_exact(host, TO_STRING, TEXT),
         IDENTIFIER => identifier_text_exact(host),
-        RESOURCE_KEY | TAG_KEY => {
+        RESOURCE_KEY => host.game_method_exact(class, TO_STRING, TEXT) && key_name_exact(host),
+        TAG_KEY => {
             host.game_method_exact(class, TO_STRING, TEXT)
-                && host.game_method_exact(
-                    RESOURCE_KEY,
-                    "identifier",
-                    "()Lnet/minecraft/resources/Identifier;",
+                && holds_its_arguments(
+                    host,
+                    TAG_KEY,
+                    "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)V",
+                    &[
+                        ("registry", "Lnet/minecraft/resources/ResourceKey;"),
+                        ("location", "Lnet/minecraft/resources/Identifier;"),
+                    ],
                 )
-                && identifier_text_exact(host)
+                && key_name_exact(host)
         }
         // The holder prints its key and its value, which are asked for themselves.
         REFERENCE => host.game_method_exact(REFERENCE, TO_STRING, TEXT) && holder_key_kept(host),
@@ -133,23 +139,62 @@ fn class_text_exact(host: &StdHost, class: &str) -> bool {
     }
 }
 
-/// `Vec3i.toString()` of a position, a mod's subclass included.
+/// Whether an object of `class` holds what its constructor was handed: no Mixin has code in the
+/// constructor, which could hand on something else, and none may store one of the final `fields`
+/// later.
+fn holds_its_arguments(host: &StdHost, class: &str, init: &str, fields: &[(&str, &str)]) -> bool {
+    host.game_method_exact(class, "<init>", init)
+        && fields
+            .iter()
+            .all(|(name, descriptor)| host.game_final_field_kept(class, name, descriptor))
+}
+
+/// `Vec3i.toString()` of a position, a mod's subclass included. The coordinates are not final.
 pub(crate) fn position_exact(host: &StdHost) -> bool {
     POSITION
         .iter()
         .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+        && ["x", "y", "z"]
+            .iter()
+            .all(|field| host.game_field_never_stored(VEC3I, field, "I"))
 }
 
 /// `LevelResource.toString()`.
 pub(crate) fn level_resource_exact(host: &StdHost) -> bool {
     host.game_method_exact(LEVEL_RESOURCE, TO_STRING, TEXT)
+        && holds_its_arguments(
+            host,
+            LEVEL_RESOURCE,
+            "(Ljava/lang/String;)V",
+            &[("id", "Ljava/lang/String;")],
+        )
 }
 
 fn identifier_text_exact(host: &StdHost) -> bool {
+    const STRING: &str = "Ljava/lang/String;";
     host.game_method_exact(IDENTIFIER, TO_STRING, TEXT)
-        && ["namespace", "path"]
-            .iter()
-            .all(|field| host.game_final_field_kept(IDENTIFIER, field, "Ljava/lang/String;"))
+        && holds_its_arguments(
+            host,
+            IDENTIFIER,
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[("namespace", STRING), ("path", STRING)],
+        )
+}
+
+/// Whether the `Identifier` a `ResourceKey` names is the one it was made with, and still prints
+/// as itself.
+pub(crate) fn key_name_exact(host: &StdHost) -> bool {
+    const ID: &str = "Lnet/minecraft/resources/Identifier;";
+    host.game_method_exact(
+        RESOURCE_KEY,
+        "identifier",
+        "()Lnet/minecraft/resources/Identifier;",
+    ) && holds_its_arguments(
+        host,
+        RESOURCE_KEY,
+        "(Lnet/minecraft/resources/Identifier;Lnet/minecraft/resources/Identifier;)V",
+        &[("registryName", ID), ("identifier", ID)],
+    ) && identifier_text_exact(host)
 }
 
 /// Whether a registry's holder still has the key the registry bound it to: the field is not
@@ -197,11 +242,23 @@ mod tests {
         const HEAD: &str = "at = @At(\"HEAD\"))";
         // The class, the method, and which of the texts it stops.
         let rows = [
-            ("world.item.Item", "toString", [true, false, false, true, false]),
+            (
+                "world.item.Item",
+                "toString",
+                [true, false, false, true, false],
+            ),
             ("world.item.Item", "use", [false; 5]),
             // Any class of the item package may be the item's.
-            ("world.item.ItemStack", "toString", [true, false, false, true, false]),
-            ("world.level.block.Block", "toString", [false, true, true, false, false]),
+            (
+                "world.item.ItemStack",
+                "toString",
+                [true, false, false, true, false],
+            ),
+            (
+                "world.level.block.Block",
+                "toString",
+                [false, true, true, false, false],
+            ),
             (
                 "world.level.block.state.StateHolder",
                 "toString",
@@ -209,7 +266,23 @@ mod tests {
                 [false, true, true, false, false],
             ),
             ("resources.Identifier", "toString", [true; 5]),
-            ("core.Holder$Reference", "bindKey", [true, true, true, true, false]),
+            // What the name was made with, and what may be stored over it.
+            ("resources.Identifier", "<init>", [true; 5]),
+            (
+                "resources.ResourceKey",
+                "<init>",
+                [true, true, true, true, false],
+            ),
+            (
+                "resources.ResourceKey",
+                "identifier",
+                [true, true, true, true, false],
+            ),
+            (
+                "core.Holder$Reference",
+                "bindKey",
+                [true, true, true, true, false],
+            ),
         ];
         let sources: Vec<(String, String)> = rows
             .iter()
@@ -242,7 +315,9 @@ mod tests {
             let Value::Host(handle) = value else {
                 panic!("{value:?}")
             };
-            handle.to_string(&mut crate::HostNested(Some(host))).unwrap()
+            handle
+                .to_string(&mut crate::HostNested(Some(host)))
+                .unwrap()
         };
         let mut host = StdHost::new();
         for (value, text) in texts {

@@ -5391,6 +5391,13 @@ public interface PayloadTypeRegistry<B> {
         check(tpl.is(stoneBound), "bound template.is(stoneBound)");
         check(!tpl.is(standalone), "bound template.!is(standalone)");
         check(!tpl.is(direct), "bound template.!is(direct)");
+    "#;
+    let stack_body = r#"
+        ResourceKey<Item> stoneKey = ResourceKey.create(
+            Registries.ITEM, Identifier.withDefaultNamespace("stone"));
+        Holder.Reference<Item> standalone = Holder.Reference.createStandAlone(null, stoneKey);
+        Holder<Item> direct = Holder.direct(Items.STONE);
+        Holder.Reference<Item> stoneBound = Items.STONE.builtInRegistryHolder();
 
         ItemStack stoneStack = new ItemStack(Items.STONE);
         check(stoneStack.is(stoneBound), "stoneStack.is(stoneBound)");
@@ -5520,6 +5527,15 @@ public class {name}Nf {{
             hotspot_counts(&hs).is_empty(),
             "R13 main [{stage}] counted unexpectedly: {:?}\nhs={hs}",
             hotspot_counts(&hs)
+        );
+
+        let stack = run_case("R13Stack", stage, stack_body);
+        // No item's components are bound yet, and the game's constructor throws for that.
+        let made =
+            "net/minecraft/world/item/ItemStack#<init>(Lnet/minecraft/world/level/ItemLike;)V";
+        assert!(
+            hotspot_counts(&stack).contains(&(made.to_owned(), 1)),
+            "[{stage}] {stack}"
         );
     }
 

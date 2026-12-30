@@ -2273,16 +2273,6 @@ const ENTRY_NAME: &[Body] = &[
     ),
     (REFERENCE, "unwrapKey", "()Ljava/util/Optional;"),
     (REFERENCE, "key", "()Lnet/minecraft/resources/ResourceKey;"),
-    (
-        "net/minecraft/resources/ResourceKey",
-        "identifier",
-        "()Lnet/minecraft/resources/Identifier;",
-    ),
-    (
-        "net/minecraft/resources/Identifier",
-        "toString",
-        "()Ljava/lang/String;",
-    ),
 ];
 /// What `isEnabled` and `requiredFeatures` of an item run.
 const ENABLED: &[Body] = &[
@@ -2454,6 +2444,7 @@ pub(crate) fn entry_name_exact(host: &StdHost) -> bool {
         .iter()
         .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
         && crate::game_text::holder_key_kept(host)
+        && crate::game_text::key_name_exact(host)
 }
 
 /// Whether the game may not have loaded data yet, so that no item's components or tags may be bound.

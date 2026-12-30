@@ -1197,6 +1197,54 @@ fn client_stage_report_flags(
     serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
 }
 
+/// The report of `jar` with Fabric's registry sync alone ([`registry_sync`]). Fabric API's
+/// Mixins on blocks, in its content registries, leave every block's states unread.
+fn sync_report(i: &Inputs, work: &Path, jar: &Path, kind: &str, opts: Option<&str>) -> Value {
+    let report = work.join("sync-report.json");
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"));
+    if let Some(opts) = opts {
+        cli.env("DECAF_JVM_OPTS", opts);
+    }
+    let output = cli
+        .current_dir(work)
+        .args(["run", "--kind", kind, "--facts"])
+        .arg(&i.facts)
+        .args(["--cp", &i.cp, "--report-file"])
+        .arg(&report)
+        .arg(registry_sync(i, work))
+        .arg(jar)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
+/// With Fabric API, every entrypoint of `jar` stops at its own block's states, before the map of
+/// points of interest is asked for anything it could answer.
+fn stops_at_block_states(r: &Value, entrypoints: usize) {
+    const STATES: &str =
+        "counted host call net/minecraft/world/level/block/Block#getStateDefinition()";
+    // `PoiHelper.register` given blocks asks them itself, and is counted for them.
+    const HELPER: &str = "counted host call net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper#register(Lnet/minecraft/resources/Identifier;II[Lnet/minecraft/world/level/block/Block;)";
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), entrypoints, "{failed:?}");
+    for text in failed {
+        let text = text.as_str().unwrap();
+        assert!(text.contains(STATES) || text.contains(HELPER), "{failed:?}");
+    }
+    assert!(
+        !r["unknown_host_calls"]
+            .to_string()
+            .contains("decaf/PoiTypes#"),
+        "{}",
+        r["unknown_host_calls"]
+    );
+}
+
 /// Mixin 0.17.5 generates proxies for these static @Accessor methods. The
 /// original interfaces from the 198 pack throw AssertionError if left unwoven.
 /// A map may neither be fabricated nor observed as a successful empty read.
@@ -1803,8 +1851,26 @@ public class State {
     }
 }
 
-/// The Fabric client renames the dispatch thread between preLaunch and main. A mod
-/// can change its name again. A generic client launch still has an unknown thread.
+/// A mod with Fabric API's id and nothing in it, for [`fixture_mod`]'s dependency: a launch with it
+/// has none of Fabric API's Mixins.
+fn empty_fabric_api(work: &Path) -> PathBuf {
+    let jar = work.join("empty-fabric-api.jar");
+    let meta = json!({"schemaVersion":1, "id":"fabric-api", "version":"1"});
+    fs::write(
+        &jar,
+        zip(vec![(
+            "fabric.mod.json".to_owned(),
+            meta.to_string().into_bytes(),
+        )]),
+    )
+    .unwrap();
+    jar
+}
+
+/// The Fabric client renames the dispatch thread between preLaunch and main, inside the window
+/// where the client instance stands. Fabric API's own Mixins on `Minecraft` are not all read, so
+/// with it neither the instance nor the name is known. A mod can change its name again. A generic
+/// client launch still has an unknown thread.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn play_client_dispatch_name_follows_the_entrypoint_window() {
@@ -1837,14 +1903,21 @@ public class ThreadProbe {
         json!({"preLaunch":["fx.ThreadProbe::before"],"main":["fx.ThreadProbe::first"],
                "client":["fx.ThreadProbe::rename","fx.ThreadProbe::after"]}),
     );
-    for play in [false, true] {
+    let empty = empty_fabric_api(w.path());
+    for (play, api) in [
+        (false, &i.api),
+        (true, &i.api),
+        (false, &empty),
+        (true, &empty),
+    ] {
         let flags: &[&str] = if play { &["--fabric-play-client"] } else { &[] };
         let kind = if play {
             "fabric-client"
         } else {
             "preLaunch,main,client"
         };
-        let r = run_entity_probe_flags(&i, w.path(), &jar, kind, Some(&i.api), flags);
+        let known = play && *api == empty;
+        let r = run_entity_probe_flags(&i, w.path(), &jar, kind, Some(api), flags);
         let probe: Vec<_> = r["entrypoint_results"]
             .as_array()
             .unwrap()
@@ -1852,10 +1925,10 @@ public class ThreadProbe {
             .filter(|row| row["class"] == "fx.ThreadProbe")
             .map(|row| row["returned"].as_bool().unwrap())
             .collect();
-        let expected: &[bool] = if play {
-            &[true, true, true]
-        } else {
-            &[true, false, false, false]
+        let expected: &[bool] = match (play, known) {
+            (true, true) => &[true, true, true],
+            (true, false) => &[false, false, false],
+            (false, _) => &[true, false, false, false],
         };
         assert_eq!(probe, expected, "{}", r["failed"]);
         let counted = r["unknown_host_calls"]
@@ -1863,14 +1936,14 @@ public class ThreadProbe {
             .unwrap()
             .iter()
             .any(|call| call[0] == "java/lang/Thread#getName()Ljava/lang/String;");
-        assert_eq!(counted, !play, "{}", r["failed"]);
+        assert_eq!(counted, !known, "{}", r["failed"]);
     }
 }
 
 /// `Minecraft.getInstance()` where Loader 0.20.1 runs the entrypoints: inside 26.3's
 /// constructor, after its one store to `instance` and before `options`, `gui` and any world.
 /// `preLaunch` runs before the constructor. What the host cannot say about the client refuses.
-/// `submit(Runnable)` queues under Fabric API's own Mixins, and `run` never drains it.
+/// `submit(Runnable)` queues, and `run` never drains it.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
 fn the_client_instance_stands_from_its_entrypoints_on() {
@@ -1925,7 +1998,25 @@ public class Client {
             .filter(|e| e.contains(" fx.Client"))
             .collect::<Vec<_>>()
     };
+    // Fabric API's own Mixins on `Minecraft` are not all read, so with it no phase is answered.
     let r = run_entity_probe(&i, w.path(), &jar, "preLaunch,main,client", Some(&i.api));
+    let failed = failures(&r);
+    assert_eq!(failed.len(), 7, "{failed:?}");
+    for (failure, phase) in failed.iter().zip(["preLaunch ", "main "]) {
+        assert!(
+            failure.starts_with(phase) && failure.contains(GET),
+            "{failed:?}"
+        );
+    }
+    assert_eq!(r["client_tasks"], Value::Null, "nothing was queued");
+
+    let r = run_entity_probe(
+        &i,
+        w.path(),
+        &jar,
+        "preLaunch,main,client",
+        Some(&empty_fabric_api(w.path())),
+    );
     let failed = failures(&r);
     assert_eq!(failed.len(), 3, "{failed:?}");
     assert!(
@@ -3904,11 +3995,14 @@ fn server_without_weaver() {
 }
 
 /// Exercise a real selected module set. Each mode needs a fresh loader because
-/// a failed <clinit> must stay failed for the rest of that launch.
+/// a failed <clinit> must stay failed for the rest of that launch. `ItemStorage` and
+/// `FluidStorage` ask items for themselves, and Fabric API's own Mixin on `Item` runs an
+/// initializer the walk does not read, so what needs them stops at the counted call.
 #[test]
 #[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
 fn transfer_initialization() {
     let inputs = inputs();
+    let mut seen = Vec::new();
     for mode in ["Forward", "Reverse", "Conflict", "EarlyConflict"] {
         let work = tempfile::tempdir().unwrap();
         let jar = fixture_mod(
@@ -3922,7 +4016,11 @@ fn transfer_initialization() {
             )),
             json!({"main":[format!("fx.TransferProbe${mode}"), "fx.Main"]}),
         );
-        let result = launch(&inputs, work.path(), mode, &inputs.api, &jar, "fabric");
+        let result = launch_report(&inputs, work.path(), mode, &inputs.api, &jar, "fabric");
+        seen.push((
+            mode,
+            fixture_rows(&result.report, &format!("fx.TransferProbe${mode}")),
+        ));
         result.assert_all_counted(mode);
         assert_eq!(result.counted(PROBE), 1, "fixture must have run");
         for row in result.report["unknown_host_calls"].as_array().unwrap() {
@@ -3938,6 +4036,22 @@ fn transfer_initialization() {
             );
         }
     }
+    check_transfer_modes(&seen);
+}
+
+/// The orders that need an item's own answer stop there. The conflicts come before it.
+fn check_transfer_modes(seen: &[(&str, FixtureRows)]) {
+    for (mode, (failed, returned)) in seen {
+        let stops = matches!(*mode, "Forward" | "Reverse");
+        assert_eq!(returned.as_slice(), [!stops], "{seen:#?}");
+        assert_eq!(failed.len(), usize::from(stops), "{seen:#?}");
+        assert!(
+            failed
+                .iter()
+                .all(|text| text.contains("net/minecraft/world/item/Item#asItem()")),
+            "{seen:#?}"
+        );
+    }
 }
 
 const REGISTER_FALLBACK: &str = "net/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup#registerFallback(Lnet/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup$BlockApiProvider;)V";
@@ -3945,7 +4059,9 @@ const ITEM_SIDED: &str = "net/fabricmc/fabric/api/transfer/v1/item/ItemStorage#S
 const FLUID_SIDED: &str = "net/fabricmc/fabric/api/transfer/v1/fluid/FluidStorage#SIDEDLnet/fabricmc/fabric/api/lookup/v1/block/BlockApiLookup;";
 
 /// The failures of the fixture's own entrypoints, and whether each returned.
-fn fixture_rows(r: &Value, class: &str) -> (Vec<String>, Vec<bool>) {
+type FixtureRows = (Vec<String>, Vec<bool>);
+
+fn fixture_rows(r: &Value, class: &str) -> FixtureRows {
     let failed = r["failed"].as_array().unwrap();
     let returned = r["entrypoint_results"].as_array().unwrap();
     (
@@ -3976,25 +4092,25 @@ fn balm_fallback_mod(inputs: &Inputs, work: &Path) -> PathBuf {
     )
 }
 
-/// Balm's main on a client: the real lookups take its fallbacks, in order and by identity.
+/// Balm's main on a client. The initializers of the real `ItemStorage` and `FluidStorage` ask an
+/// item for itself, and Fabric API's own Mixin on `Item` runs an initializer the walk cannot read:
+/// that call counts, so neither lookup is made and neither fallback is taken.
 #[test]
 #[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
-fn client_fallback_registrations_reach_the_real_lookups() {
+fn client_fallback_registrations_stop_at_an_item_under_fabrics_mixin() {
     let inputs = inputs();
     let work = tempfile::tempdir().unwrap();
     let jar = balm_fallback_mod(&inputs, work.path());
     let r = client_report(&inputs, work.path(), &[&jar]);
     let (failed, returned) = fixture_rows(&r, "fx.BalmFallbackProbe");
-    assert_eq!(failed, Vec::<String>::new());
-    assert_eq!(returned, [true, true], "{}", r["failed"]);
-    for row in r["unknown_host_calls"].as_array().unwrap() {
-        let key = row[0].as_str().unwrap();
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    for failure in &failed {
         assert!(
-            !key.starts_with("net/fabricmc/fabric/api/lookup/")
-                && !key.starts_with("net/fabricmc/fabric/api/transfer/"),
-            "{row}"
+            failure.contains("net/minecraft/world/item/Item#asItem()"),
+            "{failure}"
         );
     }
+    assert_eq!(returned, [false, false], "{}", r["failed"]);
 }
 
 /// Every initialization order the server test runs, on the client.
@@ -4002,6 +4118,7 @@ fn client_fallback_registrations_reach_the_real_lookups() {
 #[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
 fn client_transfer_initialization() {
     let inputs = inputs();
+    let mut seen = Vec::new();
     for mode in ["Forward", "Reverse", "Conflict", "EarlyConflict"] {
         let work = tempfile::tempdir().unwrap();
         let class = format!("fx.TransferProbe${mode}");
@@ -4017,10 +4134,9 @@ fn client_transfer_initialization() {
             json!({"main":[class]}),
         );
         let r = client_report(&inputs, work.path(), &[&jar]);
-        let (failed, returned) = fixture_rows(&r, &class);
-        assert_eq!(failed, Vec::<String>::new(), "{mode}");
-        assert_eq!(returned, [true], "{mode}: {}", r["failed"]);
+        seen.push((mode, fixture_rows(&r, &class)));
     }
+    check_transfer_modes(&seen);
 }
 
 fn mod_event_mod(inputs: &Inputs, work: &Path, mode: &str, plugin: Option<&str>) -> PathBuf {
@@ -4293,7 +4409,7 @@ fn client_fallback_registration_refuses_an_unproven_lookup_module() {
 
 /// The local lookups do not lift the game Mixin rule. A selected Mixin that may replace
 /// `Fluids.WATER` stops `FluidStorage`, whose initializer reads it. `ItemStorage` reads no
-/// fluid and still takes its fallbacks.
+/// fluid and stops at the item under Fabric API's own Mixin, as without this one.
 #[test]
 #[ignore = "requires pinned Fabric API, runtime, release shims and real libraries"]
 fn client_fallback_registration_keeps_the_game_mixin_rule() {
@@ -4348,8 +4464,12 @@ public abstract class FluidsMixin {
     .unwrap();
     let r = client_report(&inputs, work.path(), &[&mixin, &jar]);
     let (failed, returned) = fixture_rows(&r, "fx.BalmFallbackProbe");
-    assert_eq!(returned, [true, false], "{}", r["failed"]);
-    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(returned, [false, false], "{}", r["failed"]);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(
+        failed[0].contains("net/minecraft/world/item/Item#asItem()"),
+        "{failed:?}"
+    );
     assert!(
         r["unknown_host_calls"]
             .as_array()
@@ -4700,10 +4820,12 @@ fn vanilla_sign_additions_return_but_are_not_delivered() {
         false,
     );
     assert_eq!(sign_count(&r, NOT_DELIVERED), 1);
+    // Fabric API's Mixins on the block states are not all read, so the state itself is counted
+    // and `isValid` is never reached.
     assert_eq!(
         sign_count(
             &r,
-            "net/minecraft/world/level/block/entity/BlockEntityType#isValid(Lnet/minecraft/world/level/block/state/BlockState;)Z"
+            "net/minecraft/world/level/block/Block#defaultBlockState()Lnet/minecraft/world/level/block/state/BlockState;"
         ),
         1,
         "{}",
@@ -8911,14 +9033,14 @@ public class Poi {
 }
 
 /// A selected handler in `Block.registerDefaultState`, of the shape Snow! Real Magic! has: it returns
-/// for a state without its own property. The constructor's write is the game's for a block without
-/// that property, so nothing counts. It counts for a block that has it, and for every block when the
-/// handler has no such guard.
+/// for a state without its own property. The guard asks the game, whose code the handler's walk does
+/// not have, so the handler may change any block's default state: the constructor of every block
+/// counts, with the guard and without it.
 #[test]
 #[ignore = "requires Fabric API, runtime and release shims"]
-fn a_guarded_default_state_handler_counts_only_the_blocks_it_may_change() {
+fn an_unread_default_state_handler_counts_every_block() {
     let i = inputs();
-    for (guard, wanted) in [("if (state.hasProperty(Layers.LAYERS)) ", 1), ("", 3)] {
+    for guard in ["if (state.hasProperty(Layers.LAYERS)) ", ""] {
         let w = tempfile::tempdir().unwrap();
         let classes = w.path().join("classes");
         javac(
@@ -9016,10 +9138,10 @@ public class Blocks {
             .iter()
             .find(|row| {
                 row[0]
-                    == "net/minecraft/world/level/block/Block#registerDefaultState(Lnet/minecraft/world/level/block/state/BlockState;)V"
+                    == "net/minecraft/world/level/block/Block#<init>(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V"
             })
             .map_or(0, |row| row[1].as_u64().unwrap());
-        assert_eq!(counted, wanted, "{guard:?}: {r}");
+        assert_eq!(counted, 3, "{guard:?}: {r}");
     }
 }
 
@@ -9124,6 +9246,12 @@ public class Poi {
     for r in [
         server_report(&i, w.path(), &[&jar]),
         client_report(&i, w.path(), &[&jar]),
+    ] {
+        stops_at_block_states(&r, 4);
+    }
+    for r in [
+        sync_report(&i, w.path(), &jar, "main", None),
+        sync_report(&i, w.path(), &jar, "main-client", None),
     ] {
         let failed: Vec<&str> = r["failed"]
             .as_array()
@@ -9408,20 +9536,27 @@ public class Poi {
         server_report(&i, w.path(), &[&puts]),
         client_report(&i, w.path(), &[&puts]),
     ] {
+        stops_at_block_states(&r, 1);
+    }
+    for r in [
+        sync_report(&i, w.path(), &puts, "main", None),
+        sync_report(&i, w.path(), &puts, "main-client", None),
+    ] {
         assert_eq!(r["failed"], json!([]), "{r}");
         assert_eq!((count(&r, &read), count(&r, states)), (0, 4), "{r}");
     }
     // Without the guards nothing refuses a placeholder, so the read says it. It answers null.
-    let r = client_report_with_options(
+    let r = sync_report(
         &i,
         w.path(),
-        &[&puts],
+        &puts,
+        "main-client",
         Some("-Ddecaf.placeholders.unguarded=true"),
     );
     assert_eq!((count(&r, &read), count(&r, states)), (1, 0), "{r}");
     // An unread Mixin on `PoiTypes`: the first put is not kept.
     let mixed = jar("mixed.jar", &["puts"], true);
-    let r = server_report(&i, w.path(), &[&mixed]);
+    let r = sync_report(&i, w.path(), &mixed, "main", None);
     assert_eq!((count(&r, &read), count(&r, states)), (1, 0), "{r}");
 
     // Every one alone, so that none hides another.
@@ -9431,7 +9566,7 @@ public class Poi {
             continue;
         }
         let seen = jar("seen.jar", &["puts", method], false);
-        let r = server_report(&i, w.path(), &[&seen]);
+        let r = sync_report(&i, w.path(), &seen, "main", None);
         let found = count(&r, &read);
         if found != reads {
             wrong.push(format!("{method}: {found}, not {reads}: {}", r["failed"]));
@@ -9441,7 +9576,7 @@ public class Poi {
     let all: Vec<&str> = std::iter::once("puts")
         .chain(SEEN.map(|(method, _)| method))
         .collect();
-    let r = server_report(&i, w.path(), &[&jar("all.jar", &all, false)]);
+    let r = sync_report(&i, w.path(), &jar("all.jar", &all, false), "main", None);
     let total: u64 = SEEN.iter().map(|(_, reads)| reads).sum();
     assert_eq!(count(&r, &read), total, "{}", r["failed"]);
 }
@@ -9588,12 +9723,14 @@ public class Poi {
         )],
         &classes,
     );
-    let metadata = json!({"schemaVersion":1, "id":"poireg", "version":"1",
-        "accessWidener":"poi.accesswidener",
-        "entrypoints":{"main":["fx.Poi::registers", "fx.Poi::helper", "fx.Poi::given",
-            "fx.Poi::twice", "fx.Poi::again"]}});
-    let mut own = metadata.clone();
-    own["entrypoints"]["main"] = json!(["fx.Poi::own"]);
+    let metadata = |methods: &[&str]| {
+        let named: Vec<String> = methods.iter().map(|m| format!("fx.Poi::{m}")).collect();
+        json!({"schemaVersion":1, "id":"poireg", "version":"1",
+            "accessWidener":"poi.accesswidener", "entrypoints":{"main":named}})
+    };
+    // `helper`, `given` and `own` call Fabric API.
+    let every = metadata(&["registers", "helper", "given", "own", "twice", "again"]);
+    let vanilla = metadata(&["registers", "twice", "again"]);
     let mut files = vec![(
         "poi.accesswidener".to_owned(),
         format!(
@@ -9606,33 +9743,26 @@ public class Poi {
         let bytes = fs::read(classes.join(&name)).unwrap();
         files.push((name, bytes));
     }
-    let [jar, own] = [("poireg.jar", metadata), ("poiown.jar", own)].map(|(name, metadata)| {
-        let jar = w.path().join(name);
-        let mut files = files.clone();
-        files.push((
-            "fabric.mod.json".to_owned(),
-            metadata.to_string().into_bytes(),
-        ));
-        fs::write(&jar, zip(files)).unwrap();
-        jar
-    });
-    let given = "net/fabricmc/fabric/api/object/builder/v1/world/poi/PoiHelper#register(Lnet/minecraft/resources/Identifier;IILjava/lang/Iterable;)Lnet/minecraft/world/entity/ai/village/poi/PoiType;";
-    let r = server_report(&i, w.path(), &[&own]);
-    let failed = r["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(failed[0].as_str().unwrap().contains(given), "{failed:?}");
-    let calls = r["unknown_host_calls"].as_array().unwrap();
-    assert!(calls.contains(&json!([given, 1])), "{calls:?}");
-    // Nothing was registered or written for it.
-    assert!(
-        !calls
-            .iter()
-            .any(|row| row[0].as_str().unwrap().starts_with("decaf/PoiTypes#")),
-        "{calls:?}"
-    );
+    let [every, vanilla] =
+        [("poireg.jar", every), ("poivanilla.jar", vanilla)].map(|(name, metadata)| {
+            let jar = w.path().join(name);
+            let mut files = files.clone();
+            files.push((
+                "fabric.mod.json".to_owned(),
+                metadata.to_string().into_bytes(),
+            ));
+            fs::write(&jar, zip(files)).unwrap();
+            jar
+        });
     for r in [
-        server_report(&i, w.path(), &[&jar]),
-        client_report(&i, w.path(), &[&jar]),
+        server_report(&i, w.path(), &[&every]),
+        client_report(&i, w.path(), &[&every]),
+    ] {
+        stops_at_block_states(&r, 6);
+    }
+    for r in [
+        sync_report(&i, w.path(), &vanilla, "main", None),
+        sync_report(&i, w.path(), &vanilla, "main-client", None),
     ] {
         let failed: Vec<&str> = r["failed"]
             .as_array()
@@ -9662,10 +9792,10 @@ public class Poi {
         );
         let read = format!("{POI}#TYPE_BY_STATE:Ljava/util/Map;");
         let mut wanted = vec![
-            // Five answered registrations and twelve puts.
-            ("decaf/PoiTypes#<states not delivered>()V", 17),
-            ("decaf/PoiTypes#<type not delivered>()V", 5),
-            (read.as_str(), 12),
+            // Three answered registrations and six puts.
+            ("decaf/PoiTypes#<states not delivered>()V", 9),
+            ("decaf/PoiTypes#<type not delivered>()V", 3),
+            (read.as_str(), 6),
             (register.as_str(), 1),
             (put.as_str(), 1),
         ];
