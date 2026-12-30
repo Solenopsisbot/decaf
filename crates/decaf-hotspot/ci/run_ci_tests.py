@@ -1,28 +1,46 @@
 #!/usr/bin/env python3
-"""Run crates/decaf-hotspot CI tests with strict loud-skip and known-failure allow-list enforcement.
+"""Run crates/decaf-hotspot CI tests with positive proof for every expected test target.
 
-Rules enforced:
-1. Prints the explicit allow-list (crates/decaf-hotspot/ci/known-failures.txt) on every run.
-2. Sets DECAF_REQUIRE_INPUTS=1 so any missing required test input fails loudly.
-3. Checks `unshare -rn` and `unshare -rnm` availability:
-   - If available, runs the user-namespace tests normally.
-   - If unavailable on the host runner (e.g. AppArmor userns restriction), passes `--skip` for
-     those exact named tests so they are NEVER reported as `passed`, prints each skipped test by
-     name, and records them in $GITHUB_STEP_SUMMARY.
-4. Fails the job if:
-   - Any test binary fails to compile or exits without a `test result:` summary (crash/abort).
-   - Any unexpected `skipped:` line appears in test output.
-   - Any UNLISTED test fails (`actual_failed - allowlist`).
-   - Any ALLOW-LISTED test starts PASSING or is no longer observed failing (`allowlist - actual_failed`).
+Positive-proof invariants enforced (cannot exit 0 unless ALL hold):
+1. Builds the expected target list from `cargo metadata --no-deps --format-version 1`
+   (lib, every bin with test=true, every integration test target including tests/*/main.rs,
+   and lib doctests).
+2. Compiles all test targets via `cargo test --locked --all-targets --no-run --message-format=json`:
+   - Must exit 0 and emit `build-finished` with `success: true`.
+   - Every expected compiled test binary must appear in compiler artifacts with an executable
+     path that exists and is executable on disk.
+3. Enumerates tests in each compiled binary via `<exe> --list --format=terse`, verifying exact
+   test counts and checking that any `--skip` name is present and has no substring collision.
+4. Executes every compiled test binary directly in its own process group (with per-binary timeout)
+   and executes doc-tests via `cargo test --locked --doc` (with timeout):
+   - Captures stdout and stderr separately and reads the exact OS process exit status (`rc`).
+   - Tracks `running N tests` / `test result:` nesting depth so nested child `current_exe()`
+     summaries (depth 2->1) are strictly separated from the parent's own final summary (depth 1->0).
+   - Requires for every expected target: it ran, did not time out, did not die on a signal,
+     exited 0 (iff status == `ok` and failed == 0) or 101 (iff status == `FAILED` and failed > 0),
+     printed its own final parent `test result:` line closing depth to 0 with no trailing stdout
+     garbage, agreed with `--list` test count and expected `filtered` count, and produced no
+     unexpected `skipped:` lines (on stderr or interleaved in stdout).
+5. Enforces exact equality between observed failures and `crates/decaf-hotspot/ci/known-failures.txt`:
+   - Any unlisted failure (`actual_failed - allowlist`) fails the job.
+   - Any allow-listed test that passes or disappears (`allowlist - actual_failed`) fails the job.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -40,13 +58,44 @@ USERNS_TESTS = [
 # so the AlreadyStarted failures on base are deterministic rather than thread-schedule dependent.
 SINGLE_THREAD_BINARIES = {"game_interface_lambdas"}
 
-RUNNING_RE = re.compile(r"^\s*Running (.+?) \(")
+RUNNING_TESTS_RE = re.compile(r"^running (\d+) tests?$")
 DOCTEST_RE = re.compile(r"^\s*Doc-tests (\S+)")
-TEST_LINE_RE = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)\b")
+TEST_LINE_RE = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)\b")
+RESULT_PREFIX_RE = re.compile(r"^test result:")
 RESULT_RE = re.compile(
-    r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out; finished in (.+)$"
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in (.+)$"
 )
-SKIPPED_LINE_RE = re.compile(r"^skipped: .+")
+# Catches standalone `skipped: ...` on stderr/stdout AND interleaved `test foo ... skipped: ...`.
+SKIPPED_LINE_RE = re.compile(r"(?:^|\.\.\.\s+)skipped:\s+.+")
+LIST_TEST_RE = re.compile(r"^(.+): test$")
+LIST_BENCH_RE = re.compile(r"^(.+): benchmark$")
+
+
+@dataclasses.dataclass
+class ExpectedTargets:
+    package_id: str
+    binaries: dict[str, dict]  # suite_id -> {"kind": str, "name": str}
+    doctests: list[str]  # e.g. ["doctests:decaf_hotspot"]
+
+
+@dataclasses.dataclass
+class BinaryRunResult:
+    suite: str
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    timeout_secs: int = 0
+    listed_tests: set[str] | None = None
+    expected_skips: list[str] = dataclasses.field(default_factory=list)
+    is_doctest: bool = False
+    elapsed_secs: float = 0.0
+
+
+def cargo_base_cmd(toolchain: str | None) -> list[str]:
+    if toolchain:
+        return ["cargo", f"+{toolchain}"]
+    return ["cargo"]
 
 
 def parse_allowlist(text: str) -> list[str]:
@@ -58,136 +107,445 @@ def parse_allowlist(text: str) -> list[str]:
     return entries
 
 
-def suite_id_from_header(header: str) -> str:
-    if header.startswith("unittests src/main.rs"):
+def suite_id_from_cargo_target(target: dict) -> str | None:
+    kinds = target.get("kind", [])
+    name = target.get("name", "")
+    if "lib" in kinds:
         return "lib"
-    if header.startswith("unittests src/bin/"):
-        return "bin:" + Path(header.split()[1]).stem
-    if header.startswith("tests/"):
-        return Path(header.split()[0]).stem
-    return header
+    if "bin" in kinds:
+        return f"bin:{name}"
+    if "test" in kinds:
+        return name
+    return None
 
 
-def parse_cargo_output(text: str) -> dict:
-    """Parse combined cargo test output (with --nocapture) into structured per-suite results."""
-    suites: list[dict] = []
-    cur: dict | None = None
-    unexpected_skips: list[str] = []
-    in_failures_list = False
-    for line in text.splitlines():
-        m = RUNNING_RE.match(line)
-        if m:
-            in_failures_list = False
-            cur = {
-                "suite": suite_id_from_header(m.group(1)),
-                "header": m.group(1),
-                "passed_tests": set(),
-                "failed_tests": set(),
-                "ignored_tests": set(),
-                "summary_failures": set(),
-                "summary": None,
-            }
-            suites.append(cur)
+def parse_metadata_targets(meta: dict, package_name: str = "decaf-hotspot") -> tuple[ExpectedTargets | None, list[str]]:
+    errors: list[str] = []
+    packages = meta.get("packages", [])
+    pkg = next((p for p in packages if p.get("name") == package_name), None)
+    if pkg is None:
+        return None, [f"cargo metadata did not contain package `{package_name}`"]
+
+    binaries: dict[str, dict] = {}
+    doctests: list[str] = []
+    for t in pkg.get("targets", []):
+        kinds = t.get("kind", [])
+        name = t.get("name", "")
+        if "lib" in kinds:
+            if t.get("test", True):
+                binaries["lib"] = {"kind": "lib", "name": name}
+            if t.get("doctest", True):
+                doctests.append(f"doctests:{name.replace('-', '_')}")
+        elif "bin" in kinds:
+            if t.get("test", True):
+                binaries[f"bin:{name}"] = {"kind": "bin", "name": name}
+        elif "test" in kinds:
+            binaries[name] = {"kind": "test", "name": name}
+
+    if not binaries:
+        errors.append(f"package `{package_name}` has no test binaries in cargo metadata")
+        return None, errors
+    return ExpectedTargets(package_id=pkg["id"], binaries=binaries, doctests=doctests), errors
+
+
+def parse_build_json(
+    stdout_text: str,
+    stderr_text: str,
+    returncode: int,
+    expected: ExpectedTargets,
+    *,
+    check_fs: bool = True,
+) -> tuple[dict[str, str], list[str]]:
+    """Parse `cargo test --all-targets --no-run --message-format=json` and verify completeness."""
+    errors: list[str] = []
+    built: dict[str, str] = {}
+    compiler_errors: list[str] = []
+    build_finished_seen = False
+    build_finished_ok = False
+
+    for raw in stdout_text.splitlines():
+        line = raw.strip()
+        if not line:
             continue
-        m = DOCTEST_RE.match(line)
-        if m:
-            in_failures_list = False
-            cur = {
-                "suite": f"doctests:{m.group(1)}",
-                "header": f"Doc-tests {m.group(1)}",
-                "passed_tests": set(),
-                "failed_tests": set(),
-                "ignored_tests": set(),
-                "summary_failures": set(),
-                "summary": None,
-            }
-            suites.append(cur)
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            errors.append(f"non-JSON line in cargo --message-format=json output: {line[:120]!r}")
             continue
-        if cur is None:
+        if not isinstance(msg, dict):
+            errors.append(f"unexpected JSON entry type in cargo build output: {type(msg).__name__}")
             continue
-        if line == "failures:":
-            in_failures_list = True
-            cur["summary_failures"] = set()
-            continue
-        if in_failures_list:
-            if line.startswith("    ") and line.strip() and not line.strip().startswith("---- "):
-                cur["summary_failures"].add(line.strip())
+
+        reason = msg.get("reason")
+        if reason == "compiler-message":
+            inner = msg.get("message") or {}
+            if inner.get("level") == "error":
+                target = msg.get("target") or {}
+                suite = suite_id_from_cargo_target(target) or target.get("name") or "unknown-target"
+                rendered = (inner.get("rendered") or inner.get("message") or "").splitlines()
+                headline = rendered[0] if rendered else "compiler error"
+                compiler_errors.append(f"compile error in `{suite}`: {headline}")
+        elif reason == "compiler-artifact":
+            if msg.get("package_id") != expected.package_id:
                 continue
-            if line.strip() != "":
-                in_failures_list = False
-        if SKIPPED_LINE_RE.match(line):
-            unexpected_skips.append(f"{cur['suite']}: {line}")
-        m = TEST_LINE_RE.match(line)
+            profile = msg.get("profile") or {}
+            if not profile.get("test", False):
+                continue
+            target = msg.get("target") or {}
+            suite = suite_id_from_cargo_target(target)
+            if suite is None:
+                continue
+            exe = msg.get("executable")
+            if not isinstance(exe, str) or not exe:
+                errors.append(f"compiled artifact for suite `{suite}` had no executable path")
+                continue
+            built[suite] = exe
+        elif reason == "build-finished":
+            build_finished_seen = True
+            build_finished_ok = bool(msg.get("success", False))
+
+    if compiler_errors:
+        errors.extend(compiler_errors)
+    if returncode != 0:
+        tail = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()][-3:]
+        detail = f" ({' | '.join(tail)})" if tail else ""
+        errors.append(f"cargo test --no-run compile failed with rc={returncode}{detail}")
+    if not build_finished_seen:
+        errors.append("cargo test --no-run did not emit a `build-finished` JSON record")
+    elif not build_finished_ok:
+        errors.append("cargo test --no-run emitted `build-finished` with success=false")
+
+    for suite in sorted(expected.binaries):
+        if suite not in built:
+            errors.append(f"missing compiled test binary for expected suite `{suite}`")
+        elif check_fs:
+            exe = built[suite]
+            if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+                errors.append(f"compiled test binary for suite `{suite}` is missing or not executable: {exe}")
+
+    return built, errors
+
+
+def parse_list_output(suite: str, stdout_text: str, returncode: int) -> tuple[set[str] | None, list[str]]:
+    if returncode != 0:
+        return None, [f"suite `{suite}` `--list --format=terse` failed with rc={returncode}"]
+    tests: set[str] = set()
+    for raw in stdout_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = LIST_TEST_RE.match(line)
         if m:
-            tname, outcome = m.group(1), m.group(2)
-            if outcome == "ok":
-                cur["passed_tests"].add(tname)
-            elif outcome == "FAILED":
-                cur["failed_tests"].add(tname)
-            elif outcome == "ignored":
-                cur["ignored_tests"].add(tname)
-        m = RESULT_RE.match(line)
+            tests.add(m.group(1))
+            continue
+        if LIST_BENCH_RE.match(line):
+            continue
+        return None, [f"suite `{suite}` `--list --format=terse` produced unknown line: {line!r}"]
+    return tests, []
+
+
+def validate_skips_for_suite(suite: str, listed_tests: set[str], expected_skips: list[str]) -> list[str]:
+    errors: list[str] = []
+    for skip_name in expected_skips:
+        if skip_name not in listed_tests:
+            errors.append(f"suite `{suite}` skip target `{skip_name}` not found in `--list` output")
+            continue
+        # NB1: libtest `--skip` is a substring filter, so prove it matches no other test.
+        collisions = sorted(t for t in listed_tests if t != skip_name and skip_name in t)
+        if collisions:
+            errors.append(
+                f"suite `{suite}` `--skip {skip_name}` would also substring-match other test(s): {collisions}"
+            )
+    return errors
+
+
+def _format_signal(rc: int) -> str:
+    sig_num = -rc
+    try:
+        return f"signal {sig_num} ({signal.Signals(sig_num).name})"
+    except ValueError:
+        return f"signal {sig_num}"
+
+
+def parse_suite_run(run: BinaryRunResult) -> dict:
+    """Strictly parse and validate one binary or doctest run. Pure function for self-tests."""
+    suite = run.suite
+    errors: list[str] = []
+    unexpected_skips: list[str] = []
+
+    if run.timed_out:
+        errors.append(f"suite `{suite}` timed out after {run.timeout_secs}s")
+        return {
+            "suite": suite,
+            "summary": None,
+            "failed_tests": set(),
+            "passed_tests": set(),
+            "ignored_tests": set(),
+            "errors": errors,
+            "unexpected_skips": unexpected_skips,
+            "returncode": run.returncode,
+            "timed_out": True,
+        }
+
+    if run.returncode is None:
+        errors.append(f"suite `{suite}` process exit status was not read")
+    elif run.returncode < 0:
+        errors.append(f"suite `{suite}` terminated abnormally by {_format_signal(run.returncode)}")
+    elif run.returncode not in (0, 101):
+        errors.append(f"suite `{suite}` exited with unexpected status {run.returncode} (expected 0 or 101)")
+
+    # NB2: Check both stdout and stderr for standalone or interleaved `skipped:` lines.
+    for stream_name, text in (("stdout", run.stdout), ("stderr", run.stderr)):
+        for line in text.splitlines():
+            if SKIPPED_LINE_RE.search(line):
+                unexpected_skips.append(f"{suite} ({stream_name}): {line.strip()}")
+
+    if run.is_doctest:
+        crate_name = suite.split(":", 1)[1] if ":" in suite else suite
+        doctest_header_seen = False
+        for text in (run.stderr, run.stdout):
+            for line in text.splitlines():
+                m = DOCTEST_RE.match(line)
+                if m and m.group(1) == crate_name:
+                    doctest_header_seen = True
+                    break
+            if doctest_header_seen:
+                break
+        if not doctest_header_seen:
+            errors.append(f"suite `{suite}` did not emit expected `Doc-tests {crate_name}` header")
+
+    depth = 0
+    seen_parent_start = False
+    parent_running_count: int | None = None
+    parent_summary: dict | None = None
+    child_summaries: list[dict] = []
+    trailing_lines: list[str] = []
+    unknown_result_lines: list[str] = []
+    in_failures_list = False
+    parent_failures_section: set[str] = set()
+    observed_passed: set[str] = set()
+    observed_failed: set[str] = set()
+    observed_ignored: set[str] = set()
+
+    for raw_line in run.stdout.splitlines():
+        line = raw_line.rstrip("\r")
+        if parent_summary is not None:
+            if line.strip():
+                trailing_lines.append(line)
+            continue
+
+        m = RUNNING_TESTS_RE.match(line)
         if m:
+            depth += 1
             in_failures_list = False
-            # Always keep the latest result line for the binary; child re-execs finish before the parent.
-            cur["summary"] = {
+            if depth == 1:
+                seen_parent_start = True
+                parent_running_count = int(m.group(1))
+            continue
+
+        if RESULT_PREFIX_RE.match(line):
+            m = RESULT_RE.match(line)
+            if not m:
+                unknown_result_lines.append(line)
+                continue
+            if depth == 0:
+                errors.append(
+                    f"suite `{suite}` emitted `test result:` with no matching `running N tests` header (unknown output format)"
+                )
+                continue
+            depth -= 1
+            in_failures_list = False
+            summary_obj = {
                 "status": m.group(1),
                 "passed": int(m.group(2)),
                 "failed": int(m.group(3)),
                 "ignored": int(m.group(4)),
-                "filtered": int(m.group(5)),
-                "time": m.group(6),
+                "measured": int(m.group(5)),
+                "filtered": int(m.group(6)),
+                "time": m.group(7),
             }
-            if cur["summary"]["failed"] == 0:
-                cur["failed_tests"].clear()
-            elif cur["summary_failures"]:
-                cur["failed_tests"] = set(cur["summary_failures"])
-    return {"suites": suites, "unexpected_skips": unexpected_skips}
+            if depth == 0:
+                parent_summary = summary_obj
+            else:
+                child_summaries.append(summary_obj)
+            continue
+
+        if depth == 1:
+            if line == "failures:":
+                in_failures_list = True
+                parent_failures_section = set()
+                continue
+            if in_failures_list:
+                if line.startswith("    ") and line.strip() and not line.strip().startswith("---- "):
+                    parent_failures_section.add(line.strip())
+                    continue
+                if line.strip() != "":
+                    in_failures_list = False
+
+        if depth >= 1:
+            m = TEST_LINE_RE.match(line)
+            if m:
+                tname, outcome = m.group(1), m.group(2)
+                if outcome == "ok":
+                    observed_passed.add(tname)
+                elif outcome == "FAILED":
+                    observed_failed.add(tname)
+                elif outcome == "ignored":
+                    observed_ignored.add(tname)
+
+    if unknown_result_lines:
+        errors.append(
+            f"suite `{suite}` emitted unrecognized `test result:` format: {unknown_result_lines[0]!r}"
+        )
+
+    if not seen_parent_start:
+        errors.append(f"suite `{suite}` emitted no `running N tests` header (crash or unknown output format)")
+    elif parent_summary is None or depth != 0:
+        if child_summaries:
+            errors.append(
+                f"suite `{suite}` parent process emitted no final `test result:` summary "
+                f"(saw {len(child_summaries)} nested child summary line(s); unclosed depth={depth}, rc={run.returncode})"
+            )
+        else:
+            errors.append(
+                f"suite `{suite}` emitted no `test result:` summary (unclosed depth={depth}, rc={run.returncode})"
+            )
+
+    if trailing_lines:
+        errors.append(
+            f"suite `{suite}` emitted unexpected stdout after parent `test result:` summary: {trailing_lines[0]!r}"
+        )
+
+    failed_tests: set[str] = set()
+    passed_tests: set[str] = set(observed_passed)
+    ignored_tests: set[str] = set(observed_ignored)
+
+    if parent_summary is not None:
+        status = parent_summary["status"]
+        n_passed = parent_summary["passed"]
+        n_failed = parent_summary["failed"]
+        n_ignored = parent_summary["ignored"]
+        n_filtered = parent_summary["filtered"]
+
+        if status == "ok":
+            if n_failed != 0:
+                errors.append(f"suite `{suite}` summary status `ok` disagrees with failed={n_failed}")
+            if run.returncode is not None and run.returncode != 0:
+                errors.append(
+                    f"suite `{suite}` summary status `ok` disagrees with process exit code {run.returncode}"
+                )
+        elif status == "FAILED":
+            if n_failed == 0:
+                errors.append(f"suite `{suite}` summary status `FAILED` disagrees with failed=0")
+            if run.returncode is not None and run.returncode != 101:
+                errors.append(
+                    f"suite `{suite}` summary status `FAILED` disagrees with process exit code {run.returncode}"
+                )
+
+        counted_run = n_passed + n_failed + n_ignored
+        if parent_running_count is not None and counted_run != parent_running_count:
+            errors.append(
+                f"suite `{suite}` header `running {parent_running_count}` disagrees with summary "
+                f"passed+failed+ignored={counted_run}"
+            )
+
+        if n_filtered != len(run.expected_skips):
+            errors.append(
+                f"suite `{suite}` filtered out count ({n_filtered}) != expected skips ({len(run.expected_skips)})"
+            )
+
+        if run.listed_tests is not None:
+            total_accounted = counted_run + n_filtered
+            if total_accounted != len(run.listed_tests):
+                errors.append(
+                    f"suite `{suite}` summary total ({total_accounted}) disagrees with `--list` count ({len(run.listed_tests)})"
+                )
+
+        if n_failed > 0:
+            failed_tests = set(parent_failures_section)
+            if len(failed_tests) != n_failed:
+                errors.append(
+                    f"suite `{suite}` failed count mismatch: parsed {len(failed_tests)} names in `failures:` "
+                    f"vs summary failed={n_failed}"
+                )
+            if run.listed_tests is not None:
+                unknown_names = sorted(failed_tests - run.listed_tests)
+                if unknown_names:
+                    errors.append(
+                        f"suite `{suite}` reported failed test name(s) not in `--list`: {unknown_names}"
+                    )
+        else:
+            failed_tests = set()
+
+        # In sequential mode (`--test-threads=1` or 1-test binary with child re-exec), libtest
+        # may split `test foo ... ` and `ok` across child lines, so also infer passed names from
+        # `--list` minus failed/ignored/skipped when the summary itself is verified.
+        if run.listed_tests is not None and n_failed == 0 and n_ignored == 0 and n_filtered == 0:
+            passed_tests.update(run.listed_tests)
+
+    return {
+        "suite": suite,
+        "summary": parent_summary,
+        "failed_tests": failed_tests,
+        "passed_tests": passed_tests,
+        "ignored_tests": ignored_tests,
+        "errors": errors,
+        "unexpected_skips": unexpected_skips,
+        "returncode": run.returncode,
+        "timed_out": run.timed_out,
+    }
 
 
-def evaluate(
-    parsed: dict,
+def evaluate_runs(
+    expected_suites: list[str],
+    runs: list[BinaryRunResult],
     allowlist: list[str],
     skipped_userns: list[tuple[str, str]],
-) -> tuple[bool, list[str], dict]:
-    """Compare parsed run against allow-list; return (ok, errors, stats)."""
-    allow_set = set(allowlist)
+) -> tuple[bool, list[str], dict, list[dict]]:
+    """Validate completeness across all expected suites and exact allow-list equality."""
     errors: list[str] = []
+    parsed_suites: list[dict] = []
+    seen_suites: set[str] = set()
+
+    if not expected_suites:
+        errors.append("no expected test suites were discovered")
+
+    for run in runs:
+        if run.suite in seen_suites:
+            errors.append(f"duplicate execution result for suite `{run.suite}`")
+        seen_suites.add(run.suite)
+        ps = parse_suite_run(run)
+        parsed_suites.append(ps)
+        errors.extend(ps["errors"])
+        for sk in ps["unexpected_skips"]:
+            errors.append(f"unexpected silent skip output: {sk}")
+
+    expected_set = set(expected_suites)
+    for missing in sorted(expected_set - seen_suites):
+        errors.append(f"expected suite `{missing}` did not run (missing result)")
+    for extra in sorted(seen_suites - expected_set):
+        errors.append(f"unexpected suite `{extra}` ran that was not in expected targets")
+
+    allow_set = set(allowlist)
     actual_failed: set[str] = set()
     actual_passed: set[str] = set()
     tot_passed = tot_failed = tot_ignored = 0
 
-    if not parsed["suites"]:
-        errors.append("no test suites executed (possible build failure)")
-
-    for s in parsed["suites"]:
-        if s["summary"] is None:
-            errors.append(
-                f"suite `{s['suite']}` ({s['header']}) produced no `test result:` line (crash/abort)"
-            )
-            continue
-        tot_passed += s["summary"]["passed"]
-        tot_failed += s["summary"]["failed"]
-        tot_ignored += s["summary"]["ignored"]
-        for t in s["failed_tests"]:
-            actual_failed.add(f"{s['suite']}::{t}")
-        for t in s["passed_tests"]:
-            actual_passed.add(f"{s['suite']}::{t}")
-        if len(s["failed_tests"]) != s["summary"]["failed"]:
-            errors.append(
-                f"suite `{s['suite']}` failed count mismatch: parsed {len(s['failed_tests'])} names vs summary {s['summary']['failed']}"
-            )
-
-    if parsed["unexpected_skips"]:
-        for sk in parsed["unexpected_skips"]:
-            errors.append(f"unexpected silent skip output: {sk}")
+    for ps in parsed_suites:
+        sm = ps["summary"]
+        if sm is not None:
+            tot_passed += sm["passed"]
+            tot_failed += sm["failed"]
+            tot_ignored += sm["ignored"]
+        for t in ps["failed_tests"]:
+            actual_failed.add(f"{ps['suite']}::{t}")
+        for t in ps["passed_tests"]:
+            actual_passed.add(f"{ps['suite']}::{t}")
 
     unlisted_failures = sorted(actual_failed - allow_set)
     for uf in unlisted_failures:
         errors.append(f"UNLISTED FAILURE: {uf}")
 
-    # Any allow-listed test that is NOT in actual_failed (e.g., started passing or was renamed/deleted)
-    # must fail the job unless it was explicitly skipped due to missing userns.
     skipped_set = {f"{s}::{t}" for s, t in skipped_userns}
     stale_entries = sorted((allow_set - actual_failed) - skipped_set)
     for se in stale_entries:
@@ -197,7 +555,8 @@ def evaluate(
             errors.append(f"STALE ALLOW-LIST ENTRY (did not fail / not found): {se}")
 
     stats = {
-        "suites": len(parsed["suites"]),
+        "expected_suites": len(expected_suites),
+        "suites": len(parsed_suites),
         "passed": tot_passed,
         "failed": tot_failed,
         "ignored": tot_ignored,
@@ -206,7 +565,7 @@ def evaluate(
         "unlisted_failures": unlisted_failures,
         "stale_entries": stale_entries,
     }
-    return len(errors) == 0, errors, stats
+    return len(errors) == 0, errors, stats, parsed_suites
 
 
 def has_userns() -> bool:
@@ -220,74 +579,659 @@ def has_userns() -> bool:
     return True
 
 
-def run_cargo(args: list[str], env: dict[str, str], log_fp) -> tuple[int, str]:
-    cmd = ["cargo", "test", "--manifest-path", str(MANIFEST), "--locked", "--no-fail-fast", *args]
-    print(f"+ {' '.join(cmd)}", flush=True)
-    log_fp.write(f"\n=== CMD: {' '.join(cmd)} ===\n")
-    log_fp.flush()
-    lines: list[str] = []
+def _run_process_captured(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_secs: int,
+    log_fp,
+    echo_prefix: str,
+) -> tuple[int | None, str, str, bool, float]:
+    """Run a subprocess in its own process group, capturing stdout and stderr separately."""
+    t0 = time.monotonic()
+    log_lock = threading.Lock()
+    with log_lock:
+        log_fp.write(f"\n=== CMD: {' '.join(cmd)} ===\n")
+        log_fp.flush()
+
     proc = subprocess.Popen(
         cmd,
+        cwd=str(cwd),
         env=env,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
+        start_new_session=True,
     )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        lines.append(line)
-        log_fp.write(line)
-        if (
-            RUNNING_RE.match(line)
-            or DOCTEST_RE.match(line)
-            or RESULT_RE.match(line)
-            or SKIPPED_LINE_RE.match(line)
-        ):
-            print(f"  {line.rstrip()}", flush=True)
-    rc = proc.wait()
-    log_fp.write(f"=== END CMD (rc={rc}) ===\n")
+    assert proc.stdout is not None and proc.stderr is not None
+
+    out_lines: list[str] = []
+    err_lines: list[str] = []
+
+    def pump(stream, bucket: list[str], tag: str) -> None:
+        try:
+            for line in stream:
+                bucket.append(line)
+                with log_lock:
+                    log_fp.write(line)
+                if (
+                    RESULT_PREFIX_RE.match(line)
+                    or DOCTEST_RE.match(line)
+                    or SKIPPED_LINE_RE.search(line)
+                ):
+                    print(f"  [{echo_prefix} {tag}] {line.rstrip()}", flush=True)
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=pump, args=(proc.stdout, out_lines, "out"), daemon=True)
+    t_err = threading.Thread(target=pump, args=(proc.stderr, err_lines, "err"), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        rc = proc.wait(timeout=timeout_secs)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        rc = None
+
+    t_out.join(timeout=10)
+    t_err.join(timeout=10)
+    elapsed = time.monotonic() - t0
+    with log_lock:
+        log_fp.write(f"=== END CMD (rc={rc}, timed_out={timed_out}, elapsed={elapsed:.2f}s) ===\n")
+        log_fp.flush()
+    return rc, "".join(out_lines), "".join(err_lines), timed_out, elapsed
+
+
+def discover_and_build(
+    cargo_cmd: list[str],
+    manifest: Path,
+    env: dict[str, str],
+    log_fp,
+) -> tuple[ExpectedTargets | None, dict[str, str], list[str]]:
+    meta_cmd = [*cargo_cmd, "metadata", "--manifest-path", str(manifest), "--locked", "--no-deps", "--format-version", "1"]
+    print(f"+ {' '.join(meta_cmd)}", flush=True)
+    meta_res = subprocess.run(meta_cmd, env=env, capture_output=True, text=True, timeout=120)
+    log_fp.write(f"\n=== CMD: {' '.join(meta_cmd)} (rc={meta_res.returncode}) ===\n")
+    if meta_res.stderr:
+        log_fp.write(meta_res.stderr)
     log_fp.flush()
-    return rc, "".join(lines)
+    if meta_res.returncode != 0:
+        return None, {}, [f"cargo metadata failed (rc={meta_res.returncode}): {meta_res.stderr.strip()}"]
+    try:
+        meta = json.loads(meta_res.stdout)
+    except json.JSONDecodeError as exc:
+        return None, {}, [f"cargo metadata returned invalid JSON: {exc}"]
+
+    expected, meta_errors = parse_metadata_targets(meta)
+    if meta_errors or expected is None:
+        return None, {}, meta_errors
+
+    build_cmd = [
+        *cargo_cmd,
+        "test",
+        "--manifest-path",
+        str(manifest),
+        "--locked",
+        "--all-targets",
+        "--no-run",
+        "--message-format=json",
+    ]
+    print(f"+ {' '.join(build_cmd)}", flush=True)
+    log_fp.write(f"\n=== CMD: {' '.join(build_cmd)} ===\n")
+    log_fp.flush()
+    proc = subprocess.Popen(
+        build_cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out_lines: list[str] = []
+    err_lines: list[str] = []
+
+    def pump_build_err() -> None:
+        try:
+            for line in proc.stderr:
+                err_lines.append(line)
+                log_fp.write(line)
+                s = line.strip()
+                if s.startswith(("Compiling ", "Finished ", "error")):
+                    print(f"  {s}", flush=True)
+        finally:
+            proc.stderr.close()
+
+    t_err = threading.Thread(target=pump_build_err, daemon=True)
+    t_err.start()
+    for line in proc.stdout:
+        out_lines.append(line)
+    proc.stdout.close()
+    rc = proc.wait()
+    t_err.join(timeout=10)
+    log_fp.write(f"=== END BUILD (rc={rc}) ===\n")
+    log_fp.flush()
+
+    built, build_errors = parse_build_json("".join(out_lines), "".join(err_lines), rc, expected, check_fs=True)
+    return expected, built, build_errors
 
 
-def discover_integration_tests() -> list[str]:
-    tests_dir = CRATE / "tests"
-    return sorted(p.stem for p in tests_dir.glob("*.rs"))
+def run_test_binary(
+    suite: str,
+    exe: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    threads: int,
+    expected_skips: list[str],
+    timeout_secs: int,
+    log_fp,
+) -> tuple[BinaryRunResult, list[str]]:
+    pre_errors: list[str] = []
+    # Enumerate tests first via --list --format=terse
+    try:
+        list_res = subprocess.run(
+            [exe, "--list", "--format=terse"],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        listed_tests, list_errors = parse_list_output(suite, list_res.stdout, list_res.returncode)
+    except subprocess.TimeoutExpired:
+        listed_tests, list_errors = None, [f"suite `{suite}` `--list --format=terse` timed out"]
+    except OSError as exc:
+        listed_tests, list_errors = None, [f"suite `{suite}` failed to execute `--list`: {exc}"]
+
+    pre_errors.extend(list_errors)
+    if listed_tests is not None and expected_skips:
+        pre_errors.extend(validate_skips_for_suite(suite, listed_tests, expected_skips))
+
+    cmd = [exe, "--nocapture", f"--test-threads={threads}"]
+    for skip_name in expected_skips:
+        cmd.extend(["--skip", skip_name])
+
+    bin_env = env.copy()
+    bin_env["CARGO_MANIFEST_DIR"] = str(cwd)
+    bin_env["DECAF_CI_PARENT_RUN_ID"] = str(uuid.uuid4())
+    print(f"+ [{suite}] {' '.join(cmd)}", flush=True)
+    rc, out, err, timed_out, elapsed = _run_process_captured(
+        cmd,
+        cwd=cwd,
+        env=bin_env,
+        timeout_secs=timeout_secs,
+        log_fp=log_fp,
+        echo_prefix=suite,
+    )
+    return (
+        BinaryRunResult(
+            suite=suite,
+            returncode=rc,
+            stdout=out,
+            stderr=err,
+            timed_out=timed_out,
+            timeout_secs=timeout_secs,
+            listed_tests=listed_tests,
+            expected_skips=list(expected_skips),
+            is_doctest=False,
+            elapsed_secs=elapsed,
+        ),
+        pre_errors,
+    )
+
+
+def run_doctests(
+    suite: str,
+    cargo_cmd: list[str],
+    manifest: Path,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_secs: int,
+    log_fp,
+) -> BinaryRunResult:
+    cmd = [*cargo_cmd, "test", "--manifest-path", str(manifest), "--locked", "--doc"]
+    print(f"+ [{suite}] {' '.join(cmd)}", flush=True)
+    rc, out, err, timed_out, elapsed = _run_process_captured(
+        cmd,
+        cwd=cwd,
+        env=env,
+        timeout_secs=timeout_secs,
+        log_fp=log_fp,
+        echo_prefix=suite,
+    )
+    return BinaryRunResult(
+        suite=suite,
+        returncode=rc,
+        stdout=out,
+        stderr=err,
+        timed_out=timed_out,
+        timeout_secs=timeout_secs,
+        listed_tests=None,
+        expected_skips=[],
+        is_doctest=True,
+        elapsed_secs=elapsed,
+    )
+
+
+def ordered_binary_suites(binaries: dict[str, dict]) -> list[str]:
+    libs = [s for s in sorted(binaries) if s == "lib"]
+    bins = [s for s in sorted(binaries) if s.startswith("bin:")]
+    tests = [s for s in sorted(binaries) if s != "lib" and not s.startswith("bin:")]
+    return libs + bins + tests
+
+
+# ---------------------------------------------------------------------------
+# Self-tests (plain Python, no cargo required)
+# ---------------------------------------------------------------------------
+
+def _make_fake_exe(path: Path, body: str) -> Path:
+    path.write_text("#!/usr/bin/env python3\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
 
 
 def self_test() -> int:
-    sample_ok = """
-     Running unittests src/main.rs (target/debug/deps/decaf_hotspot-123)
+    print("=== Running run_ci_tests.py self-tests (plain Python, no cargo) ===", flush=True)
+    cases_passed: list[str] = []
 
-running 2 tests
-test a::pass_one ... ok
-test a::fail_known ... FAILED
+    def check(name: str, cond: bool, detail: str = "") -> None:
+        if not cond:
+            raise AssertionError(f"self-test FAILED [{name}]: {detail}")
+        cases_passed.append(name)
+        print(f"  PASS: {name}", flush=True)
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+    # 1. Pure parser / evaluator tests on recorded outputs
+    expected = ExpectedTargets(
+        package_id="decaf-hotspot 0.0.0",
+        binaries={
+            "lib": {"kind": "lib", "name": "decaf_hotspot"},
+            "bin:decaf-hotspot": {"kind": "bin", "name": "decaf-hotspot"},
+            "facts_mutation": {"kind": "test", "name": "facts_mutation"},
+            "threads_pool_survivor": {"kind": "test", "name": "threads_pool_survivor"},
+        },
+        doctests=["doctests:decaf_hotspot"],
+    )
+
+    # 1a. Compile failure in --no-run JSON
+    compile_err_json = "\n".join([
+        json.dumps({
+            "reason": "compiler-message",
+            "package_id": "decaf-hotspot 0.0.0",
+            "target": {"kind": ["test"], "name": "facts_mutation"},
+            "message": {"level": "error", "message": "expected `;`", "rendered": "error: expected `;`"},
+        }),
+        json.dumps({"reason": "build-finished", "success": False}),
+    ])
+    _, b_errs = parse_build_json(compile_err_json, "error: could not compile `decaf-hotspot`", 101, expected, check_fs=False)
+    check(
+        "compile_failure_in_build_json",
+        bool(b_errs) and any("facts_mutation" in e for e in b_errs),
+        str(b_errs),
+    )
+
+    # 1b. Missing binary in --no-run JSON (even if cargo exited 0 and build-finished=true)
+    missing_bin_json = "\n".join([
+        json.dumps({
+            "reason": "compiler-artifact",
+            "package_id": "decaf-hotspot 0.0.0",
+            "profile": {"test": True},
+            "target": {"kind": ["lib"], "name": "decaf_hotspot"},
+            "executable": "/fake/lib",
+        }),
+        json.dumps({
+            "reason": "compiler-artifact",
+            "package_id": "decaf-hotspot 0.0.0",
+            "profile": {"test": True},
+            "target": {"kind": ["bin"], "name": "decaf-hotspot"},
+            "executable": "/fake/bin",
+        }),
+        json.dumps({
+            "reason": "compiler-artifact",
+            "package_id": "decaf-hotspot 0.0.0",
+            "profile": {"test": True},
+            "target": {"kind": ["test"], "name": "threads_pool_survivor"},
+            "executable": "/fake/threads_pool_survivor",
+        }),
+        json.dumps({"reason": "build-finished", "success": True}),
+    ])
+    _, b_errs = parse_build_json(missing_bin_json, "", 0, expected, check_fs=False)
+    check(
+        "missing_binary_in_build_json",
+        bool(b_errs) and any("facts_mutation" in e for e in b_errs),
+        str(b_errs),
+    )
+
+    # 1c. Happy path including valid nested child current_exe() output + known failure + doctest
+    valid_nested_stdout = (
+        "\nrunning 1 test\n"
+        "test pool_survivor ... \n"
+        "running 1 test\n"
+        "test pool_survivor ... ok\n\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n\n"
+        "ok\n\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.23s\n"
+    )
+    lib_known_fail_stdout = (
+        "\nrunning 2 tests\n"
+        "test a::pass_one ... ok\n"
+        "test a::fail_known ... FAILED\n\n"
+        "failures:\n\n"
+        "---- a::fail_known stdout ----\n"
+        "assertion failed\n\n"
+        "failures:\n"
+        "    a::fail_known\n\n"
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+    )
+    bin_zero_stdout = (
+        "\nrunning 0 tests\n\n"
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+    )
+    doctest_stdout = (
+        "\nrunning 1 test\n"
+        "test crates/decaf-hotspot/src/vm.rs - vm::Vm (line 14) - compile fail ... ok\n\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s\n"
+    )
+    happy_runs = [
+        BinaryRunResult("lib", 101, lib_known_fail_stdout, "", listed_tests={"a::pass_one", "a::fail_known"}),
+        BinaryRunResult("bin:decaf-hotspot", 0, bin_zero_stdout, "", listed_tests=set()),
+        BinaryRunResult("threads_pool_survivor", 0, valid_nested_stdout, "", listed_tests={"pool_survivor"}),
+        BinaryRunResult("doctests:decaf_hotspot", 0, doctest_stdout, "   Doc-tests decaf_hotspot\n", is_doctest=True),
+    ]
+    ok, errs, stats, _ = evaluate_runs(
+        ["lib", "bin:decaf-hotspot", "threads_pool_survivor", "doctests:decaf_hotspot"],
+        happy_runs,
+        ["lib::a::fail_known"],
+        [],
+    )
+    check("happy_path_with_nested_child_and_known_failure", ok and not errs and stats["passed"] == 3, str(errs))
+
+    # 1d. Missing expected suite at evaluation time
+    ok, errs, _, _ = evaluate_runs(
+        ["lib", "bin:decaf-hotspot", "facts_mutation", "threads_pool_survivor", "doctests:decaf_hotspot"],
+        happy_runs,
+        ["lib::a::fail_known"],
+        [],
+    )
+    check("missing_expected_suite_fails", not ok and any("facts_mutation" in e for e in errs), str(errs))
+
+    # 1e. Crash / signal with no summary (SIGSEGV)
+    crash_run = BinaryRunResult("facts_mutation", -signal.SIGSEGV, "\nrunning 1 test\n", "Segmentation fault\n", listed_tests={"t1"})
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [crash_run], [], [])
+    check(
+        "crash_signal_no_summary",
+        not ok and any("facts_mutation" in e and "SIGSEGV" in e for e in errs),
+        str(errs),
+    )
+
+    # 1f. B2: Parent crashes (SIGSEGV) AFTER child current_exe() printed `test result: ok.`
+    child_ok_then_parent_crash = (
+        "\nrunning 1 test\n"
+        "test pool_survivor ... \n"
+        "running 1 test\n"
+        "test pool_survivor ... ok\n\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n\n"
+    )
+    b2_sigsegv = BinaryRunResult("threads_pool_survivor", -signal.SIGSEGV, child_ok_then_parent_crash, "", listed_tests={"pool_survivor"})
+    ok, errs, _, _ = evaluate_runs(["threads_pool_survivor"], [b2_sigsegv], [], [])
+    check(
+        "parent_crash_after_child_ok_sigsegv",
+        not ok
+        and any("threads_pool_survivor" in e and "nested child summary" in e for e in errs)
+        and any("threads_pool_survivor" in e and "SIGSEGV" in e for e in errs),
+        str(errs),
+    )
+
+    # 1g. B2: Even if parent somehow exited 0 after only child printed `test result: ok.`
+    b2_rc0 = BinaryRunResult("threads_pool_survivor", 0, child_ok_then_parent_crash, "", listed_tests={"pool_survivor"})
+    ok, errs, _, _ = evaluate_runs(["threads_pool_survivor"], [b2_rc0], [], [])
+    check(
+        "parent_missing_summary_after_child_ok_even_rc0",
+        not ok and any("threads_pool_survivor" in e and "nested child summary" in e for e in errs),
+        str(errs),
+    )
+
+    # 1h. Timeout
+    timeout_run = BinaryRunResult("threads_timing", None, "\nrunning 1 test\n", "", timed_out=True, timeout_secs=30, listed_tests={"t1"})
+    ok, errs, _, _ = evaluate_runs(["threads_timing"], [timeout_run], [], [])
+    check("timeout_fails_naming_binary", not ok and any("threads_timing" in e and "timed out" in e for e in errs), str(errs))
+
+    # 1i. Output with no summary (rc=0)
+    no_summary_run = BinaryRunResult("facts_mutation", 0, "\nrunning 1 test\ntest t1 ... ok\n", "", listed_tests={"t1"})
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [no_summary_run], [], [])
+    check("no_summary_even_rc0", not ok and any("facts_mutation" in e and "no `test result:` summary" in e for e in errs), str(errs))
+
+    # 1j. Unknown output format (mangled summary, missing running header, trailing stdout)
+    bad_fmt_1 = BinaryRunResult("facts_mutation", 0, "\nrunning 1 test\ntest result: WEIRD 1 pass\n", "", listed_tests={"t1"})
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [bad_fmt_1], [], [])
+    check("unknown_output_format_mangled_result", not ok and any("facts_mutation" in e and "unrecognized `test result:`" in e for e in errs), str(errs))
+
+    bad_fmt_2 = BinaryRunResult("facts_mutation", 0, "hello world\n", "", listed_tests={"t1"})
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [bad_fmt_2], [], [])
+    check("unknown_output_format_no_header", not ok and any("facts_mutation" in e and "no `running N tests`" in e for e in errs), str(errs))
+
+    bad_fmt_3 = BinaryRunResult(
+        "facts_mutation",
+        0,
+        "\nrunning 1 test\ntest t1 ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\nTRAILING GARBAGE\n",
+        "",
+        listed_tests={"t1"},
+    )
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [bad_fmt_3], [], [])
+    check("trailing_stdout_after_summary", not ok and any("facts_mutation" in e and "unexpected stdout after" in e for e in errs), str(errs))
+
+    # 1k. Status vs exit code disagreement
+    rc_mismatch = BinaryRunResult(
+        "facts_mutation",
+        101,
+        "\nrunning 1 test\ntest t1 ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "",
+        listed_tests={"t1"},
+    )
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [rc_mismatch], [], [])
+    check("status_ok_disagrees_with_rc_101", not ok and any("facts_mutation" in e and "disagrees with process exit code 101" in e for e in errs), str(errs))
+
+    # 1l. Unlisted failure & allow-listed test starting to pass
+    ok, errs, _, _ = evaluate_runs(["lib"], [happy_runs[0]], [], [])
+    check("unlisted_failure_rejected", not ok and any("UNLISTED FAILURE: lib::a::fail_known" in e for e in errs), str(errs))
+
+    ok, errs, _, _ = evaluate_runs(["lib"], [happy_runs[0]], ["lib::a::fail_known", "lib::a::pass_one"], [])
+    check("known_failure_now_passes_rejected", not ok and any("NOW PASSES" in e and "lib::a::pass_one" in e for e in errs), str(errs))
+
+    # 1m. NB1: filtered count mismatch & skip substring collision
+    bad_filtered = BinaryRunResult(
+        "fabric_entrypoints",
+        0,
+        "\nrunning 1 test\ntest keep ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.01s\n",
+        "",
+        listed_tests={"keep", "skip_a", "skip_b"},
+        expected_skips=["skip_a"],
+    )
+    ok, errs, _, _ = evaluate_runs(["fabric_entrypoints"], [bad_filtered], [], [("fabric_entrypoints", "skip_a")])
+    check("nb1_filtered_count_mismatch", not ok and any("fabric_entrypoints" in e and "filtered out count" in e for e in errs), str(errs))
+
+    coll_errs = validate_skips_for_suite("fabric_entrypoints", {"foo", "foo_extra"}, ["foo"])
+    check("nb1_skip_substring_collision", bool(coll_errs) and any("foo_extra" in e for e in coll_errs), str(coll_errs))
+
+    # 1n. NB2: interleaved `skipped:` on stdout AND standalone on stderr
+    interleaved_skip = BinaryRunResult(
+        "facts_mutation",
+        0,
+        "\nrunning 1 test\ntest bar ... skipped: bar: missing\ntest bar ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "",
+        listed_tests={"bar"},
+    )
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [interleaved_skip], [], [])
+    check("nb2_interleaved_skipped_line_caught", not ok and any("unexpected silent skip" in e and "facts_mutation" in e for e in errs), str(errs))
+
+    # 1o. Subprocess end-to-end tests with fake cargo & fake test binaries (NO cargo)
+    with tempfile.TemporaryDirectory(prefix="decaf-ci-selftest-") as td:
+        td_path = Path(td)
+        fake_bin_dir = td_path / "bin"
+        fake_bin_dir.mkdir()
+        allowlist_file = td_path / "known-failures.txt"
+        allowlist_file.write_text("# empty\n")
+
+        def run_cli_scenario(scenario_name: str, fake_test_body: str, build_mode: str = "ok") -> subprocess.CompletedProcess:
+            sc_dir = td_path / scenario_name
+            sc_dir.mkdir()
+            fake_exe = _make_fake_exe(sc_dir / "fake_suite_bin", fake_test_body)
+            fake_cargo = _make_fake_exe(
+                sc_dir / "cargo",
+                f"""
+import json, sys
+args = sys.argv[1:]
+if "metadata" in args:
+    print(json.dumps({{
+        "packages": [{{
+            "id": "decaf-hotspot 0.0.0",
+            "name": "decaf-hotspot",
+            "targets": [
+                {{"name": "decaf_hotspot", "kind": ["lib"], "test": True, "doctest": True}},
+                {{"name": "fake_suite", "kind": ["test"], "test": True}},
+            ],
+        }}]
+    }}))
+    sys.exit(0)
+if "--no-run" in args:
+    mode = {build_mode!r}
+    if mode == "compile_error":
+        print(json.dumps({{
+            "reason": "compiler-message",
+            "package_id": "decaf-hotspot 0.0.0",
+            "target": {{"kind": ["test"], "name": "fake_suite"}},
+            "message": {{"level": "error", "rendered": "error[E0425]: cannot find value `broken`"}},
+        }}))
+        print(json.dumps({{"reason": "build-finished", "success": False}}))
+        sys.exit(101)
+    print(json.dumps({{
+        "reason": "compiler-artifact",
+        "package_id": "decaf-hotspot 0.0.0",
+        "profile": {{"test": True}},
+        "target": {{"kind": ["lib"], "name": "decaf_hotspot"}},
+        "executable": {str(fake_exe)!r},
+    }}))
+    if mode != "missing_bin":
+        print(json.dumps({{
+            "reason": "compiler-artifact",
+            "package_id": "decaf-hotspot 0.0.0",
+            "profile": {{"test": True}},
+            "target": {{"kind": ["test"], "name": "fake_suite"}},
+            "executable": {str(fake_exe)!r},
+        }}))
+    print(json.dumps({{"reason": "build-finished", "success": True}}))
+    sys.exit(0)
+if "--doc" in args:
+    sys.stderr.write("   Doc-tests decaf_hotspot\\n")
+    sys.stdout.write("\\nrunning 1 test\\ntest src/vm.rs - doc ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n")
+    sys.exit(0)
+sys.exit(2)
+""",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{sc_dir}:{env.get('PATH', '')}"
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--allowlist",
+                    str(allowlist_file),
+                    "--log-file",
+                    str(sc_dir / "run.log"),
+                    "--binary-timeout",
+                    "2",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        happy_bin_body = """
+import sys
+if "--list" in sys.argv:
+    print("only_test: test")
+    sys.exit(0)
+print("\\nrunning 1 test")
+print("test only_test ... \\nrunning 1 test\\ntest only_test ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n\\nok")
+print("\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s")
 """
-    parsed = parse_cargo_output(sample_ok)
-    ok, errs, _ = evaluate(parsed, ["lib::a::fail_known"], [])
-    assert ok and not errs, f"expected ok, got {errs}"
+        r = run_cli_scenario("e2e_happy", happy_bin_body)
+        check("e2e_cli_happy_exits_0", r.returncode == 0, f"rc={r.returncode}\n{r.stdout}\n{r.stderr}")
 
-    # Unlisted failure must fail
-    ok, errs, _ = evaluate(parsed, [], [])
-    assert not ok and any("UNLISTED FAILURE: lib::a::fail_known" in e for e in errs), errs
+        r = run_cli_scenario("e2e_compile_err", happy_bin_body, build_mode="compile_error")
+        check(
+            "e2e_cli_compile_error_exits_nonzero",
+            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stderr}",
+        )
 
-    # Allow-listed test starting to pass must fail
-    ok, errs, _ = evaluate(parsed, ["lib::a::fail_known", "lib::a::pass_one"], [])
-    assert not ok and any("NOW PASSES" in e and "lib::a::pass_one" in e for e in errs), errs
+        r = run_cli_scenario("e2e_missing_bin", happy_bin_body, build_mode="missing_bin")
+        check(
+            "e2e_cli_missing_binary_exits_nonzero",
+            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stderr}",
+        )
 
-    # Unexpected skip line must fail
-    sample_skip = sample_ok.replace("test a::pass_one ... ok", "skipped: a::pass_one: missing\ntest a::pass_one ... ok")
-    ok, errs, _ = evaluate(parse_cargo_output(sample_skip), ["lib::a::fail_known"], [])
-    assert not ok and any("unexpected silent skip" in e for e in errs), errs
+        crash_after_child_body = """
+import os, signal, sys
+if "--list" in sys.argv:
+    print("only_test: test")
+    sys.exit(0)
+print("\\nrunning 1 test", flush=True)
+print("test only_test ... \\nrunning 1 test\\ntest only_test ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n", flush=True)
+os.kill(os.getpid(), signal.SIGSEGV)
+"""
+        r = run_cli_scenario("e2e_crash_after_child_ok", crash_after_child_body)
+        check(
+            "e2e_cli_crash_after_child_ok_exits_nonzero",
+            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stderr}",
+        )
 
-    # Crashed binary (no test result line) must fail
-    sample_crash = "     Running tests/foo.rs (target/debug/deps/foo-1)\nrunning 1 test\nSegmentation fault\n"
-    ok, errs, _ = evaluate(parse_cargo_output(sample_crash), [], [])
-    assert not ok and any("no `test result:` line" in e for e in errs), errs
+        timeout_body = """
+import sys, time
+if "--list" in sys.argv:
+    print("only_test: test")
+    sys.exit(0)
+print("\\nrunning 1 test", flush=True)
+time.sleep(10)
+"""
+        r = run_cli_scenario("e2e_timeout", timeout_body)
+        check(
+            "e2e_cli_timeout_exits_nonzero",
+            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr) and "timed out" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stderr}",
+        )
 
-    print("run_ci_tests.py: self-test ok")
+        unknown_fmt_body = """
+import sys
+if "--list" in sys.argv:
+    print("only_test: test")
+    sys.exit(0)
+print("\\nrunning 1 test")
+print("test result: UNKNOWN FORMAT 999")
+"""
+        r = run_cli_scenario("e2e_unknown_fmt", unknown_fmt_body)
+        check(
+            "e2e_cli_unknown_format_exits_nonzero",
+            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stderr}",
+        )
+
+    print(f"run_ci_tests.py: all {len(cases_passed)} self-tests PASSED", flush=True)
     return 0
 
 
@@ -296,6 +1240,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--allowlist", type=Path, default=ALLOWLIST_PATH)
     ap.add_argument("--test-threads", type=int, default=3)
+    ap.add_argument("--binary-timeout", type=int, default=1800)
+    ap.add_argument("--doctest-timeout", type=int, default=300)
+    ap.add_argument("--cargo-toolchain", type=str, default=None)
     ap.add_argument("--log-file", type=Path, default=ROOT / "scratch/ci-hotspot-tests.log")
     ap.add_argument("--simulate-no-userns", action="store_true")
     args = ap.parse_args()
@@ -305,19 +1252,23 @@ def main() -> int:
 
     allowlist_text = args.allowlist.read_text()
     allowlist = parse_allowlist(allowlist_text)
-    print(f"=== Known-failure allow-list ({args.allowlist.relative_to(ROOT)}): {len(allowlist)} entries ===")
+    try:
+        rel_allowlist = args.allowlist.resolve().relative_to(ROOT)
+    except ValueError:
+        rel_allowlist = args.allowlist
+    print(f"=== Known-failure allow-list ({rel_allowlist}): {len(allowlist)} entries ===", flush=True)
     for entry in allowlist:
-        print(f"  - {entry}")
+        print(f"  - {entry}", flush=True)
 
     userns_ok = False if args.simulate_no_userns else has_userns()
     skipped_userns: list[tuple[str, str]] = []
     if userns_ok:
-        print("user namespaces (unshare -rn / -rnm): AVAILABLE")
+        print("user namespaces (unshare -rn / -rnm): AVAILABLE", flush=True)
     else:
-        print("WARNING: Linux user namespaces (unshare -rn / -rnm) UNAVAILABLE on this runner.")
+        print("WARNING: Linux user namespaces (unshare -rn / -rnm) UNAVAILABLE on this runner.", flush=True)
         skipped_userns = list(USERNS_TESTS)
         for suite, tname in skipped_userns:
-            print(f"SKIPPED (no user namespaces on runner): {suite}::{tname}")
+            print(f"SKIPPED (no user namespaces on runner): {suite}::{tname}", flush=True)
 
     env = os.environ.copy()
     env["DECAF_REQUIRE_INPUTS"] = "1"
@@ -331,70 +1282,81 @@ def main() -> int:
         env["LD_LIBRARY_PATH"] = f"{lib_server}:{prev}" if prev else lib_server
 
     args.log_file.parent.mkdir(parents=True, exist_ok=True)
-    combined_chunks: list[str] = []
-    special_bins = set(SINGLE_THREAD_BINARIES)
-    if skipped_userns:
-        special_bins.update(s for s, _ in skipped_userns)
+    cargo_cmd = cargo_base_cmd(args.cargo_toolchain)
 
-    all_int = discover_integration_tests()
-    normal_int = [t for t in all_int if t not in special_bins]
+    runs: list[BinaryRunResult] = []
+    all_pre_errors: list[str] = []
 
     with args.log_file.open("w") as log_fp:
-        # 1. Library unit tests + binary unit tests + doc tests
-        rc, out = run_cargo(
-            ["--lib", "--bins", "--", "--nocapture", f"--test-threads={args.test_threads}"],
-            env,
-            log_fp,
+        expected, built, build_errors = discover_and_build(cargo_cmd, MANIFEST, env, log_fp)
+        if build_errors or expected is None:
+            print("\nGATE FAILED (build / target discovery):", file=sys.stderr)
+            for e in build_errors:
+                print(f"  * {e}", file=sys.stderr)
+            print(f"Full log: {args.log_file}", file=sys.stderr)
+            return 1
+
+        binary_order = ordered_binary_suites(expected.binaries)
+        expected_suites = [*binary_order, *expected.doctests]
+        print(
+            f"=== Built and verified {len(binary_order)} test binaries + {len(expected.doctests)} doctest target(s) ===",
+            flush=True,
         )
-        combined_chunks.append(out)
-        rc_doc, out_doc = run_cargo(["--doc"], env, log_fp)
-        combined_chunks.append(out_doc)
 
-        # 2. All standard integration test binaries
-        if normal_int:
-            test_flags = []
-            for t in normal_int:
-                test_flags.extend(["--test", t])
-            rc_int, out_int = run_cargo(
-                [*test_flags, "--", "--nocapture", f"--test-threads={args.test_threads}"],
-                env,
-                log_fp,
+        # 1. Execute every compiled test binary directly with its own process exit status & timeout.
+        for suite in binary_order:
+            exe = built[suite]
+            threads = 1 if suite in SINGLE_THREAD_BINARIES else args.test_threads
+            skips_for_suite = [tname for s, tname in skipped_userns if s == suite]
+            run_res, pre_errs = run_test_binary(
+                suite,
+                exe,
+                cwd=CRATE,
+                env=env,
+                threads=threads,
+                expected_skips=skips_for_suite,
+                timeout_secs=args.binary_timeout,
+                log_fp=log_fp,
             )
-            combined_chunks.append(out_int)
+            all_pre_errors.extend(pre_errs)
+            runs.append(run_res)
 
-        # 3. Special integration test binaries (single-threaded or with explicit userns --skip)
-        for t in sorted(special_bins):
-            if t not in all_int:
-                continue
-            threads = 1 if t in SINGLE_THREAD_BINARIES else args.test_threads
-            extra_skip: list[str] = []
-            for s, tname in skipped_userns:
-                if s == t:
-                    extra_skip.extend(["--skip", tname])
-            rc_sp, out_sp = run_cargo(
-                ["--test", t, "--", "--nocapture", f"--test-threads={threads}", *extra_skip],
-                env,
-                log_fp,
+        # 2. Execute doc-tests.
+        for doc_suite in expected.doctests:
+            doc_res = run_doctests(
+                doc_suite,
+                cargo_cmd,
+                MANIFEST,
+                cwd=CRATE,
+                env=env,
+                timeout_secs=args.doctest_timeout,
+                log_fp=log_fp,
             )
-            combined_chunks.append(out_sp)
+            runs.append(doc_res)
 
-    parsed = parse_cargo_output("\n".join(combined_chunks))
-    ok, errors, stats = evaluate(parsed, allowlist, skipped_userns)
+    ok, eval_errors, stats, parsed_suites = evaluate_runs(expected_suites, runs, allowlist, skipped_userns)
+    errors = [*all_pre_errors, *eval_errors]
+    ok = len(errors) == 0
 
-    # Print crisp per-suite table
-    print("\n=== crates/decaf-hotspot CI test summary ===")
-    print(f"{'Suite':30s} {'Pass':>5s} {'Fail':>5s} {'Ign':>5s} {'Time':>10s}")
-    for s in parsed["suites"]:
-        sm = s["summary"]
+    print("\n=== crates/decaf-hotspot CI test summary ===", flush=True)
+    print(f"{'Suite':30s} {'RC':>4s} {'Pass':>5s} {'Fail':>5s} {'Ign':>5s} {'Filt':>5s} {'Time':>10s}", flush=True)
+    for ps in parsed_suites:
+        sm = ps["summary"]
+        rc_str = "TO" if ps["timed_out"] else str(ps["returncode"])
         if sm is None:
-            print(f"{s['suite']:30s} {'CRASH':>5s}")
+            print(f"{ps['suite']:30s} {rc_str:>4s} {'ERR':>5s}", flush=True)
         else:
-            print(f"{s['suite']:30s} {sm['passed']:5d} {sm['failed']:5d} {sm['ignored']:5d} {sm['time']:>10s}")
-    print("-" * 60)
+            print(
+                f"{ps['suite']:30s} {rc_str:>4s} {sm['passed']:5d} {sm['failed']:5d} "
+                f"{sm['ignored']:5d} {sm['filtered']:5d} {sm['time']:>10s}",
+                flush=True,
+            )
+    print("-" * 72, flush=True)
     print(
-        f"TOTAL suites={stats['suites']} passed={stats['passed']} failed={stats['failed']} "
-        f"(known={stats['known_failures']}, unlisted={len(stats['unlisted_failures'])}) "
-        f"ignored={stats['ignored']} skipped_no_userns={stats['skipped_userns']}"
+        f"TOTAL suites={stats['suites']}/{stats['expected_suites']} passed={stats['passed']} "
+        f"failed={stats['failed']} (known={stats['known_failures']}, unlisted={len(stats['unlisted_failures'])}) "
+        f"ignored={stats['ignored']} skipped_no_userns={stats['skipped_userns']}",
+        flush=True,
     )
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -402,9 +1364,12 @@ def main() -> int:
         with open(summary_path, "a") as sf:
             sf.write("## `crates/decaf-hotspot` test summary\n\n")
             sf.write(
-                f"- Suites: {stats['suites']} | Passed: {stats['passed']} | "
+                f"- Suites: {stats['suites']}/{stats['expected_suites']} | Passed: {stats['passed']} | "
                 f"Failed: {stats['failed']} (known allow-listed: {stats['known_failures']}) | "
                 f"Ignored: {stats['ignored']} | Skipped (no userns): {stats['skipped_userns']}\n"
+            )
+            sf.write(
+                f"- `DECAF_FETCH_MOJANG_LIBS`: `{os.environ.get('DECAF_FETCH_MOJANG_LIBS', '0')}`\n"
             )
             if skipped_userns:
                 sf.write("\n### Skipped loudly (Linux user namespaces unavailable on runner)\n")
@@ -425,7 +1390,11 @@ def main() -> int:
         print(f"Full log: {args.log_file}", file=sys.stderr)
         return 1
 
-    print(f"GATE PASSED (all {stats['known_failures']} failures match allow-list; 0 unlisted; 0 stale).")
+    print(
+        f"GATE PASSED (all {stats['suites']}/{stats['expected_suites']} expected suites verified; "
+        f"all {stats['known_failures']} failures match allow-list; 0 unlisted; 0 stale).",
+        flush=True,
+    )
     return 0
 
 

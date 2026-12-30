@@ -1,4 +1,6 @@
-# Known failing tests in crates/decaf-hotspot on base ba0be25a2 (hotspot-fullpack-apply-live).
+# Known failing tests in crates/decaf-hotspot on base ba0be25a2 (hotspot-fullpack-apply-live)
+# in the default CI configuration (`DECAF_CI_FETCH_MOJANG_LIBS` unset / `DECAF_FETCH_MOJANG_LIBS=0`,
+# where `libraries.minecraft.net` is not contacted).
 #
 # Format: <suite>::<test_name>  # <cause>
 #
@@ -7,7 +9,16 @@
 #   - Any unlisted test that FAILS breaks the CI job.
 #   - Any listed test that starts PASSING breaks the CI job (remove it from this file when fixed).
 #
-# Count: 11 known failures across 6 test binaries.
+# Default configuration count: 8 known failures across 6 test binaries.
+#
+# Note on opt-in `DECAF_CI_FETCH_MOJANG_LIBS=true` (`DECAF_FETCH_MOJANG_LIBS=1`):
+# When the owner opts into fetching brigadier-1.3.11, datafixerupper-10.0.21, and logging-1.7.12
+# from libraries.minecraft.net AND un-ignores the tests gated on those jars, 3 additional
+# pre-existing table-gen failures in `mixin` must be added here (bringing the count from 8 to 11
+# until those defects are fixed):
+#   - mixin::gated_members_cover_the_running_jdk
+#   - mixin::gated_members_check_fails_on_a_stale_pair
+#   - mixin::library_policy_covers_the_parent_libraries
 
 # LoaderProbe.java:149 expects a rewrite cache hit (hit=true) for FabricClassLoader with context
 # `de9ff809-f11af694-1d / side SERVER / server-map-accessor-writes-v1 / static-invokers-v2`, gets miss.
@@ -29,15 +40,6 @@ lazy_parse_report::a_jar_changed_before_the_report_reads_it_refuses_the_report_n
 
 # Expects verdict == "ran-partial", actual is "ran-hollow" (2 unknown_host_calls, 0 registrations, 0 failures).
 mixin::a_declared_settings_file_answers_kotlins_read_after_the_epoch
-
-# Committed GatedMembers.java is stale on Temurin 25.0.5+8 with the 25 parent library jars
-# (missing getRootNode()Lcom/mojang/brigadier/tree/CommandNode; plus stale hashes), failing both checks.
-mixin::gated_members_cover_the_running_jdk
-mixin::gated_members_check_fails_on_a_stale_pair
-
-# Committed LibraryMembers.java lists 9 com/electronwill/nightconfig/* packages (nightconfig 3.8.4)
-# not in the parent library jars directory and disagrees with pinned nightconfig 3.6.5.
-mixin::library_policy_covers_the_parent_libraries
 
 # tests/neoforge/build.sh compiles java/brigadier/decaf/rt/KiwiEval.java without brigadier-1.3.11.jar
 # on javac's classpath (40 compile errors), failing both NeoForge integration tests.

@@ -3745,12 +3745,11 @@ public class R6B2Mod {
     );
 }
 
-fn real_libs_dir() -> Option<PathBuf> {
+fn maven_libs_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("DECAF_MIXIN_LIBS")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/libs"));
     let required = [
-        "datafixerupper-10.0.21.jar",
         "gson-2.14.0.jar",
         "guava-33.6.0-jre.jar",
         "commons-lang3-3.20.0.jar",
@@ -3759,7 +3758,20 @@ fn real_libs_dir() -> Option<PathBuf> {
         return Some(dir);
     }
     let note = format!(
-        "required real library jars missing from {} (datafixerupper, gson, guava, commons-lang3)",
+        "required Maven library jars missing from {} (gson, guava, commons-lang3)",
+        dir.display()
+    );
+    decaf_hotspot::test_skip::skip_missing("maven_libs_dir", &note, &["DECAF_REQUIRE_MIXIN"]);
+    None
+}
+
+fn real_libs_dir() -> Option<PathBuf> {
+    let dir = maven_libs_dir()?;
+    if dir.join("datafixerupper-10.0.21.jar").is_file() {
+        return Some(dir);
+    }
+    let note = format!(
+        "required libraries.minecraft.net jar datafixerupper-10.0.21.jar missing from {} (opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1)",
         dir.display()
     );
     decaf_hotspot::test_skip::skip_missing("real_libs_dir", &note, &["DECAF_REQUIRE_MIXIN"]);
@@ -3902,6 +3914,7 @@ fn run_hotspot_full(
 /// `parse` & `encodeStart`, and GC pinning (0 counts). Unmodeled static codecs (`ItemStackTemplate.CODEC`)
 /// stay honest counted `#705` placeholders.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn r10_t1_exact_dfu_static_codecs_and_honest_unmodeled_placeholders() {
     let Some(libs) = real_libs_dir() else {
         return;
@@ -4969,7 +4982,7 @@ public class NfHolderCounted {
 /// `configure(null)` throws `NullPointerException`, and `ModConfigSpec` instances remain unpinned).
 #[test]
 fn r10_t4_curios_mod_config_spec_configure_real_immutable_pair() {
-    let Some(libs) = real_libs_dir() else {
+    let Some(libs) = maven_libs_dir() else {
         return;
     };
     let s = surface();
@@ -5952,10 +5965,9 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn dfu_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, PathBuf)> {
-    let libs = real_libs_dir()?;
-    let dfu_cp = vec![
-        libs.join("datafixerupper-10.0.21.jar"),
+fn maven_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, PathBuf)> {
+    let libs = maven_libs_dir()?;
+    let cp = vec![
         libs.join("gson-2.14.0.jar"),
         libs.join("guava-33.6.0-jre.jar"),
         libs.join("failureaccess-1.0.3.jar"),
@@ -5974,7 +5986,7 @@ fn dfu_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, Path
             .filter(|p| p.extension().is_some_and(|e| e == "java"))
             .collect();
     let mut log_cp = vec![s.dir.join("runtime")];
-    log_cp.extend(dfu_cp.iter().cloned());
+    log_cp.extend(cp.iter().cloned());
     let log_cp_str = log_cp
         .iter()
         .map(|p| p.display().to_string())
@@ -5984,6 +5996,13 @@ fn dfu_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, Path
         .args(["--release", "25", "-cp", &log_cp_str, "-d"])
         .arg(&logging_rt)
         .args(&logging_sources));
+    Some((cp, logging_rt))
+}
+
+fn dfu_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, PathBuf)> {
+    let libs = real_libs_dir()?;
+    let (mut dfu_cp, logging_rt) = maven_libs_and_logging_rt(s, tag)?;
+    dfu_cp.insert(0, libs.join("datafixerupper-10.0.21.jar"));
     Some((dfu_cp, logging_rt))
 }
 
@@ -5991,6 +6010,7 @@ fn dfu_libs_and_logging_rt(s: &Surface, tag: &str) -> Option<(Vec<PathBuf>, Path
 /// `ExtraCodecs.intRange`, `Weighted.codec` both overloads) match MC 26.3 oracle semantics,
 /// NPE messages, `Codec#dispatch` (`BiomeModifiersImpl` pattern), and refuse #705 placeholders.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r1_extra_codecs_id_resolver_int_range_and_weighted() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-factories") else {
@@ -12485,6 +12505,7 @@ public class BlockItemKeys {{
 /// build exact DFU/shim codec objects with 0 counts for construction and combinators, and count+refuse
 /// on `decode`/`encode` (and `SpawnerData.CODEC.toString()`).
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r1_holder_set_and_biome_modifier_static_codecs() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-biome") else {
@@ -12869,6 +12890,7 @@ public class RefuseCheck {{
 /// `Ingredient.{CONTENTS,OPTIONAL_CONTENTS}_STREAM_CODEC`, `ItemStackTemplate.STREAM_CODEC`, and
 /// `StreamCodec#dispatch`), plus honest #705 fallback when `Recipe$CommonInfo.<init>(Z)` is absent.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r1_runes_common_info_ingredient_item_stack_template_and_component_codecs() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-runes") else {
@@ -13339,6 +13361,7 @@ public class NoCtorCheck {
 /// and `ResourceKey.codec`, matching MC 26.3 exact classes, `toString()`, error messages, NPEs,
 /// and lazy refusal on unmodeled non-constant `IntProviders` decode/encode.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r1_wover_int_providers_vec3i_non_empty_list_and_resource_key() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r1-wover") else {
@@ -14168,6 +14191,7 @@ public class NoStreamHost {
 /// `SingleEndPoolElement`-style `RecordCodecBuilder.mapCodec` construction, `checkNoDecaf`,
 /// and no named `$DecafLambdaHost` class.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r4_block_predicate_and_single_pool_element_codecs() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r4-bp-pool") else {
@@ -14701,6 +14725,7 @@ public class BpPoolRefuse {{
 ///   HotSpot bytecode exception messages (honouring `-XX:-ShowCodeDetailsInExceptionMessages`).
 /// - n2: `encode` and `decode` on applied `ByteBufCodecs` stream codecs are COUNTED.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r4_b1_b2_m1_n1_n2_exact_lambda_shapes_errors_and_exceptions() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r4-b12") else {
@@ -15658,6 +15683,7 @@ public class N2StreamCount {{
 /// `checkNoDecaf`, exact LVT NPEs (with & without `-XX:-ShowCodeDetailsInExceptionMessages`),
 /// honest lazy counted refusal, and no named `$DecafLambdaHost` classes.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r5_collection_predicate_item_predicate_and_mob_effect_codecs() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r5") else {
@@ -16299,6 +16325,7 @@ public class R5Refuse {{
 ///   counts everywhere, and `Thread#getStackTrace` is still counted exactly where it reveals a
 ///   Decaf frame.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (datafixerupper-10.0.21); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn codecs_r5_m1_null_encode_cce_and_stack_trace_observation() {
     let s = surface();
     let Some((dfu_cp, logging_rt)) = dfu_libs_and_logging_rt(s, "codecs-r5-m1-stack") else {
@@ -17111,7 +17138,7 @@ public class CallerProbe {{
 
 fn stack_probe_surface(tag: &str) -> Option<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
     let s = surface();
-    let (dfu_cp, logging_rt) = dfu_libs_and_logging_rt(s, tag)?;
+    let (maven_cp, logging_rt) = maven_libs_and_logging_rt(s, tag)?;
     // Use the pinned Fabric surface in the release gate. These probes name only
     // JDK and library types, so the suite's local surface also works offline.
     let (facts, shims) = if let Some(dir) = std::env::var_os("DECAF_MODMETA_SHIMS") {
@@ -17122,12 +17149,12 @@ fn stack_probe_surface(tag: &str) -> Option<(PathBuf, Vec<PathBuf>, Vec<PathBuf>
             "net/minecraft/resources/Identifier.java".into(),
             "package net.minecraft.resources; public final class Identifier {} // end".into(),
         )];
-        let (_, shims, facts) = build_full_shim_surface(s, tag, &dfu_cp, &api);
+        let (_, shims, facts) = build_full_shim_surface(s, tag, &maven_cp, &api);
         (facts, shims)
     };
     let mut run_cp = vec![s.dir.join("runtime"), logging_rt, shims];
-    run_cp.extend(dfu_cp.iter().cloned());
-    Some((facts, run_cp, dfu_cp))
+    run_cp.extend(maven_cp.iter().cloned());
+    Some((facts, run_cp, maven_cp))
 }
 
 fn trace_reader_refusal(failed: &[Value], member: &str) -> bool {

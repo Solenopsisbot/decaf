@@ -9007,6 +9007,7 @@ fn duck_interface_parallel_stream_is_modelled() {
 /// class selects to a gated one. A policy change that gates a new member fails here until the
 /// set is regenerated (see `fixtures/GatedGen.java`).
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (brigadier-1.3.11, datafixerupper-10.0.21, logging-1.7.12); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn gated_members_cover_the_running_jdk() {
     let work = work("gated");
     let Some(libs) = mixin_libs() else {
@@ -9035,6 +9036,7 @@ fn gated_members_cover_the_running_jdk() {
 /// check (`FILE_INERT_CHECK`): Brigadier's own `StringReader` is file-inert, a mod's subclass is
 /// not.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (brigadier-1.3.11); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn file_inert_takes_only_brigadiers_own_string_reader() {
     let work = work("file-inert");
     let Some(libs) = mixin_libs() else {
@@ -9125,6 +9127,7 @@ fn write_source(dir: &Path, rel: &str, text: &str) -> PathBuf {
 /// classes' gated pairs are then in the table and produced by nothing (a missing-only check
 /// passes this, since the smaller set misses nothing).
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (brigadier-1.3.11, datafixerupper-10.0.21, logging-1.7.12); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn gated_members_check_fails_on_a_stale_pair() {
     let work = work("gated-stale");
     let Some(libs) = mixin_libs() else {
@@ -9220,7 +9223,6 @@ fn game_libs(libs: &[PathBuf]) -> Option<Vec<PathBuf>> {
         "oshi-core-",
         "jna-",
         "lwjgl-",
-        "logging-",
     ];
     if !wanted.iter().all(|prefix| named(prefix)) {
         let note = format!(
@@ -9233,17 +9235,39 @@ fn game_libs(libs: &[PathBuf]) -> Option<Vec<PathBuf>> {
     Some(jars)
 }
 
+/// Same as `game_libs`, plus Mojang's `logging-1.7.12.jar` (opt-in via
+/// `DECAF_CI_FETCH_MOJANG_LIBS=true` / `DECAF_FETCH_MOJANG_LIBS=1`). Split from `game_libs` so
+/// tests that only use Maven Central libraries keep running when `libraries.minecraft.net` is off.
+fn mojang_logging_game_libs(libs: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let jars = game_libs(libs)?;
+    let has_mojang_logging = jars.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("logging-"))
+    });
+    if !has_mojang_logging {
+        decaf_hotspot::test_skip::skip_missing(
+            "mojang_logging_game_libs",
+            "no com.mojang:logging jar (opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1)",
+            &["DECAF_REQUIRE_MIXIN"],
+        );
+        return None;
+    }
+    Some(jars)
+}
+
 /// `LibraryMembers` (generated) is `LibraryGen`'s analysis of the parent libraries, and
 /// `LibraryPolicy` has a family for every package of every parent jar and every parent-first
 /// prefix of Fabric's loader. A library added to the parent, or a new parent-first prefix,
 /// fails here until it is classified (docs/hotspot/sandbox.md, "Game libraries").
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (brigadier-1.3.11, datafixerupper-10.0.21, logging-1.7.12); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn library_policy_covers_the_parent_libraries() {
     let work = work("library-tables");
     let Some(libs) = mixin_libs() else {
         return;
     };
-    let Some(extra) = game_libs(&libs) else {
+    let Some(extra) = mojang_logging_game_libs(&libs) else {
         return;
     };
     let out = generator_classes(&work, &libs, "LibraryGen");
@@ -9572,12 +9596,13 @@ public class Libs {
 /// Method references, constructors and a call through a mod interface (SELECT) get the same
 /// policy as a direct call, and the host's working directory stays empty.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (logging-1.7.12); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn parent_library_calls_are_gated() {
     let work = work("libraries");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
-    let Some(extra) = game_libs(&rt.libs) else {
+    let Some(extra) = mojang_logging_game_libs(&rt.libs) else {
         return;
     };
     rt.compile_with(LIBRARY_SOURCES, &extra);
@@ -9837,6 +9862,7 @@ fn authlib_links_and_never_runs() {
 /// Gson's reflective entry points must run the same model as direct calls, even when a
 /// captured member crosses the supervised executor boundary. Each refusal gets its own VM.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (brigadier-1.3.11); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn gson_reflection_and_factory_handles() {
     let work = work("gson-reflection");
     let Some(rt) = Runtime::new(&work) else {
@@ -10788,12 +10814,13 @@ fn a_mod_cannot_reach_the_games_logging_state() {
 /// `LoggerFactory.getLogger(callerName)` returns, from the game's Log4j. A method reference,
 /// whose real caller is whoever runs the `Supplier`, counts instead.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (logging-1.7.12); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn logutils_get_logger_is_the_callers_slf4j_logger() {
     let work = work("logutils");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
-    let Some(extra) = game_libs(&rt.libs) else {
+    let Some(extra) = mojang_logging_game_libs(&rt.libs) else {
         return;
     };
     let source = fs::read_to_string(
@@ -12957,6 +12984,7 @@ public class GameTargetMixin {}"#,
 /// reviewer's Brigadier `CommandSyntaxException` (a mod `Message`) and Commons Lang
 /// `ContextedRuntimeException` (a mod context value). Decaf neither renders nor runs them.
 #[test]
+#[ignore = "requires libraries.minecraft.net jars (brigadier-1.3.11); opt-in via DECAF_CI_FETCH_MOJANG_LIBS=true / DECAF_FETCH_MOJANG_LIBS=1"]
 fn mixin_logger_counts_library_throwables() {
     let work = work("logger-throwables");
     let Some(rt) = Runtime::new(&work) else {

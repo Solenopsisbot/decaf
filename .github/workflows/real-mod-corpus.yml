@@ -34,6 +34,16 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # Pull request runs share a group per pull request so a newer push cancels the older run.
+  # Every other run gets its own group (run id): GitHub keeps only one PENDING run per group,
+  # so a shared group for `main` would silently drop a queued push run when a third arrives.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # Ephemeral runners never reuse [profile.fast]'s incremental dep graphs.
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -C link-arg=-fuse-ld=mold
 jobs:
   corpus:
     runs-on: ubuntu-latest
@@ -49,10 +59,15 @@ jobs:
           java-version: '25'
       - name: Install Rust toolchain
         run: rustup toolchain install stable --profile minimal
+      - name: Install mold linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: real-mod-corpus
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: CARGO_INCREMENTAL
       - name: Build the native probe
         run: cargo +stable build --locked --profile fast -p horizon-native-java -p horizon-jvm
       - name: Run real-mod corpus tests
