@@ -46,6 +46,10 @@ pub use loader::fabric_view;
 mod mixin;
 #[path = "bin/parity.rs"]
 mod parity;
+/// `--fabric-real-startup`: real Fabric Loader and the game's own classes up to the last entrypoint
+/// (docs/hotspot/real-startup.md). Off by default; nothing else here uses it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod real;
 mod sandbox;
 /// H9: pack-scale measurements (docs/hotspot/scale.md).
 mod scale;
@@ -116,7 +120,11 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut it = std::env::args().skip(1).peekable();
+    parse(std::env::args().skip(1))
+}
+
+fn parse(words: impl Iterator<Item = String>) -> Args {
+    let mut it = words.peekable();
     let mut a = Args {
         cmd: it.next().unwrap_or_default(),
         report_file: None,
@@ -203,6 +211,18 @@ fn parse_args() -> Args {
                 }
                 a.fabric_config.client_game_cwd = true;
             }
+            "--fabric-real-startup" => {
+                if a.fabric_config.real_startup {
+                    a.config_error = Some("duplicate --fabric-real-startup".into());
+                }
+                a.fabric_config.real_startup = true;
+            }
+            "--fabric-server-game-jar" => match it.next_if(|v| !v.starts_with("--")) {
+                Some(path) if a.fabric_config.server_game_jar.is_none() => {
+                    a.fabric_config.server_game_jar = Some(path.into());
+                }
+                _ => a.config_error = Some("--fabric-server-game-jar expects one file".into()),
+            },
             "--fabric-client-version-jar" => match it.next_if(|v| !v.starts_with("--")) {
                 Some(path) if a.fabric_config.client_version.is_none() => {
                     match fabric_config::ClientVersion::read(&path) {
@@ -284,6 +304,20 @@ fn parse_args() -> Args {
             "--join" => a.join = it.next().and_then(|v| v.parse().ok()),
             _ => a.jars.push(x),
         }
+    }
+    if a.fabric_config.real_startup {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let refused = real::unsupported(&a);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let refused = Some("--fabric-real-startup runs on Linux only".to_owned());
+        // A word that could not be read has its own error. Nothing below describes this launch.
+        a.config_error = a.config_error.or(refused);
+        return a;
+    }
+    if a.fabric_config.server_game_jar.is_some() {
+        a.config_error.get_or_insert_with(|| {
+            "--fabric-server-game-jar requires --fabric-real-startup".into()
+        });
     }
     if !a.fabric_config.is_empty()
         && (!matches!(a.cmd.as_str(), "run" | "ticks")
@@ -503,6 +537,10 @@ fn extract_nested(jar: &Path, out: &Path, found: &mut Vec<String>) -> Result<(),
 #[doc(hidden)]
 pub fn main() -> std::process::ExitCode {
     let args = parse_args();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if args.fabric_config.real_startup && args.config_error.is_none() {
+        return real::command(&args);
+    }
     use std::io::Write;
     let mut output: Box<dyn Write> = match args.report_file {
         Some(ref path) => match std::fs::File::create(path) {

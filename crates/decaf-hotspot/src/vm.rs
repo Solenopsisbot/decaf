@@ -197,6 +197,25 @@ fn no_pending_exception(env: &mut JNIEnv) -> Result<(), VmError> {
     }
 }
 
+/// Whether `java_home` is a Java 25 runtime, by its `release` file.
+pub(crate) fn check_runtime(java_home: &std::path::Path) -> Result<(), VmError> {
+    let path = java_home.join("release");
+    let release =
+        std::fs::read_to_string(&path).map_err(|source| VmError::Release { path, source })?;
+    let version = release
+        .lines()
+        .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+        .unwrap_or("")
+        .trim_matches('"');
+    if version.split(['.', '+', '-']).next() != Some("25") {
+        return Err(VmError::WrongRuntime {
+            home: java_home.into(),
+            version: version.into(),
+        });
+    }
+    Ok(())
+}
+
 fn managed_property(option: &str) -> bool {
     let name = option
         .strip_prefix("-D")
@@ -212,20 +231,7 @@ impl Vm {
         if STARTED.load(Ordering::Acquire) {
             return Err(VmError::AlreadyStarted);
         }
-        let path = config.java_home.join("release");
-        let release =
-            std::fs::read_to_string(&path).map_err(|source| VmError::Release { path, source })?;
-        let version = release
-            .lines()
-            .find_map(|line| line.strip_prefix("JAVA_VERSION="))
-            .unwrap_or("")
-            .trim_matches('"');
-        if version.split(['.', '+', '-']).next() != Some("25") {
-            return Err(VmError::WrongRuntime {
-                home: config.java_home.clone(),
-                version: version.into(),
-            });
-        }
+        check_runtime(&config.java_home)?;
         let mut implicit = false;
         for key in ["_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"] {
             if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
