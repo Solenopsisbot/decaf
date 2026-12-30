@@ -8421,7 +8421,7 @@ public final class WidenedParticle {
 }"#;
     let src = write(&w.path().join("src/fx/WidenedParticle.java"), probe);
     let classes = w.path().join("classes");
-    javac(&i, &[src], &classes);
+    javac(&i.cp, &[src], &classes);
     let jar_path = w.path().join("widened-particle.jar");
     let aw = b"accessWidener v2 official\naccessible method net/minecraft/core/particles/SimpleParticleType <init> (Z)V\n";
     let meta = json!({
