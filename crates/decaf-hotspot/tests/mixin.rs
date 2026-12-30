@@ -281,6 +281,35 @@ impl Runtime {
         self.run_output(cwd, jars, stage, &parent, "", &[])
     }
 
+    /// The same launch through the embedder's start (`ticks`), with `run`'s names for what failed
+    /// and what was counted.
+    fn start_embedded(&self, jars: &[&Path], stage: &str) -> Value {
+        let cwd = self.work.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut parent = vec![self.classes.as_path()];
+        parent.extend(self.libs.iter().map(PathBuf::as_path));
+        let out = Command::new(env!("CARGO_BIN_EXE_decaf-hotspot"))
+            .current_dir(&cwd)
+            .env("TMPDIR", &self.tmp)
+            .env("DECAF_SPIKE_FACTS", "1")
+            .args(["ticks", "--n", "1", "--kind", stage, "--cp"])
+            .arg(class_path(&parent))
+            .arg("--facts")
+            .arg(&self.facts)
+            .args(jars)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        let report: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {said}"));
+        let failures = report["start"]["failures_by_cause"].as_array().unwrap();
+        let failed: Vec<_> = failures.iter().map(|row| &row["failure"]).collect();
+        let counted = report["start_counted"].as_object().unwrap();
+        let counted: Vec<_> = counted.iter().map(|(key, n)| json!([key, n])).collect();
+        json!({"failed": failed, "ran": report["start"]["ran"], "unknown_host_calls": counted})
+    }
+
     fn run_output(
         &self,
         cwd: &Path,
@@ -20621,7 +20650,8 @@ fn launch_main_fixture(rt: &Runtime, mixins: &[(String, String)], more: &[(&str,
     rt.compile(&sources);
 }
 
-/// Launch those of the fixture's Mixins `config` names, `preLaunch` to `side`.
+/// Start those of the fixture's Mixins `config` names as an embedder does, `preLaunch` to `side`.
+/// `run` counts these hooks and runs none (`merged_code_the_bootstrap_uses_is_counted_and_not_run`).
 fn launch_main(
     rt: &Runtime,
     side: &str,
@@ -20654,23 +20684,7 @@ fn launch_main(
             ),
         ],
     );
-    rt.launch(&[&jar], &format!("preLaunch,main,{side}"), true, "")
-}
-
-/// `[handler, ran, why it was left]` of each hook the report lists.
-fn launch_hooks(report: &Value) -> Vec<(String, bool, String)> {
-    report["launch_main"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no launch_main: {report}"))
-        .iter()
-        .map(|hook| {
-            (
-                hook["handler"].as_str().unwrap().to_owned(),
-                hook["ran"].as_bool().unwrap(),
-                hook["left"].as_str().unwrap_or("").to_owned(),
-            )
-        })
-        .collect()
+    rt.start_embedded(&[&jar], &format!("preLaunch,main,{side}"))
 }
 
 /// Not Enough Crashes 4.5.1's shape (docs/hotspot/mixin.md, "The launch class's main"): each
@@ -20710,11 +20724,6 @@ fn launch_main_publication_runs_between_pre_launch_and_main() {
             format!("preLaunch {made} main"),
             "{side}: {report}"
         );
-        assert_eq!(
-            launch_hooks(&report),
-            [(made.to_owned(), true, String::new())],
-            "{side}: {report}"
-        );
         assert_eq!(report["unknown_host_calls"], json!([]), "{side}: {report}");
     }
     let clean = launch_main(
@@ -20724,7 +20733,9 @@ fn launch_main_publication_runs_between_pre_launch_and_main() {
         json!({"main":["demo.Run::platform"]}),
         &[],
     );
-    assert_clean(&clean);
+    assert_eq!(clean["failed"], json!([]), "{clean}");
+    assert_eq!(clean["ran"], 1, "{clean}");
+    assert_eq!(clean["unknown_host_calls"], json!([]), "{clean}");
     // The same initializer still fails where its own side's hook does not publish it.
     let absent = launch_main(
         &rt,
@@ -20815,114 +20826,23 @@ fn launch_main_hooks_keep_mixins_order_and_stop_at_an_unmodelled_one() {
             ("demo/Edits.java", edits.as_str()),
         ],
     );
-    let reads_left = "it does more than store new mod objects in static fields";
-    let after = |mixin: &str, handler: &str| {
-        format!("it runs after demo.mixin.{mixin}#{handler}, which does not run")
-    };
-    let modified = "its @Inject has a modifier Decaf does not model";
-    let all = |why: &str, handler: &str| -> Vec<(String, String)> {
-        vec![("A".into(), why.into()), (handler.into(), why.into())]
-    };
-    // The Mixins as the config lists them, its plugin, what ran, and each hook's reason.
-    type HookResults = Vec<(String, String)>;
-    type LaunchCase<'a> = (&'a [&'a str], Option<&'a str>, &'a str, HookResults);
-    let cases: Vec<LaunchCase<'_>> = vec![
-        (
-            &["Pair", "Plain", "First"],
-            None,
-            "B C B A",
-            ["B", "C", "B", "A"]
-                .map(|h| (h.to_owned(), String::new()))
-                .into(),
-        ),
-        (
-            &["Plain", "ReadsFirst"],
-            None,
-            "",
-            vec![
-                ("reads".into(), reads_left.into()),
-                ("A".into(), after("ReadsFirst", "reads")),
-            ],
-        ),
-        (
-            &["ReadsLast", "Plain"],
-            None,
-            "A",
-            vec![
-                ("A".into(), String::new()),
-                ("reads".into(), reads_left.into()),
-            ],
-        ),
-        (
-            &["Plain", "Cancels"],
-            None,
-            "",
-            vec![
-                ("B".into(), modified.into()),
-                ("A".into(), after("Cancels", "B")),
-            ],
-        ),
-        (
-            &["Plain", "Library"],
-            None,
-            "",
-            vec![
-                ("library".into(), reads_left.into()),
-                ("A".into(), after("Library", "library")),
-            ],
-        ),
-        (
-            &["Plain", "Ordered"],
-            None,
-            "",
-            all("demo.mixin.Ordered orders its injector", "B"),
-        ),
-        (
-            &["Plain", "Wraps"],
-            None,
-            "",
-            all("demo.mixin.Wraps wraps main", "wraps"),
-        ),
-        (
-            &["Plain", "Replaces"],
-            None,
-            "",
-            vec![("A".into(), "demo.mixin.Replaces replaces main".into())],
-        ),
-        (
-            &["Plain", "Initializes"],
-            None,
-            "",
-            vec![(
-                "A".into(),
-                "demo.mixin.Initializes initializes net.minecraft.server.Main".into(),
-            )],
-        ),
-        (
-            &["Plain", "Inside"],
-            None,
-            "A",
-            vec![("A".into(), String::new())],
-        ),
-        (&["Plain"], Some("demo.Declines"), "", vec![]),
-        (
-            &["Plain"],
-            Some("demo.Uncertain"),
-            "",
-            vec![("A".into(), "whether it applies is not certain".into())],
-        ),
-        (
-            &["Plain"],
-            Some("demo.Edits"),
-            "",
-            vec![(
-                "A".into(),
-                "demo.Edits may edit net.minecraft.server.Main as it applies demo.mixin.Plain"
-                    .into(),
-            )],
-        ),
+    // The Mixins as the config lists them, its plugin, and what ran.
+    let cases: [(&[&str], Option<&str>, &str); 13] = [
+        (&["Pair", "Plain", "First"], None, "B C B A"),
+        (&["Plain", "ReadsFirst"], None, ""),
+        (&["ReadsLast", "Plain"], None, "A"),
+        (&["Plain", "Cancels"], None, ""),
+        (&["Plain", "Library"], None, ""),
+        (&["Plain", "Ordered"], None, ""),
+        (&["Plain", "Wraps"], None, ""),
+        (&["Plain", "Replaces"], None, ""),
+        (&["Plain", "Initializes"], None, ""),
+        (&["Plain", "Inside"], None, "A"),
+        (&["Plain"], Some("demo.Declines"), ""),
+        (&["Plain"], Some("demo.Uncertain"), ""),
+        (&["Plain"], Some("demo.Edits"), ""),
     ];
-    for (mixins, plugin, ran, hooks) in cases {
+    for (mixins, plugin, ran) in cases {
         let mut config = json!({"mixins": mixins});
         let mut more = Vec::new();
         let class = plugin.map(|name| name.replace('.', "/"));
@@ -20943,11 +20863,6 @@ fn launch_main_hooks_keep_mixins_order_and_stop_at_an_unmodelled_one() {
             .filter(|part| !part.is_empty())
             .collect();
         assert_eq!(observed(&report), expected.join(" "), "{case}: {report}");
-        let hooks: Vec<_> = hooks
-            .into_iter()
-            .map(|(handler, left)| (handler, left.is_empty(), left))
-            .collect();
-        assert_eq!(launch_hooks(&report), hooks, "{case}: {report}");
         match plugin {
             // The plugin asks for the methods list to clear it. The JVM still
             // counts that unsupported access when the hook itself is skipped. Its two hooks
@@ -21012,21 +20927,7 @@ fn launch_main_hook_that_throws_stops_the_launch() {
         ),
         "{report}"
     );
-    let returned: Vec<_> = report["entrypoint_results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["returned"].as_bool().unwrap())
-        .collect();
-    assert_eq!(returned, [true, false, false], "{report}");
-    assert_eq!(
-        launch_hooks(&report),
-        [
-            ("broken".to_owned(), true, String::new()),
-            ("B".to_owned(), false, "an earlier hook failed".to_owned())
-        ],
-        "{report}"
-    );
+    assert_eq!(report["ran"], 1, "{report}");
 }
 
 /// A Mixin extension sees every target before its Mixins apply. One Decaf has not audited may
@@ -21067,10 +20968,7 @@ public class Ext implements IExtension {
             ),
         ],
     );
-    for (early, handler, why) in [
-        ("demo.Ext::add", "A", "a live Mixin extension may change it"),
-        ("demo.Late::add", "*", "the Mixin selection is not certain"),
-    ] {
+    for early in ["demo.Ext::add", "demo.Late::add"] {
         let report = launch_main(
             &rt,
             "server",
@@ -21079,15 +20977,10 @@ public class Ext implements IExtension {
             &["demo/Ext", "demo/Late"],
         );
         assert_eq!(observed(&report), "main", "{early}: {report}");
-        assert_eq!(
-            launch_hooks(&report),
-            [(handler.to_owned(), false, why.to_owned())],
-            "{early}: {report}"
-        );
     }
 }
 
-/// `embed::start_prepared` runs the hooks at the same point as the CLI.
+/// The same through `embed` itself.
 #[test]
 fn launch_main_publication_runs_in_the_embedded_start() {
     use decaf_hotspot::embed::{FabricLaunch, start_fabric};
@@ -21230,7 +21123,8 @@ public class Main {
         "outside_context_refusals",
         "reentrant_bridge_refusals",
         "fabric_boot",
-        "launch_main",
+        "bootstrap_callbacks",
+        "exact_returns",
     ] {
         assert_eq!(plain[field], with[field], "{field}");
     }
@@ -22167,7 +22061,7 @@ fn bootstrap_jars(
     jars
 }
 
-/// Launch the fixture's `mixins`, beside the second mod when `shared`.
+/// Start the fixture's `mixins` as an embedder does, beside the second mod when `shared`.
 fn bootstrap_launch(
     rt: &Runtime,
     side: &str,
@@ -22178,12 +22072,7 @@ fn bootstrap_launch(
 ) -> Value {
     let jars = bootstrap_jars(rt, config, main, shared, more);
     let jars: Vec<&Path> = jars.iter().map(PathBuf::as_path).collect();
-    rt.launch(&jars, &format!("preLaunch,main,{side}"), true, "")
-}
-
-/// `[handler, ran, why it was left]` of each hook at the end of the bootstrap.
-fn bootstrap_hooks(report: &Value) -> Vec<(String, bool, String)> {
-    launch_hooks(&json!({ "launch_main": report["bootstrap_tail"] }))
+    rt.start_embedded(&jars, &format!("preLaunch,main,{side}"))
 }
 
 /// How often the interpreter's pass counted a callback into `Bootstrap.bootStrap()`.
@@ -22199,8 +22088,8 @@ fn bootstrap_counts(report: &Value) -> u64 {
 
 /// Cristel Lib 3.1.13's shape beside Configurable's (docs/hotspot/mixin.md, "The end of the game's
 /// bootstrap"): the callback at the end runs once in the JVM, after `preLaunch` and before `main`,
-/// so the mod's initializer reads the map it built. Both callbacks stay counted, files stay
-/// unknown, and the second mod's earlier one still does not run.
+/// so the mod's initializer reads the map it built. Both callbacks stay counted, and the second
+/// mod's earlier one still does not run.
 #[test]
 fn bootstrap_tail_runs_before_main_and_keeps_its_count() {
     let work = work("bootstrap-tail");
@@ -22218,44 +22107,24 @@ fn bootstrap_tail_runs_before_main_and_keeps_its_count() {
             &[],
         );
         assert_eq!(observed(&report), "preLaunch init read", "{side}: {report}");
-        assert_eq!(
-            bootstrap_hooks(&report),
-            [("Lib".to_owned(), true, String::new())],
-            "{side}: {report}"
-        );
         assert_eq!(bootstrap_counts(&report), 2, "{side}: {report}");
-        // Not before the game's bootstrap, which starts after `preLaunch` (`bootstrap_hold.rs`).
-        for (at, unknown) in [("after_open", false), ("after_entrypoints", true)] {
-            assert_eq!(
-                report["fabric_boot"][at]["root_unknown"], unknown,
-                "{side} {at}: {report}"
-            );
-        }
-        assert_ne!(report["verdict"], "ran-clean", "{side}: {report}");
     }
-    // Alone in `Bootstrap`, the callback is as exact here as the entrypoints after it: it runs once,
-    // in the JVM, and nothing is counted (it used to run in the interpreter's pass instead).
+    // Alone in `Bootstrap`, the callback runs in the interpreter's pass: never a second time.
     let alone = bootstrap_launch(
         &rt,
         "server",
         json!({"mixins": ["End"]}),
-        json!(["demo.Lib::main", "demo.Run::tell"]),
+        json!(["demo.Run::tell"]),
         false,
         &[],
     );
-    assert_eq!(
-        bootstrap_hooks(&alone),
-        [("Lib".to_owned(), true, String::new())],
-        "{alone}"
-    );
-    assert_eq!(observed(&alone), "preLaunch init read", "{alone}");
-    assert_eq!(alone["unknown_host_calls"], json!([]), "{alone}");
-    assert!(!root_unknown(&alone), "{alone}");
+    assert!(!observed(&alone).contains("init"), "{alone}");
+    assert_eq!(bootstrap_counts(&alone), 0, "{alone}");
 }
 
 /// A handler into `Bootstrap` and `BuiltInRegistries`, with a second mod in `BuiltInRegistries`
-/// alone. It is a callback of each target and runs at the end of each, once, as in the game. The
-/// second mod's earlier one is counted, and that count does not make the handler run again.
+/// alone: the interpreter's pass runs it for the first and counts it for the second. That count
+/// is not the end of the bootstrap's, so the JVM does not run the handler again.
 #[test]
 fn bootstrap_tail_is_not_run_again_for_a_count_at_another_target() {
     let work = work("bootstrap-tail-targets");
@@ -22307,21 +22176,9 @@ public abstract class Registries {
             br#"{"required":true,"package":"demo.other","mixins":["Registries"]}"#.to_vec(),
         )],
     );
-    let report = rt.launch(&[&boot, &other], "preLaunch,main,server", true, "");
-    assert_eq!(
-        bootstrap_hooks(&report),
-        [("Lib".to_owned(), true, String::new())],
-        "{report}"
-    );
-    assert_eq!(observed(&report), "preLaunch init init", "{report}");
-    let handlers: Vec<_> = callbacks(&report).0;
-    assert_eq!(handlers.len(), 3, "{report}");
-    for (handler, ran, counted) in handlers {
-        assert_eq!(
-            (ran, counted.is_empty()),
-            (handler == "Lib", handler == "Lib")
-        );
-    }
+    let report = rt.start_embedded(&[&boot, &other], "preLaunch,main,server");
+    assert!(!observed(&report).contains("init"), "{report}");
+    // It ran for `Bootstrap`; both callbacks into `BuiltInRegistries` are counted.
     assert_eq!(bootstrap_counts(&report), 0, "{report}");
     assert!(
         report["unknown_host_calls"]
@@ -22329,18 +22186,18 @@ public abstract class Registries {
             .unwrap()
             .contains(&json!([
                 "net/minecraft/core/registries/BuiltInRegistries#bootStrap",
-                1
+                2
             ])),
         "{report}"
     );
 }
 
-/// One mod's two hooks at the end, the second counted because its config has a plugin. Both run in
-/// the JVM, in order, so the second finds the statics the first set. When the interpreter's pass ran
-/// the first one, the second could not follow it.
+/// One mod's two hooks at the end: the pass runs the first, and counts the second because its
+/// config has a plugin. The first set the interpreter's statics, not the JVM's, so the second
+/// stays counted and does not run. Without the first, it runs.
 #[test]
-fn bootstrap_tail_runs_two_hooks_in_one_universe() {
-    let work = work("bootstrap-tail-two");
+fn bootstrap_tail_does_not_run_after_a_hook_the_interpreter_ran() {
+    let work = work("bootstrap-tail-after-interpreter");
     let Some(rt) = Runtime::new(&work) else {
         return;
     };
@@ -22384,24 +22241,12 @@ fn bootstrap_tail_runs_two_hooks_in_one_universe() {
                 ),
             ],
         );
-        let report = rt.launch(&[&boot], "preLaunch,main,server", true, "");
+        let report = rt.start_embedded(&[&boot], "preLaunch,main,server");
         assert_eq!(bootstrap_counts(&report), 1, "{report}");
         if first {
-            assert_eq!(
-                bootstrap_hooks(&report),
-                [
-                    ("Next".to_owned(), true, String::new()),
-                    ("Lib".to_owned(), true, String::new())
-                ],
-                "{report}"
-            );
-            assert_eq!(observed(&report), "preLaunch next init read", "{report}");
+            let seen = observed(&report);
+            assert!(!seen.contains("init") && !seen.contains("next"), "{report}");
         } else {
-            assert_eq!(
-                bootstrap_hooks(&report),
-                [("Lib".to_owned(), true, String::new())],
-                "{report}"
-            );
             assert_eq!(observed(&report), "preLaunch init read", "{report}");
         }
     }
@@ -22459,71 +22304,20 @@ fn bootstrap_tail_keeps_order_and_refuses_what_may_divert_it() {
         ],
         &[],
     );
-    let ran = |handler: &str| (handler.to_owned(), true, String::new());
-    let left = |handler: &str, why: &str| (handler.to_owned(), false, why.to_owned());
-    let more = "it does more than call a static method of the mod";
-    let after = |hook: &str| format!("it runs after demo.mixin.{hook}, which does not run");
-    type Hooks = Vec<(String, bool, String)>;
-    let cases: Vec<(&str, &str, Hooks)> = vec![
-        ("First", "next init", vec![ran("Next"), ran("Lib")]),
-        ("ReadsLast", "init", vec![ran("Lib"), left("reads", more)]),
-        (
-            "ReadsFirst",
-            "",
-            vec![left("reads", more), left("Lib", &after("ReadsFirst#reads"))],
-        ),
-        (
-            "Library",
-            "",
-            vec![
-                left("library", more),
-                left("Lib", &after("Library#library")),
-            ],
-        ),
-        (
-            "Returns",
-            "",
-            vec![
-                left("Next", "it is not at TAIL alone"),
-                left("Lib", &after("Returns#Next")),
-            ],
-        ),
-        (
-            "Cancels",
-            "",
-            vec![left("Lib", "demo.mixin.Cancels may cancel bootStrap")],
-        ),
-        (
-            "Ordered",
-            "",
-            vec![
-                left("Lib", "demo.mixin.Ordered orders its injector"),
-                left("Next", "demo.mixin.Ordered orders its injector"),
-            ],
-        ),
-        (
-            "Wraps",
-            "",
-            vec![
-                left("Lib", "demo.mixin.Wraps wraps bootStrap"),
-                left("wraps", "demo.mixin.Wraps wraps bootStrap"),
-            ],
-        ),
-        (
-            "Replaces",
-            "",
-            vec![left("Lib", "demo.mixin.Replaces replaces bootStrap")],
-        ),
-        (
-            "Initializes",
-            "",
-            vec![left(
-                "Lib",
-                "demo.mixin.Initializes initializes net.minecraft.server.Bootstrap",
-            )],
-        ),
+    // The second Mixin, and what ran.
+    let cases = [
+        ("First", "next init"),
+        ("ReadsLast", "init"),
+        ("ReadsFirst", ""),
+        ("Library", ""),
+        ("Returns", ""),
+        ("Cancels", ""),
+        ("Ordered", ""),
+        ("Wraps", ""),
+        ("Replaces", ""),
+        ("Initializes", ""),
     ];
-    for (mixin, log, hooks) in cases {
+    for (mixin, log) in cases {
         let report = bootstrap_launch(
             &rt,
             "server",
@@ -22532,7 +22326,6 @@ fn bootstrap_tail_keeps_order_and_refuses_what_may_divert_it() {
             true,
             &[],
         );
-        assert_eq!(bootstrap_hooks(&report), hooks, "{mixin}: {report}");
         let initialized = log.contains("init");
         let expected: Vec<&str> = ["preLaunch", log, if initialized { "read" } else { "" }]
             .into_iter()
@@ -22548,688 +22341,6 @@ fn bootstrap_tail_keeps_order_and_refuses_what_may_divert_it() {
         );
         assert!(bootstrap_counts(&report) >= 2, "{mixin}: {report}");
     }
-}
-
-/// A Mixin of `demo.mixin` into the game class `target`.
-fn game_mixin(name: &str, target: &str, members: &str) -> (String, String) {
-    let (path, text) = main_mixin(name, "", members);
-    (path, text.replace("net.minecraft.server.Main", target))
-}
-
-/// A handler at `point` of the target's static initializer with `body`.
-fn at_initializer(name: &str, point: &str, body: &str) -> String {
-    format!(
-        "@Inject(method = \"<clinit>\", {point}) private static void {name}(CallbackInfo ci) {{ {body} }}"
-    )
-}
-
-/// `[handler, ran, why it is counted]` of each callback inside the bootstrap, and how many the
-/// selection does not apply.
-fn callbacks(report: &Value) -> (Vec<(String, bool, String)>, u64) {
-    let all = &report["bootstrap_callbacks"];
-    let rows = all["callbacks"].as_array().unwrap().iter();
-    let rows = rows.map(|row| {
-        (
-            row["handler"].as_str().unwrap().to_owned(),
-            row["ran"].as_bool().unwrap(),
-            row["counted"].as_str().unwrap_or_default().to_owned(),
-        )
-    });
-    (rows.collect(), all["not_applied"].as_u64().unwrap())
-}
-
-/// The classes the callbacks below use: `Once` tells when it is initialized, `Writes` writes a
-/// file and `Reads` reads it back.
-const CALLBACK_CLASSES: [(&str, &str); 5] = [
-    (
-        "demo/Once.java",
-        r#"package demo; public class Once { public static final Object MADE = Log.LOG.add("once"); }"#,
-    ),
-    (
-        "demo/Early.java",
-        r#"package demo; public class Early { public static final Object MADE = Log.LOG.add("early"); }"#,
-    ),
-    (
-        "demo/Writes.java",
-        r#"package demo; public class Writes { public static void init() {
-    try {
-        java.nio.file.Files.createDirectories(java.nio.file.Path.of("config"));
-        java.nio.file.Files.writeString(java.nio.file.Path.of("config/boot.txt"), "written");
-    } catch (java.io.IOException e) { throw new RuntimeException(e); }
-} }"#,
-    ),
-    (
-        "demo/Reads.java",
-        r#"package demo; public class Reads {
-    public static void file() {
-        try {
-            Log.LOG.add(java.nio.file.Files.readString(java.nio.file.Path.of("config/boot.txt")));
-        } catch (java.nio.file.NoSuchFileException e) { Log.LOG.add("absent"); }
-        catch (java.io.IOException e) { Log.LOG.add("error"); }
-    }
-    public static void once() { Object made = Once.MADE; Log.LOG.add("main"); }
-    public static void game() throws Exception { Class.forName("net.minecraft.world.Difficulty"); }
-}"#,
-    ),
-    (
-        "demo/Fails.java",
-        r#"package demo; public class Fails { public static void init() { throw new IllegalStateException("broken"); } }"#,
-    ),
-];
-
-const COMPONENTS: &str = "net.minecraft.core.component.DataComponents";
-
-/// A server launch of one jar with the fixture's `mixins`, `plugin` and entrypoints.
-fn callback_launch(
-    rt: &Runtime,
-    mixins: &[&str],
-    plugin: Option<&str>,
-    early: &str,
-    main: &[&str],
-) -> Value {
-    let mut classes = vec!["demo/Log", "demo/Run"];
-    classes.extend(CALLBACK_CLASSES.map(|(path, _)| path.strip_suffix(".java").unwrap()));
-    let mixed: Vec<String> = mixins.iter().map(|m| format!("demo/mixin/{m}")).collect();
-    classes.extend(mixed.iter().map(String::as_str));
-    let mut config = json!({"required": true, "package": "demo.mixin", "mixins": mixins});
-    if let Some(plugin) = plugin {
-        config["plugin"] = plugin.into();
-        classes.push("demo/Plug");
-    }
-    let jar = rt.jar(
-        "callbacks.jar",
-        json!({"schemaVersion":1,"id":"boot","version":"1","mixins":["boot.mixins.json"],
-               "entrypoints":{"preLaunch":[early],"main":main}}),
-        &classes,
-        vec![("boot.mixins.json", config.to_string().into_bytes())],
-    );
-    rt.launch(&[&jar], "preLaunch,main,server", true, "")
-}
-
-/// [`callback_launch`] with more of the config, more classes and more resources.
-fn callback_launch_of(
-    rt: &Runtime,
-    config: Value,
-    more: &[&str],
-    resources: Vec<(&str, Vec<u8>)>,
-    early: &str,
-    main: &[&str],
-) -> Value {
-    let mut classes = vec!["demo/Log", "demo/Run"];
-    classes.extend(more);
-    let mut config = config;
-    config["required"] = true.into();
-    config["package"] = "demo.mixin".into();
-    let mut entries = resources;
-    entries.push(("boot.mixins.json", config.to_string().into_bytes()));
-    let jar = rt.jar(
-        "callbacks.jar",
-        json!({"schemaVersion":1,"id":"boot","version":"1","mixins":["boot.mixins.json"],
-               "entrypoints":{"preLaunch":[early],"main":main}}),
-        &classes,
-        entries,
-    );
-    rt.launch(&[&jar], "preLaunch,main,server", true, "")
-}
-
-/// The game folder is wholly unknown after the entrypoints.
-fn root_unknown(report: &Value) -> bool {
-    report["fabric_boot"]["after_entrypoints"]["root_unknown"] == true
-}
-
-/// Callbacks at the end of static initializers run in the JVM, once, after `preLaunch` and in the
-/// bootstrap's order, not the config's. Each class they use is initialized once, what one writes
-/// is what a later read finds, and nothing is counted or unknown.
-#[test]
-fn callbacks_inside_the_bootstrap_run_once_in_the_jvm() {
-    let work = work("bootstrap-callbacks");
-    let Some(rt) = Runtime::new(&work) else {
-        return;
-    };
-    const REGISTRIES: &str = "net.minecraft.core.registries.BuiltInRegistries";
-    let uses = |class: &str| format!("Object made = demo.{class}.MADE;");
-    launch_main_fixture(
-        &rt,
-        &[
-            game_mixin(
-                "Late",
-                COMPONENTS,
-                &at_initializer("late", TAIL, &uses("Once")),
-            ),
-            game_mixin(
-                "Soon",
-                REGISTRIES,
-                &at_initializer("soon", r#"at = @At("RETURN")"#, &uses("Early")),
-            ),
-            game_mixin(
-                "Files",
-                COMPONENTS,
-                &at_initializer("files", TAIL, "demo.Writes.init();"),
-            ),
-        ],
-        &CALLBACK_CLASSES,
-    );
-    let main = ["demo.Reads::once", "demo.Reads::file", "demo.Run::tell"];
-    let report = callback_launch(
-        &rt,
-        &["Late", "Soon", "Files"],
-        None,
-        "demo.Run::early",
-        &main,
-    );
-    assert_eq!(
-        observed(&report),
-        "preLaunch early once main written",
-        "{report}"
-    );
-    let ran = |handler: &str| (handler.to_owned(), true, String::new());
-    assert_eq!(
-        callbacks(&report),
-        (vec![ran("late"), ran("soon"), ran("files")], 0),
-        "{report}"
-    );
-    assert_eq!(report["unknown_host_calls"], json!([]), "{report}");
-    assert!(!root_unknown(&report), "{report}");
-    assert_eq!(report["registration_order_unknown_from"], Value::Null);
-    assert_eq!(report["after_failed_bootstrap"], false, "{report}");
-    let results = json!(["soon", "late", "files"].map(|handler| {
-        let class = format!("demo.mixin.{}{}", handler[..1].to_uppercase(), &handler[1..]);
-        json!({"stage": "bootstrap", "class": class, "handler": handler, "returned": true, "counted": false})
-    }));
-    assert_eq!(report["bootstrap_results"], results, "{report}");
-    // The entrypoint that tells what it saw is the first to fail.
-    assert_eq!(report["first_failure"]["stage"], "main", "{report}");
-    assert_eq!(report["first_failure"]["returned_before"], 3, "{report}");
-}
-
-/// What a callback is into is Mixin's to say. A target or a method the refmap names, a second
-/// handler of the same name, an injector of another kind and a config added late are each counted.
-/// Only a target Mixin itself turned down is no callback of the game's.
-#[test]
-fn callbacks_are_matched_with_what_mixin_selected() {
-    let work = work("bootstrap-callbacks-selected");
-    let Some(rt) = Runtime::new(&work) else {
-        return;
-    };
-    let once = "demo.Tail.add(\"tail\");";
-    let share = "@com.llamalad7.mixinextras.sugar.Share(\"n\") com.llamalad7.mixinextras.sugar.ref.LocalIntRef n";
-    let head = r#"@Inject(method = "METHOD", at = @At("HEAD")) private static void handler(CallbackInfo ci) { demo.Tail.add("head"); }"#;
-    let items = "net.minecraft.world.item.Items";
-    let two = game_mixin("Two", COMPONENTS, &at_initializer("handler", TAIL, once));
-    let two = (
-        two.0,
-        two.1.replace(
-            &format!("targets = \"{COMPONENTS}\""),
-            &format!("targets = {{\"{COMPONENTS}\", \"{items}\"}}"),
-        ),
-    );
-    launch_main_fixture(
-        &rt,
-        &[
-            game_mixin(
-                "Overload",
-                COMPONENTS,
-                &format!(
-                    "{} {}",
-                    at_initializer("handler", TAIL, once),
-                    head.replace("METHOD", "<clinit>")
-                        .replace("CallbackInfo ci", &format!("CallbackInfo ci, {share}"))
-                ),
-            ),
-            game_mixin(
-                "Mapped",
-                "net.minecraft.class_1",
-                &at_initializer("handler", TAIL, once),
-            ),
-            game_mixin("Named", COMPONENTS, &head.replace("METHOD", "method_1")),
-            game_mixin(
-                "Redirects",
-                COMPONENTS,
-                r#"@Redirect(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;make()V")) private static void handler() {}"#,
-            ),
-            game_mixin("Elsewhere", COMPONENTS, &head.replace("METHOD", "other")),
-            game_mixin("Fine", COMPONENTS, &at_initializer("handler", TAIL, once)),
-            two,
-        ],
-        &[
-            (
-                "demo/Tail.java",
-                r#"package demo; public class Tail { public static void add(String text) { Log.LOG.add(text); } }"#,
-            ),
-            (
-                "demo/Late.java",
-                r#"package demo; public class Late { public static void early() {
-    org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");
-} }"#,
-            ),
-            (
-                "demo/Plug.java",
-                &plugin("", "return target.endsWith(\"DataComponents\");"),
-            ),
-        ],
-    );
-    let main = ["demo.Run::run", "demo.Run::tell"];
-    let launch = |mixin: &str, extra: Value, resources: Vec<(&str, Vec<u8>)>, early: &str| {
-        let mut config = json!({"mixins": [mixin]});
-        for (key, value) in extra.as_object().unwrap() {
-            config[key] = value.clone();
-        }
-        let class = format!("demo/mixin/{mixin}");
-        let classes = ["demo/Tail", "demo/Late", "demo/Plug", &class];
-        callback_launch_of(&rt, config, &classes, resources, early, &main)
-    };
-    let plain = |mixin: &str| launch(mixin, json!({}), Vec::new(), "demo.Run::early");
-    let mapped = |mixin: &str, mappings: Value| {
-        let refmap = json!({"mappings": {format!("demo/mixin/{mixin}"): mappings}});
-        let resources = vec![("boot.refmap.json", refmap.to_string().into_bytes())];
-        let extra = json!({"refmap": "boot.refmap.json"});
-        launch(mixin, extra, resources, "demo.Run::early")
-    };
-    let targets = |report: &Value| -> Vec<String> {
-        let rows = report["bootstrap_callbacks"]["callbacks"].as_array();
-        rows.unwrap()
-            .iter()
-            .map(|row| row["target"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let row = |ran: bool, why: &str| ("handler".to_owned(), ran, why.to_owned());
-    const OWN: &str = "only Mixin's own selection has it";
-    const TARGET: &str = "net/minecraft/core/component/DataComponents#<clinit>";
-
-    // Two handlers of one name: each is asked for by its descriptor too.
-    let report = plain("Overload");
-    let (mut rows, absent) = callbacks(&report);
-    rows.sort();
-    assert_eq!(
-        rows,
-        [
-            row(false, "it is not at the end of <clinit>"),
-            row(true, "")
-        ],
-        "{report}"
-    );
-    assert_eq!(absent, 0, "{report}");
-    assert_eq!(observed(&report), "preLaunch tail main", "{report}");
-    assert!(!report["failed"].to_string().contains("LinkageError"));
-
-    // The annotations name another class. Mixin's refmap says which one it is.
-    let components = "net/minecraft/core/component/DataComponents";
-    let classes = json!({"net.minecraft.class_1": components, "net/minecraft/class_1": components});
-    let report = mapped("Mapped", classes);
-    assert_eq!(callbacks(&report), (vec![row(false, OWN)], 0), "{report}");
-    assert_eq!(targets(&report), [TARGET], "{report}");
-    assert!(
-        report["unknown_host_calls"]
-            .to_string()
-            .contains(&format!("{TARGET}\",1]"))
-    );
-    assert!(root_unknown(&report), "{report}");
-    assert!(report["registration_order_unknown_from"].is_object());
-    // Without the refmap the target is what it says, which the bootstrap never reaches.
-    let report = plain("Mapped");
-    assert_eq!(targets(&report), ["net/minecraft/class_1#<clinit>"]);
-    assert!(root_unknown(&report), "{report}");
-
-    // The same for a method, and for an injector that is no `@Inject`.
-    let report = mapped("Named", json!({"method_1": "<clinit>()V"}));
-    assert_eq!(callbacks(&report), (vec![row(false, OWN)], 0), "{report}");
-    assert_eq!(targets(&report), [TARGET], "{report}");
-    let report = plain("Redirects");
-    assert_eq!(callbacks(&report), (vec![row(false, OWN)], 0), "{report}");
-    // One into a method the bootstrap does not end is none of its callbacks.
-    let report = plain("Elsewhere");
-    assert_eq!(callbacks(&report), (vec![], 0), "{report}");
-    assert!(!root_unknown(&report), "{report}");
-
-    // The plugin keeps one target of two. The other is dropped, on Mixin's word, and named.
-    let extra = json!({"plugin": "demo.Plug"});
-    let report = launch("Two", extra, Vec::new(), "demo.Run::early");
-    assert_eq!(callbacks(&report), (vec![row(true, "")], 1), "{report}");
-    assert_eq!(targets(&report), [TARGET], "{report}");
-    assert_eq!(
-        report["bootstrap_callbacks"]["not_applied_callbacks"],
-        json!([{"target": "net/minecraft/world/item/Items#<clinit>",
-                "mixin": "demo.mixin.Two", "handler": "handler"}]),
-        "{report}"
-    );
-    assert!(!root_unknown(&report), "{report}");
-
-    // A config added in `preLaunch`: what it applies is not known, nor what runs beside it.
-    let late = json!({"required": true, "package": "demo.mixin", "mixins": ["Overload"]});
-    let resources = vec![("late.mixins.json", late.to_string().into_bytes())];
-    let report = launch("Fine", json!({}), resources, "demo.Late::early");
-    let (rows, _) = callbacks(&report);
-    assert!(rows.len() >= 2, "{report}");
-    assert!(
-        rows.iter().all(|row| !row.1 && !row.2.is_empty()),
-        "{report}"
-    );
-    assert!(
-        targets(&report)
-            .contains(&"org/spongepowered/asm/mixin/Mixins#addConfiguration".to_owned())
-    );
-    assert!(root_unknown(&report), "{report}");
-}
-
-/// A callback can initialize a game class without any call: by name, through an enum or as the
-/// superclass of its own class. One that the game initializes later counts the callback and every
-/// one after it. One the game has initialized by then is no news.
-#[test]
-fn a_game_class_initialized_out_of_its_turn_counts_the_callbacks() {
-    let work = work("bootstrap-callbacks-silent");
-    let Some(rt) = Runtime::new(&work) else {
-        return;
-    };
-    let shims = [
-        ("Difficulty", "package net.minecraft.world; public enum Difficulty { EASY, HARD }", "world"),
-        ("Unit", "package net.minecraft.util; public enum Unit { INSTANCE }", "util"),
-        ("Items", "package net.minecraft.world.item; public class Items { static { demo(); } static void demo() {} }", "world/item"),
-    ]
-    .map(|(name, text, package)| {
-        write(&work.0.join(format!("shims/net/minecraft/{package}/{name}.java")), text)
-    });
-    javac(&[], &shims, &rt.classes);
-    fs::write(
-        &rt.facts,
-        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
-        E net/minecraft/world/Difficulty EASY 0\n\
-        E net/minecraft/world/Difficulty HARD 1\n\
-        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n\
-        C 0x4031 net/minecraft/util/Unit java/lang/Enum\n\
-        E net/minecraft/util/Unit INSTANCE 0\n\
-        F 0x4019 net/minecraft/util/Unit INSTANCE Lnet/minecraft/util/Unit;\n\
-        C 0x21 net/minecraft/world/item/Items java/lang/Object\n",
-    )
-    .unwrap();
-    rt.compile_with(
-        &[
-            (
-                "demo/MyItems.java",
-                "package demo; public class MyItems extends net.minecraft.world.item.Items { public static int made = 7; static { made = made * 2; } }",
-            ),
-            (
-                "demo/Enums.java",
-                r#"package demo; public class Enums {
-    static int read;
-    public static void early() { read = net.minecraft.util.Unit.INSTANCE.ordinal(); }
-    public static void late() { read = net.minecraft.world.Difficulty.EASY.ordinal(); } }"#,
-            ),
-        ],
-        std::slice::from_ref(&rt.classes),
-    );
-    let probe = r#"package demo; public class Probe {
-    public static void byName() throws Exception { Class.forName("net.minecraft.world.item.Items"); }
-    public static void subclass() { MyItems.made++; }
-    public static void quiet() { Log.LOG.add("quiet"); } }"#;
-    let calls = |name: &str, method: &str| {
-        let body = format!("demo.{method}();");
-        let members = at_initializer("handler", TAIL, &body);
-        game_mixin(
-            name,
-            COMPONENTS,
-            &members.replace("(CallbackInfo ci)", "(CallbackInfo ci) throws Exception"),
-        )
-    };
-    launch_main_fixture(
-        &rt,
-        &[
-            calls("EnumRead", "Enums.late"),
-            calls("InPlace", "Enums.early"),
-            calls("ByName", "Probe.byName"),
-            calls("Subclass", "Probe.subclass"),
-            game_mixin(
-                "After",
-                "net.minecraft.world.item.Items",
-                &at_initializer("after", TAIL, "demo.Probe.quiet();"),
-            ),
-        ],
-        &[("demo/Probe.java", probe)],
-    );
-    let launch = |mixin: &str| {
-        let class = format!("demo/mixin/{mixin}");
-        let classes = [
-            "demo/Probe",
-            "demo/Enums",
-            "demo/MyItems",
-            "demo/mixin/After",
-            &class,
-        ];
-        let main = ["demo.Run::run", "demo.Run::tell"];
-        let config = json!({"mixins": [mixin, "After"]});
-        callback_launch_of(&rt, config, &classes, Vec::new(), "demo.Run::early", &main)
-    };
-    for mixin in ["EnumRead", "ByName", "Subclass"] {
-        let report = launch(mixin);
-        let (rows, _) = callbacks(&report);
-        assert!(rows.iter().all(|row| row.1), "{mixin}: {report}");
-        let why = |handler: &str| &rows.iter().find(|row| row.0 == handler).unwrap().2;
-        assert!(
-            why("handler").ends_with("out of its turn"),
-            "{mixin}: {report}"
-        );
-        assert!(
-            why("after").ends_with("came before it"),
-            "{mixin}: {report}"
-        );
-        assert!(root_unknown(&report), "{mixin}: {report}");
-        assert_eq!(
-            report["registration_order_unknown_from"]["row"], 0,
-            "{mixin}: {report}"
-        );
-        assert!(
-            observed(&report).ends_with("quiet main"),
-            "{mixin}: {report}"
-        );
-    }
-    let report = launch("InPlace");
-    let ran = |handler: &str| (handler.to_owned(), true, String::new());
-    let (mut rows, _) = callbacks(&report);
-    rows.sort();
-    assert_eq!(rows, [ran("after"), ran("handler")], "{report}");
-    assert_eq!(observed(&report), "preLaunch quiet main", "{report}");
-    assert!(!root_unknown(&report), "{report}");
-}
-
-/// A callback Decaf cannot run as it is stays counted and is not run, and the folder is unknown
-/// from the end of `preLaunch` on. One a plugin turns down is no callback of the game's.
-#[test]
-fn callbacks_that_need_the_game_class_stay_counted() {
-    let work = work("bootstrap-callbacks-left");
-    let Some(rt) = Runtime::new(&work) else {
-        return;
-    };
-    let once = "Object made = demo.Once.MADE;";
-    let handler = |point: &str, body: &str| at_initializer("handler", point, body);
-    launch_main_fixture(
-        &rt,
-        &[
-            game_mixin("Fine", COMPONENTS, &handler(TAIL, once)),
-            game_mixin(
-                "Callback",
-                COMPONENTS,
-                &handler(TAIL, r#"demo.Log.LOG.add(ci.getId());"#),
-            ),
-            game_mixin(
-                "Shadows",
-                COMPONENTS,
-                &format!(
-                    "@Shadow private static Object CODEC; {}",
-                    handler(TAIL, "demo.Log.LOG.add(String.valueOf(CODEC));")
-                ),
-            ),
-            game_mixin(
-                "Branches",
-                COMPONENTS,
-                &handler(TAIL, "if (demo.Log.LOG.isEmpty()) demo.Writes.init();"),
-            ),
-            game_mixin("Head", COMPONENTS, &handler(r#"at = @At("HEAD")"#, once)),
-            game_mixin(
-                "Cancels",
-                COMPONENTS,
-                &handler(r#"at = @At("TAIL"), cancellable = true"#, once),
-            ),
-            game_mixin(
-                "Nowhere",
-                "net.minecraft.world.NeverLoaded",
-                &handler(TAIL, once),
-            ),
-        ],
-        &[
-            &CALLBACK_CLASSES[..],
-            &[("demo/Plug.java", &plugin("", "return false;"))],
-        ]
-        .concat(),
-    );
-    let main = ["demo.Reads::file", "demo.Run::tell"];
-    let own = "it uses more than static members and new objects of the mods";
-    for (mixin, why) in [
-        ("Callback", own),
-        ("Shadows", own),
-        ("Branches", own),
-        ("Head", "it is not at the end of <clinit>"),
-        ("Cancels", "demo.mixin.Cancels may cancel <clinit>"),
-        (
-            "Nowhere",
-            "the bootstrap does not reach it at one known time",
-        ),
-    ] {
-        let report = callback_launch(&rt, &[mixin], None, "demo.Run::early", &main);
-        assert_eq!(
-            callbacks(&report),
-            (vec![("handler".to_owned(), false, why.to_owned())], 0),
-            "{mixin}: {report}"
-        );
-        let counts = report["unknown_host_calls"].to_string();
-        assert!(counts.contains("#<clinit>\",1]"), "{mixin}: {report}");
-        assert_eq!(
-            report["fabric_boot"]["after_open"]["root_unknown"], false,
-            "{mixin}: {report}"
-        );
-        assert!(root_unknown(&report), "{mixin}: {report}");
-        // The file it may have written is not said to be absent.
-        assert!(!report.to_string().contains("absent"), "{mixin}: {report}");
-        assert!(!observed(&report).contains("once"), "{mixin}: {report}");
-    }
-    let turned_down = callback_launch(&rt, &["Fine"], Some("demo.Plug"), "demo.Run::early", &main);
-    assert_eq!(callbacks(&turned_down), (vec![], 1), "{turned_down}");
-    assert_eq!(observed(&turned_down), "preLaunch absent", "{turned_down}");
-    assert!(!root_unknown(&turned_down), "{turned_down}");
-}
-
-/// A mod that uses the game in `preLaunch` may have run the callback there: it is counted, and
-/// still runs once. So is one that fails; the entrypoints run after it.
-#[test]
-fn callbacks_out_of_their_time_or_failed_are_counted() {
-    let work = work("bootstrap-callbacks-counted");
-    let Some(rt) = Runtime::new(&work) else {
-        return;
-    };
-    let shim = write(
-        &work.0.join("shims/net/minecraft/world/Difficulty.java"),
-        "package net.minecraft.world; public enum Difficulty { EASY, HARD }",
-    );
-    javac(&[], &[shim], &rt.classes);
-    fs::write(
-        &rt.facts,
-        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
-        E net/minecraft/world/Difficulty EASY 0\n\
-        E net/minecraft/world/Difficulty HARD 1\n\
-        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n",
-    )
-    .unwrap();
-    launch_main_fixture(
-        &rt,
-        &[
-            game_mixin(
-                "Fine",
-                COMPONENTS,
-                &at_initializer("handler", TAIL, "Object made = demo.Once.MADE;"),
-            ),
-            game_mixin(
-                "Fails",
-                COMPONENTS,
-                &at_initializer("handler", TAIL, "demo.Fails.init();"),
-            ),
-        ],
-        &CALLBACK_CLASSES,
-    );
-    let late = callback_launch(
-        &rt,
-        &["Fine"],
-        None,
-        "demo.Reads::game",
-        &["demo.Run::tell"],
-    );
-    assert_eq!(observed(&late), "once", "{late}");
-    let (rows, _) = callbacks(&late);
-    assert!(rows[0].1 && rows[0].2.ends_with("came before it"), "{late}");
-    assert!(root_unknown(&late), "{late}");
-
-    let main = ["demo.Run::run", "demo.Run::tell"];
-    let failed = callback_launch(&rt, &["Fails"], None, "demo.Run::early", &main);
-    assert_eq!(observed(&failed), "preLaunch main", "{failed}");
-    assert_eq!(
-        callbacks(&failed).0,
-        [("handler".to_owned(), true, "it failed".to_owned())],
-        "{failed}"
-    );
-    assert!(
-        failed["failed"][0].as_str().unwrap().starts_with(
-            "bootstrap demo.mixin.Fails#handler: java.lang.IllegalStateException: broken"
-        ),
-        "{failed}"
-    );
-    assert!(root_unknown(&failed), "{failed}");
-    // The game would stop there. What still runs is marked, and the failure has its place in launch
-    // order, before entrypoints that returned.
-    assert_eq!(failed["after_failed_bootstrap"], true, "{failed}");
-    assert_eq!(failed["after_failed_prelaunch"], false, "{failed}");
-    let marks: Vec<(bool, &Value, &Value)> = failed["entrypoint_results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            let returned = row["returned"].as_bool().unwrap();
-            (
-                returned,
-                &row["after_failed_bootstrap"],
-                &row["hypothetical"],
-            )
-        })
-        .collect();
-    let yes = &Value::Bool(true);
-    assert_eq!(
-        marks,
-        [
-            (true, &Value::Null, &Value::Null),
-            (true, yes, yes),
-            (false, yes, yes)
-        ],
-        "{failed}"
-    );
-    assert_eq!(
-        failed["bootstrap_results"],
-        json!([{"stage": "bootstrap", "class": "demo.mixin.Fails", "handler": "handler",
-                "returned": false, "counted": true}]),
-        "{failed}"
-    );
-    let first = &failed["first_failure"];
-    assert_eq!(first["stage"], "bootstrap", "{failed}");
-    assert_eq!(first["class"], "demo.mixin.Fails", "{failed}");
-    assert_eq!(first["returned_before"], 1, "{failed}");
-
-    // A callback after the failure does not run, and is counted.
-    let both = callback_launch(&rt, &["Fails", "Fine"], None, "demo.Run::early", &main);
-    assert_eq!(observed(&both), "preLaunch main", "{both}");
-    let why = "an earlier callback of the bootstrap failed".to_owned();
-    assert_eq!(
-        callbacks(&both).0,
-        [
-            ("handler".to_owned(), true, "it failed".to_owned()),
-            ("handler".to_owned(), false, why)
-        ],
-        "{both}"
-    );
 }
 
 /// Hooks at the end that fail, each with its Mixin, its handler, how its reason starts and the
@@ -23310,75 +22421,7 @@ fn failing_tail_fixture(rt: &Runtime) {
 
 /// A hook runs only on a launch the interpreter's pass already counted, so its failure never shows
 /// that the game would not start, even when nothing was refused or counted while it ran. It is
-/// reported, later hooks are left, every count stays and the entrypoints still run, as they did
-/// when the callback was only counted. In the game none of them would, so each is hypothetical.
-#[test]
-fn bootstrap_tail_failure_is_reported_and_the_entrypoints_run() {
-    let work = work("bootstrap-tail-fails");
-    let Some(rt) = Runtime::new(&work) else {
-        return;
-    };
-    failing_tail_fixture(&rt);
-    for (mixin, handler, reason, _) in FAILING_TAILS {
-        let report = bootstrap_launch(
-            &rt,
-            "server",
-            json!({"mixins": [mixin, "After"]}),
-            json!(["demo.Run::run", "demo.Run::tell"]),
-            true,
-            &FAILING_CLASSES,
-        );
-        let failed: Vec<&str> = report["failed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|failure| failure.as_str().unwrap())
-            .collect();
-        assert!(
-            failed[0].starts_with(&format!("bootstrap demo.mixin.{mixin}#{handler}: {reason}")),
-            "{report}"
-        );
-        assert_eq!(
-            failed
-                .iter()
-                .filter(|failure| failure.starts_with("bootstrap "))
-                .count(),
-            1,
-            "{report}"
-        );
-        assert_eq!(
-            bootstrap_hooks(&report),
-            [
-                (handler.to_owned(), true, String::new()),
-                (
-                    "Next".to_owned(),
-                    false,
-                    "an earlier hook failed".to_owned()
-                )
-            ],
-            "{report}"
-        );
-        assert_eq!(bootstrap_counts(&report), 3, "{report}");
-        // `early`, `run`, then `tell`, which throws what the log holds.
-        assert_eq!(observed(&report), "preLaunch main", "{report}");
-        let returned: Vec<_> = report["entrypoint_results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["returned"].as_bool().unwrap())
-            .collect();
-        assert_eq!(returned, [true, true, false], "{report}");
-        assert_eq!(report["first_failure"]["stage"], "bootstrap", "{report}");
-        assert_eq!(report["first_failure"]["returned_before"], 1, "{report}");
-        assert_eq!(report["entrypoint_results"][1]["hypothetical"], true);
-        assert_eq!(report["verdict"], "ran-partial", "{report}");
-        if handler == "Gap" {
-            assert!(counted(&report, "net/minecraft/world/Gone"), "{report}");
-        }
-    }
-}
-
-/// `embed::start_prepared` goes on after a failed hook as the CLI does.
+/// reported, later hooks are left, every count stays and the entrypoints still run.
 #[test]
 fn bootstrap_tail_failure_does_not_stop_the_embedded_start() {
     use decaf_hotspot::embed::{FabricLaunch, start_fabric};
@@ -23484,4 +22527,780 @@ fn bootstrap_tail_failure_does_not_stop_the_embedded_start() {
         .map(|(_, count)| *count)
         .sum();
     assert_eq!(left, 3, "{calls:?}");
+}
+
+/// A Mixin of `demo.mixin` into the game class `target`.
+fn game_mixin(name: &str, target: &str, members: &str) -> (String, String) {
+    let (path, text) = main_mixin(name, "", members);
+    (path, text.replace("net.minecraft.server.Main", target))
+}
+
+/// A handler at `point` of the target's static initializer with `body`.
+fn at_initializer(name: &str, point: &str, body: &str) -> String {
+    format!(
+        "@Inject(method = \"<clinit>\", {point}) private static void {name}(CallbackInfo ci) {{ {body} }}"
+    )
+}
+
+/// `[handler, ran, why it is counted]` of each callback inside the bootstrap, and how many the
+/// selection does not apply.
+fn callbacks(report: &Value) -> (Vec<(String, bool, String)>, u64) {
+    let all = &report["bootstrap_callbacks"];
+    let rows = all["callbacks"].as_array().unwrap().iter();
+    let rows = rows.map(|row| {
+        (
+            row["handler"].as_str().unwrap().to_owned(),
+            row["ran"].as_bool().unwrap(),
+            row["counted"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
+    (rows.collect(), all["not_applied"].as_u64().unwrap())
+}
+
+/// The classes the callbacks below use: `Once` tells when it is initialized, `Writes` writes a
+/// file and `Reads` reads it back.
+const CALLBACK_CLASSES: [(&str, &str); 4] = [
+    (
+        "demo/Once.java",
+        r#"package demo; public class Once { public static final Object MADE = Log.LOG.add("once"); }"#,
+    ),
+    (
+        "demo/Writes.java",
+        r#"package demo; public class Writes { public static void init() {
+    try {
+        java.nio.file.Files.createDirectories(java.nio.file.Path.of("config"));
+        java.nio.file.Files.writeString(java.nio.file.Path.of("config/boot.txt"), "written");
+    } catch (java.io.IOException e) { throw new RuntimeException(e); }
+} }"#,
+    ),
+    (
+        "demo/Reads.java",
+        r#"package demo; public class Reads {
+    public static void file() {
+        try {
+            Log.LOG.add(java.nio.file.Files.readString(java.nio.file.Path.of("config/boot.txt")));
+        } catch (java.nio.file.NoSuchFileException e) { Log.LOG.add("absent"); }
+        catch (java.io.IOException e) { Log.LOG.add("error"); }
+    }
+    public static void once() { Object made = Once.MADE; Log.LOG.add("main"); }
+}"#,
+    ),
+    (
+        "demo/Fails.java",
+        r#"package demo; public class Fails { public static void init() { throw new IllegalStateException("broken"); } }"#,
+    ),
+];
+
+const COMPONENTS: &str = "net.minecraft.core.component.DataComponents";
+
+/// A server launch of one jar with the fixture's `mixins`, `plugin` and entrypoints.
+fn callback_launch(
+    rt: &Runtime,
+    mixins: &[&str],
+    plugin: Option<&str>,
+    early: &str,
+    main: &[&str],
+) -> Value {
+    let mut classes = vec!["demo/Log", "demo/Run"];
+    classes.extend(CALLBACK_CLASSES.map(|(path, _)| path.strip_suffix(".java").unwrap()));
+    let mixed: Vec<String> = mixins.iter().map(|m| format!("demo/mixin/{m}")).collect();
+    classes.extend(mixed.iter().map(String::as_str));
+    let mut config = json!({"required": true, "package": "demo.mixin", "mixins": mixins});
+    if let Some(plugin) = plugin {
+        config["plugin"] = plugin.into();
+        classes.push("demo/Plug");
+    }
+    let jar = rt.jar(
+        "callbacks.jar",
+        json!({"schemaVersion":1,"id":"boot","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":[early],"main":main}}),
+        &classes,
+        vec![("boot.mixins.json", config.to_string().into_bytes())],
+    );
+    rt.launch(&[&jar], "preLaunch,main,server", true, "")
+}
+
+/// [`callback_launch`] with more of the config, more classes and more resources.
+fn callback_launch_of(
+    rt: &Runtime,
+    config: Value,
+    more: &[&str],
+    resources: Vec<(&str, Vec<u8>)>,
+    early: &str,
+    main: &[&str],
+) -> Value {
+    let mut classes = vec!["demo/Log", "demo/Run"];
+    classes.extend(more);
+    let mut config = config;
+    config["required"] = true.into();
+    config["package"] = "demo.mixin".into();
+    let mut entries = resources;
+    entries.push(("boot.mixins.json", config.to_string().into_bytes()));
+    let jar = rt.jar(
+        "callbacks.jar",
+        json!({"schemaVersion":1,"id":"boot","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":[early],"main":main}}),
+        &classes,
+        entries,
+    );
+    rt.launch(&[&jar], "preLaunch,main,server", true, "")
+}
+
+/// The game folder is wholly unknown after the entrypoints.
+fn root_unknown(report: &Value) -> bool {
+    report["fabric_boot"]["after_entrypoints"]["root_unknown"] == true
+}
+
+/// What the report says of `run`'s launch when code of a mod inside the bootstrap ends what is
+/// exact after `exact` entrypoints: files and registration order are unknown, and every later
+/// entrypoint carries the mark.
+fn assert_void_from(report: &Value, exact: usize, case: &str) {
+    let returns = &report["exact_returns"];
+    assert_eq!(returns["count"], exact, "{case}: {report}");
+    assert_eq!(
+        returns["ended_by"]["stage"], "bootstrap",
+        "{case}: {report}"
+    );
+    assert!(root_unknown(report), "{case}: {report}");
+    assert!(
+        report["registration_order_unknown_from"].is_object(),
+        "{case}: {report}"
+    );
+    assert_eq!(report["after_counted_bootstrap"], true, "{case}: {report}");
+    let results = report["entrypoint_results"].as_array().unwrap();
+    assert!(results.len() > exact, "{case}: {report}");
+    for (at, row) in results.iter().enumerate() {
+        let marks = [&row["after_counted_bootstrap"], &row["hypothetical"]];
+        let expected = match at < exact {
+            true => &Value::Null,
+            false => &Value::Bool(true),
+        };
+        assert_eq!(marks, [expected; 2], "{case}, entrypoint {at}: {report}");
+    }
+}
+
+/// No code of a mod ended what is exact: every entrypoint but the one that tells returned exactly.
+fn assert_not_void(report: &Value, case: &str) {
+    assert_eq!(callbacks(report).0, vec![], "{case}: {report}");
+    assert_eq!(report["exact_returns"]["count"], 2, "{case}: {report}");
+    assert_eq!(
+        report["exact_returns"]["ended_by"]["stage"], "main",
+        "{case}: {report}"
+    );
+    assert_eq!(report["after_counted_bootstrap"], false, "{case}: {report}");
+    let results = report["entrypoint_results"].as_array().unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|row| row["after_counted_bootstrap"].is_null() && row["hypothetical"].is_null()),
+        "{case}: {report}"
+    );
+    assert!(!root_unknown(report), "{case}: {report}");
+    assert_eq!(
+        report["registration_order_unknown_from"],
+        Value::Null,
+        "{case}"
+    );
+}
+
+/// `Ran.mark` is what every member below calls. It logs, and writes a file.
+const RAN: (&str, &str) = (
+    "demo/Ran.java",
+    r#"package demo; public class Ran {
+    public static Object mark() {
+        Log.LOG.add("ran");
+        try {
+            java.nio.file.Files.writeString(java.nio.file.Path.of("ran.txt"), "ran");
+        } catch (java.io.IOException e) { throw new RuntimeException(e); }
+        return null;
+    }
+    public static int one(int x) { mark(); return x; }
+}"#,
+);
+
+/// Every kind of member a Mixin merges into a class the game uses before the first `main`
+/// entrypoint, each alone. The real launch may run it there, so it is counted, whatever its shape,
+/// and Decaf runs none of it. `(Mixin, the row's kind, the row's handler, the Mixin's members)`.
+const MERGED: [(&str, &str, &str, &str); 25] = [
+    (
+        "StaticInject",
+        "Inject",
+        "handler",
+        r#"@Inject(method = "<clinit>", at = @At("TAIL")) private static void handler(CallbackInfo ci) { demo.Ran.mark(); }"#,
+    ),
+    (
+        "InstanceInject",
+        "Inject",
+        "handler",
+        r#"@Inject(method = "tick", at = @At("HEAD")) private void handler(CallbackInfo ci) { demo.Ran.mark(); }"#,
+    ),
+    (
+        "ArgumentInject",
+        "Inject",
+        "handler",
+        r#"@Inject(method = "register", at = @At("HEAD")) private static void handler(String name, int id, org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Object> ci) { demo.Ran.mark(); }"#,
+    ),
+    (
+        "ConstructorInject",
+        "Inject",
+        "handler",
+        r#"@Inject(method = "<init>", at = @At("TAIL")) private void handler(CallbackInfo ci) { demo.Ran.mark(); }"#,
+    ),
+    (
+        "Overwrites",
+        "Overwrite",
+        "make",
+        r#"/** @author decaf @reason fixture */ @Overwrite public static Object make() { return demo.Ran.mark(); }"#,
+    ),
+    (
+        "Redirects",
+        "Redirect",
+        "handler",
+        r#"@Redirect(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;make()V")) private static void handler() { demo.Ran.mark(); }"#,
+    ),
+    (
+        "ModifiesArg",
+        "ModifyArg",
+        "handler",
+        r#"@ModifyArg(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;make(I)V")) private static int handler(int x) { return demo.Ran.one(x); }"#,
+    ),
+    (
+        "ModifiesArgs",
+        "ModifyArgs",
+        "handler",
+        r#"@ModifyArgs(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;make(I)V")) private static void handler(org.spongepowered.asm.mixin.injection.invoke.arg.Args args) { demo.Ran.mark(); }"#,
+    ),
+    (
+        "ModifiesVariable",
+        "ModifyVariable",
+        "handler",
+        r#"@ModifyVariable(method = "register", at = @At("HEAD"), argsOnly = true) private static int handler(int x) { return demo.Ran.one(x); }"#,
+    ),
+    (
+        "ModifiesConstant",
+        "ModifyConstant",
+        "handler",
+        r#"@ModifyConstant(method = "<clinit>", constant = @Constant(intValue = 5)) private static int handler(int x) { return demo.Ran.one(x); }"#,
+    ),
+    (
+        "ModifiesReturn",
+        "ModifyReturnValue",
+        "handler",
+        r#"@com.llamalad7.mixinextras.injector.ModifyReturnValue(method = "size", at = @At("RETURN")) private static int handler(int x) { return demo.Ran.one(x); }"#,
+    ),
+    (
+        "ModifiesExpression",
+        "ModifyExpressionValue",
+        "handler",
+        r#"@com.llamalad7.mixinextras.injector.ModifyExpressionValue(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;size()I")) private static int handler(int x) { return demo.Ran.one(x); }"#,
+    ),
+    (
+        "ModifiesReceiver",
+        "ModifyReceiver",
+        "handler",
+        r#"@com.llamalad7.mixinextras.injector.ModifyReceiver(method = "<clinit>", at = @At(value = "INVOKE", target = "Ljava/util/List;size()I")) private static java.util.List<Object> handler(java.util.List<Object> list) { demo.Ran.mark(); return list; }"#,
+    ),
+    (
+        "WrapsCondition",
+        "WrapWithCondition",
+        "handler",
+        r#"@com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;make(I)V")) private static boolean handler(int x) { demo.Ran.mark(); return true; }"#,
+    ),
+    (
+        "WrapsOperation",
+        "WrapOperation",
+        "handler",
+        r#"@com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method = "<clinit>", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Util;make(I)V")) private static void handler(int x, Operation<Void> original) { demo.Ran.mark(); }"#,
+    ),
+    (
+        "WrapsMethod",
+        "WrapMethod",
+        "handler",
+        r#"@WrapMethod(method = "make") private static Object handler(Operation<Object> original) { return demo.Ran.mark(); }"#,
+    ),
+    (
+        "Plain",
+        "method",
+        "handler",
+        r#"@Unique private void handler() { demo.Ran.mark(); }"#,
+    ),
+    (
+        "Unmarked",
+        "method",
+        "handler",
+        r#"private static void handler() { demo.Ran.mark(); }"#,
+    ),
+    (
+        "Lambdas",
+        "lambda",
+        "lambda$handler$0",
+        r#"@Unique private static Runnable handler() { return () -> demo.Ran.mark(); }"#,
+    ),
+    (
+        "StaticInitializer",
+        "static initializer",
+        "<clinit>",
+        r#"@Unique private static final Object MADE = demo.Ran.mark();"#,
+    ),
+    (
+        "InstanceInitializer",
+        "instance initializer",
+        "<init>",
+        r#"@Unique private Object made = demo.Ran.mark();"#,
+    ),
+    (
+        "ConstantField",
+        "field",
+        "ANSWER",
+        r#"@Unique private static final int ANSWER = 42;"#,
+    ),
+    ("AddsInterface", "interface", "demo/Extra", ""),
+    (
+        "Reads",
+        "Accessor",
+        "getCodec",
+        r#"@Accessor("CODEC") static Object getCodec() { throw new AssertionError(); }"#,
+    ),
+    (
+        "Calls",
+        "Invoker",
+        "callMake",
+        r#"@Invoker("make") static Object callMake() { throw new AssertionError(); }"#,
+    ),
+];
+
+/// [`MERGED`]'s Mixin into `target`, an interface or a class with an interface where its kind needs.
+fn merged_mixin(name: &str, kind: &str, target: &str, members: &str) -> (String, String) {
+    let (path, text) = game_mixin(name, target, members);
+    let class = format!("public class {name}");
+    assert!(text.contains(&class), "{text}");
+    let text = match kind {
+        "Accessor" | "Invoker" => text
+            .replace(&class, &format!("public interface {name}"))
+            .replace("@Accessor", "@org.spongepowered.asm.mixin.gen.Accessor")
+            .replace("@Invoker", "@org.spongepowered.asm.mixin.gen.Invoker"),
+        "interface" => text.replace(&class, &format!("{class} implements demo.Extra")),
+        _ => text,
+    };
+    (path, text)
+}
+
+#[test]
+fn merged_code_the_bootstrap_uses_is_counted_and_not_run() {
+    let work = work("bootstrap-merged");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut mixins: Vec<_> = MERGED
+        .iter()
+        .map(|(name, kind, _, members)| merged_mixin(name, kind, COMPONENTS, members))
+        .collect();
+    let shadows = "@Shadow private static Object CODEC;";
+    mixins.push(game_mixin("Nothing", COMPONENTS, shadows));
+    let (_, _, _, inject) = MERGED[0];
+    mixins.push(game_mixin(
+        "Launch",
+        "net.minecraft.server.Main",
+        &inject.replace("<clinit>", "main").replace("TAIL", "HEAD"),
+    ));
+    mixins.push(game_mixin(
+        "Elsewhere",
+        "net.minecraft.world.NeverLoaded",
+        inject,
+    ));
+    let extra = (
+        "demo/Extra.java",
+        "package demo; public interface Extra { default Object extra() { return Ran.mark(); } }",
+    );
+    launch_main_fixture(&rt, &mixins, &[RAN, extra]);
+    let main = ["demo.Run::run", "demo.Run::tell"];
+    let launch = |mixin: &str| {
+        let class = format!("demo/mixin/{mixin}");
+        let classes = ["demo/Ran", "demo/Extra", &class];
+        let config = json!({"mixins": [mixin]});
+        callback_launch_of(&rt, config, &classes, Vec::new(), "demo.Run::early", &main)
+    };
+    let check = |mixin: &str, kind: &str, handler: &str, owner: &str| {
+        let report = launch(mixin);
+        let rows = report["bootstrap_callbacks"]["callbacks"]
+            .as_array()
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["kind"] == kind && row["handler"] == handler)
+            .unwrap_or_else(|| panic!("{mixin} has no {kind} row: {report}"));
+        assert_eq!(row["mixin"], format!("demo.mixin.{mixin}"), "{report}");
+        assert_eq!(row["ran"], false, "{mixin}: {report}");
+        assert_ne!(row["counted"], "", "{mixin}: {report}");
+        let target = row["target"].as_str().unwrap();
+        assert!(
+            target.starts_with(&format!("{owner}#")),
+            "{mixin}: {report}"
+        );
+        let counts = report["unknown_host_calls"].as_array().unwrap();
+        assert!(
+            counts
+                .iter()
+                .any(|row| row[0].as_str().unwrap().starts_with(target)),
+            "{mixin}: {report}"
+        );
+        assert_void_from(&report, 1, mixin);
+        // Its code neither logged nor wrote, and no entrypoint after it was kept from running.
+        assert_eq!(observed(&report), "preLaunch main", "{mixin}: {report}");
+        assert!(!rt.work.join("cwd/ran.txt").exists(), "{mixin}");
+    };
+    let components = COMPONENTS.replace('.', "/");
+    for (mixin, kind, handler, _) in MERGED {
+        check(mixin, kind, handler, &components);
+    }
+    check("Launch", "Inject", "handler", "net/minecraft/server/Main");
+    // Decaf cannot say that a class outside the pinned game jar is not used.
+    check(
+        "Elsewhere",
+        "Inject",
+        "handler",
+        "net/minecraft/world/NeverLoaded",
+    );
+    // A `@Shadow` adds nothing.
+    assert_not_void(&launch("Nothing"), "Nothing");
+}
+
+/// What a callback would have written is not said to be absent, and what it would have initialized
+/// is untouched: the class that uses it first is an entrypoint's. A callback that would throw does
+/// not fail the launch.
+#[test]
+fn a_bootstrap_callback_leaves_no_trace_in_the_jvm() {
+    let work = work("bootstrap-callbacks");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let at_end = |name: &str, body: &str| {
+        let members = at_initializer(&name.to_lowercase(), TAIL, body);
+        game_mixin(name, COMPONENTS, &members)
+    };
+    launch_main_fixture(
+        &rt,
+        &[
+            at_end("Initializes", "Object made = demo.Once.MADE;"),
+            at_end("Files", "demo.Writes.init();"),
+            at_end("Breaks", "demo.Fails.init();"),
+        ],
+        &CALLBACK_CLASSES,
+    );
+    let report = callback_launch(
+        &rt,
+        &["Initializes", "Files", "Breaks"],
+        None,
+        "demo.Run::early",
+        &["demo.Reads::once", "demo.Run::tell"],
+    );
+    // `once` is the entrypoint's.
+    assert_eq!(observed(&report), "preLaunch once main", "{report}");
+    let (rows, dropped) = callbacks(&report);
+    assert_eq!((rows.len(), dropped), (3, 0), "{report}");
+    assert!(
+        rows.iter().all(|row| !row.1 && !row.2.is_empty()),
+        "{report}"
+    );
+    assert_eq!(
+        report["failed"].as_array().unwrap().len(),
+        1,
+        "only the entrypoint that tells fails: {report}"
+    );
+    assert_void_from(&report, 1, "three callbacks");
+    let report = callback_launch(
+        &rt,
+        &["Files"],
+        None,
+        "demo.Run::early",
+        &["demo.Reads::file", "demo.Run::tell"],
+    );
+    assert!(!report.to_string().contains("absent"), "{report}");
+    assert!(!observed(&report).contains("written"), "{report}");
+    assert!(!rt.work.join("cwd/config/boot.txt").exists());
+}
+
+/// A mod that uses the game in `preLaunch` initializes the class there, and what a Mixin merged
+/// into it runs then: by name, through an enum constant, or as the superclass of its own class.
+/// Nothing from that entrypoint on is exact, the entrypoint included.
+#[test]
+fn a_pre_launch_that_uses_the_game_is_not_exact_where_code_is_merged() {
+    let work = work("bootstrap-callbacks-silent");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shims = [
+        ("Difficulty", "package net.minecraft.world; public enum Difficulty { EASY, HARD }", "world"),
+        ("Items", "package net.minecraft.world.item; public class Items { static { demo(); } static void demo() {} }", "world/item"),
+    ]
+    .map(|(name, text, package)| {
+        write(&work.0.join(format!("shims/net/minecraft/{package}/{name}.java")), text)
+    });
+    javac(&[], &shims, &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x4031 net/minecraft/world/Difficulty java/lang/Enum\n\
+        E net/minecraft/world/Difficulty EASY 0\n\
+        E net/minecraft/world/Difficulty HARD 1\n\
+        F 0x4019 net/minecraft/world/Difficulty EASY Lnet/minecraft/world/Difficulty;\n\
+        C 0x21 net/minecraft/world/item/Items java/lang/Object\n",
+    )
+    .unwrap();
+    rt.compile_with(
+        &[(
+            "demo/MyItems.java",
+            "package demo; public class MyItems extends net.minecraft.world.item.Items { public static int made = 7; static { made = made * 2; } }",
+        ), (
+            "demo/Enums.java",
+            r#"package demo; public class Enums { static int read;
+    public static void use() { read = net.minecraft.world.Difficulty.EASY.ordinal(); } }"#,
+        )],
+        std::slice::from_ref(&rt.classes),
+    );
+    let probe = r#"package demo; public class Probe {
+    public static void byName() throws Exception { Class.forName("net.minecraft.world.item.Items"); }
+    public static void subclass() { MyItems.made++; }
+    public static void quiet() { Log.LOG.add("quiet"); } }"#;
+    launch_main_fixture(
+        &rt,
+        &[game_mixin(
+            "Merged",
+            "net.minecraft.world.item.Items",
+            &at_initializer("merged", TAIL, "demo.Probe.quiet();"),
+        )],
+        &[("demo/Probe.java", probe)],
+    );
+    let launch = |mixins: Value, early: &str| {
+        let classes = [
+            "demo/Probe",
+            "demo/Enums",
+            "demo/MyItems",
+            "demo/mixin/Merged",
+        ];
+        let main = ["demo.Run::run", "demo.Run::tell"];
+        let config = json!({"mixins": mixins});
+        callback_launch_of(&rt, config, &classes, Vec::new(), early, &main)
+    };
+    for (early, exact) in [
+        ("demo.Probe::byName", 0),
+        ("demo.Probe::subclass", 0),
+        ("demo.Enums::use", 0),
+        ("demo.Run::early", 1),
+    ] {
+        let report = launch(json!(["Merged"]), early);
+        assert_void_from(&report, exact, early);
+        let why = &report["exact_returns"]["ended_by"]["game_used_in_pre_launch"];
+        assert_eq!(why.is_string(), exact == 0, "{early}: {report}");
+        assert!(!observed(&report).contains("quiet"), "{early}: {report}");
+        // With nothing merged, using the game there is no reason.
+        let plain = launch(json!([]), early);
+        assert_eq!(plain["exact_returns"]["count"], 2, "{early}: {plain}");
+    }
+}
+
+/// What a member is into is Mixin's to say. A target or a method the refmap names, a second
+/// handler of the same name and a config added late are each counted. Only a target Mixin itself
+/// turned down is no member of the game's class.
+#[test]
+fn callbacks_are_matched_with_what_mixin_selected() {
+    let work = work("bootstrap-callbacks-selected");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let once = "demo.Tail.add(\"tail\");";
+    let share = "@com.llamalad7.mixinextras.sugar.Share(\"n\") com.llamalad7.mixinextras.sugar.ref.LocalIntRef n";
+    let head = r#"@Inject(method = "METHOD", at = @At("HEAD")) private static void handler(CallbackInfo ci) { demo.Tail.add("head"); }"#;
+    let items = "net.minecraft.world.item.Items";
+    let two = game_mixin("Two", COMPONENTS, &at_initializer("handler", TAIL, once));
+    let two = (
+        two.0,
+        two.1.replace(
+            &format!("targets = \"{COMPONENTS}\""),
+            &format!("targets = {{\"{COMPONENTS}\", \"{items}\"}}"),
+        ),
+    );
+    launch_main_fixture(
+        &rt,
+        &[
+            game_mixin(
+                "Overload",
+                COMPONENTS,
+                &format!(
+                    "{} {}",
+                    at_initializer("handler", TAIL, once),
+                    head.replace("METHOD", "<clinit>")
+                        .replace("CallbackInfo ci", &format!("CallbackInfo ci, {share}"))
+                ),
+            ),
+            game_mixin(
+                "Mapped",
+                "net.minecraft.class_1",
+                &at_initializer("handler", TAIL, once),
+            ),
+            game_mixin("Named", COMPONENTS, &head.replace("METHOD", "method_1")),
+            game_mixin("Fine", COMPONENTS, &at_initializer("handler", TAIL, once)),
+            two,
+        ],
+        &[
+            (
+                "demo/Tail.java",
+                r#"package demo; public class Tail { public static void add(String text) { Log.LOG.add(text); } }"#,
+            ),
+            (
+                "demo/Late.java",
+                r#"package demo; public class Late { public static void early() {
+    org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");
+} }"#,
+            ),
+            (
+                "demo/Plug.java",
+                &plugin("", "return target.endsWith(\"DataComponents\");"),
+            ),
+            (
+                "demo/None.java",
+                &plugin("", "return false;").replace("class Plug", "class None"),
+            ),
+        ],
+    );
+    let main = ["demo.Run::run", "demo.Run::tell"];
+    let launch = |mixin: &str, extra: Value, resources: Vec<(&str, Vec<u8>)>, early: &str| {
+        let mut config = json!({"mixins": [mixin]});
+        for (key, value) in extra.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        let class = format!("demo/mixin/{mixin}");
+        let classes = [
+            "demo/Tail",
+            "demo/Late",
+            "demo/Plug",
+            "demo/None",
+            "demo/mixin/Overload",
+            &class,
+        ];
+        callback_launch_of(
+            &rt,
+            config,
+            &classes[..if mixin == "Overload" { 5 } else { 6 }],
+            resources,
+            early,
+            &main,
+        )
+    };
+    let plain = |mixin: &str| launch(mixin, json!({}), Vec::new(), "demo.Run::early");
+    let mapped = |mixin: &str, mappings: Value| {
+        let refmap = json!({"mappings": {format!("demo/mixin/{mixin}"): mappings}});
+        let resources = vec![("boot.refmap.json", refmap.to_string().into_bytes())];
+        let extra = json!({"refmap": "boot.refmap.json"});
+        launch(mixin, extra, resources, "demo.Run::early")
+    };
+    let targets = |report: &Value| -> Vec<String> {
+        let rows = report["bootstrap_callbacks"]["callbacks"].as_array();
+        rows.unwrap()
+            .iter()
+            .map(|row| row["target"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    const TARGET: &str = "net/minecraft/core/component/DataComponents#<clinit>";
+
+    // Two handlers of one name: each is counted.
+    let report = plain("Overload");
+    assert_eq!(targets(&report), [TARGET, TARGET], "{report}");
+    assert_eq!(callbacks(&report).1, 0, "{report}");
+    assert_void_from(&report, 1, "Overload");
+
+    // The annotations name another class. Mixin's refmap says which one it is.
+    let components = "net/minecraft/core/component/DataComponents";
+    let classes = json!({"net.minecraft.class_1": components, "net/minecraft/class_1": components});
+    let report = mapped("Mapped", classes);
+    assert_eq!(targets(&report), [TARGET], "{report}");
+    assert_void_from(&report, 1, "Mapped");
+    // Without the refmap the target is what it says, which no list of the game has.
+    let report = plain("Mapped");
+    assert_eq!(targets(&report), ["net/minecraft/class_1#<clinit>"]);
+    assert_void_from(&report, 1, "Mapped without its refmap");
+
+    // The same for a method. What the annotation says is listed beside it.
+    let report = mapped("Named", json!({"method_1": "<clinit>()V"}));
+    assert!(targets(&report).contains(&TARGET.to_owned()), "{report}");
+    assert_void_from(&report, 1, "Named");
+
+    // The plugin keeps one target of two. The other is dropped, on Mixin's word, and named.
+    let extra = json!({"plugin": "demo.Plug"});
+    let report = launch("Two", extra, Vec::new(), "demo.Run::early");
+    assert_eq!(targets(&report), [TARGET], "{report}");
+    assert_eq!(callbacks(&report).1, 1, "{report}");
+    assert_eq!(
+        report["bootstrap_callbacks"]["not_applied_callbacks"],
+        json!([{"target": "net/minecraft/world/item/Items#<clinit>",
+                "mixin": "demo.mixin.Two", "handler": "handler"}]),
+        "{report}"
+    );
+    // One the plugin turns down whole is no code of the game's.
+    let extra = json!({"plugin": "demo.None"});
+    let report = launch("Fine", extra, Vec::new(), "demo.Run::early");
+    assert_eq!(callbacks(&report).1, 1, "{report}");
+    assert_not_void(&report, "a plugin turns it down");
+
+    // A config added in `preLaunch`: what it applies is not known, nor what runs beside it.
+    let late = json!({"required": true, "package": "demo.mixin", "mixins": ["Overload"]});
+    let resources = vec![("late.mixins.json", late.to_string().into_bytes())];
+    let report = launch("Fine", json!({}), resources, "demo.Late::early");
+    assert!(targets(&report).len() >= 2, "{report}");
+    assert!(
+        targets(&report)
+            .contains(&"org/spongepowered/asm/mixin/Mixins#addConfiguration".to_owned())
+    );
+    // Adding it is a counted call, which nothing tells from a use of the game.
+    assert_eq!(report["exact_returns"]["count"], 0, "{report}");
+    assert!(root_unknown(&report), "{report}");
+}
+
+/// Real Not Enough Crashes' shape in a full launch, on either side: the hook of the launch class is
+/// counted, so the `main` entrypoint that needs what it publishes fails, after the mark.
+#[test]
+fn a_hook_of_the_launch_class_is_counted_in_a_run() {
+    let work = work("launch-main-counted");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let (path, client) = main_mixin("OnClient", "", &publishes("B", HEAD));
+    let client = client.replace(
+        "net.minecraft.server.Main",
+        "net.minecraft.client.main.Main",
+    );
+    launch_main_fixture(
+        &rt,
+        &[
+            main_mixin("OnServer", "", &publishes("A", HEAD)),
+            (path, client),
+        ],
+        &[],
+    );
+    let config =
+        json!({"required": true, "package": "demo.mixin", "mixins": ["OnServer", "OnClient"]});
+    let jar = rt.jar(
+        "launch.jar",
+        json!({"schemaVersion":1,"id":"launch","version":"1","mixins":["launch.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.Run::early"],"main":["demo.Run::platform","demo.Run::tell"]}}),
+        &[
+            "demo/Log",
+            "demo/Run",
+            "demo/A",
+            "demo/B",
+            "demo/mixin/OnServer",
+            "demo/mixin/OnClient",
+        ],
+        vec![("launch.mixins.json", config.to_string().into_bytes())],
+    );
+    for (side, owner) in [
+        ("server", "net/minecraft/server/Main"),
+        ("client", "net/minecraft/client/main/Main"),
+    ] {
+        let report = rt.launch(&[&jar], &format!("preLaunch,main,{side}"), true, "");
+        assert_eq!(observed(&report), "preLaunch", "{side}: {report}");
+        assert!(report["failed"].to_string().contains("no platform"));
+        assert_void_from(&report, 1, side);
+        let first = &report["exact_returns"]["ended_by"];
+        assert_eq!(first["target"], format!("{owner}#main"), "{side}: {report}");
+    }
 }

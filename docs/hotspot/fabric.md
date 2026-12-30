@@ -325,7 +325,7 @@ report only. The hold below asks the JVM itself and needs no flag.
 | `first_minecraft` | The first sample that found one, and the last complete sample before it. The order inside a sample is not known |
 | `pre_launch_output_streams` | Every scanned `Files.newOutputStream` in `preLaunch`, with the state just before it |
 | `crossings` | Members Java asked the bridge for, by stage. A fast path is also in `call`; `fast_call_unnamed` is `unnamed_fast_calls` by stage, in this window |
-| `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked. A `run` launch has no such pass and shows none (mixin.md, "Callbacks inside the game's bootstrap") |
+| `bootstrap_pass_changed` | Virtual paths the interpreter's bootstrap pass changed or marked. A `run` launch has no such pass and shows none (mixin.md, "Mods' code inside the game's bootstrap") |
 | `files_at_end` | Length and SHA-256 of each file in the game directory at the end of `preLaunch`, null where unknown |
 | `gaps` | What was not scanned or read, and what no sample can show |
 
@@ -624,16 +624,21 @@ whether any such row exists. Rows after either failed stage carry
 `hypothetical: true`. Their `returned` flag still records the diagnostic
 call's outcome. Exclude those rows when measuring progress through startup.
 
-A failed callback of the game's bootstrap (mixin.md, "Callbacks inside the game's bootstrap") ends
-the launch between the two. Every row of a later stage then has `after_failed_bootstrap: true` and
-`hypothetical: true`. The top level has `after_failed_bootstrap` as well. The callbacks that ran have rows of
-their own in `bootstrap_results`, in launch order, with `stage: "bootstrap"`, `class` (the Mixin),
-`handler`, `returned` and `counted`. They stand after the last `preLaunch` row and before the first
-later one. `entrypoint_results` has no row for them, so its indexes stay the entrypoints'.
+Mixins put code of mods into the game's own bootstrap, between the two stages. Decaf counts it and
+does not run it (mixin.md, "Mods' code inside the game's bootstrap"). If there is any, every row of a
+later stage has `after_counted_bootstrap: true` and `hypothetical: true`: the real launch had run code
+by then that this one had not. If a `preLaunch` entrypoint may have used the game, the marks start at
+its own row. The top level has `after_counted_bootstrap` as well.
 
-`first_failure` is the first thing in launch order that failed, or null: `stage` (`open`,
-`launch main`, `bootstrap` or an entrypoint's stage), `class`, `reason`, and `returned_before`, how
-many entrypoints returned before it. That number is how far the launch got.
+`exact_returns` is how far the launch is known to go as the real one does. `count` is the number of
+entrypoints that returned before the first failure and before the first counted code of that kind, in
+launch order. `ended_by` is what ended it, or null: `stage` (`bootstrap` for counted code), `class`
+(the Mixin), `member`, `target` and `reason`, or the failure's `stage`, `class` and `reason`. With
+`game_used_in_pre_launch` it says why the marks start in `preLaunch`.
+
+`first_failure` has the failures alone. It is the first thing in launch order that failed, or null:
+`stage` (`open` or an entrypoint's stage), `class`, `reason`, and `returned_before`, how many
+entrypoints returned before it.
 
 A row also has `jar_left_unfinished_by` when an earlier entrypoint threw while code of this
 entrypoint's jar was on the stack: the indexes of those entrypoints in the same list. That code did

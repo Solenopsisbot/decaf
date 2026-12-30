@@ -387,6 +387,110 @@ mod tests {
         assert_eq!(host.unknown_host_call_count(), 0);
     }
 
+    /// A counted callback may have registered anything, so no read of a registry's content is exact
+    /// after it: neither a walk, a count or a raw id, nor that an entry is absent.
+    #[test]
+    fn every_read_of_a_registrys_content_is_counted_after_a_counted_callback() {
+        const REGISTRY: &str = "net/minecraft/core/Registry";
+        const OWN: &str = "demo:own";
+        let absent = || host_ids::identifier_of_text("demo:absent");
+        let some = || crate::runtime::callback_marker::test_token("some");
+        let reads: Vec<(&str, &str, Vec<Value>)> = vec![
+            (
+                "containsKey",
+                "(Lnet/minecraft/resources/Identifier;)Z",
+                vec![absent()],
+            ),
+            (
+                "getValue",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;",
+                vec![absent()],
+            ),
+            (
+                "getOptional",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+                vec![absent()],
+            ),
+            (
+                "get",
+                "(Lnet/minecraft/resources/Identifier;)Ljava/util/Optional;",
+                vec![absent()],
+            ),
+            (
+                "getKey",
+                "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;",
+                vec![some()],
+            ),
+            ("getId", "(Ljava/lang/Object;)I", vec![some()]),
+            ("byId", "(I)Ljava/lang/Object;", vec![Value::Int(0)]),
+            ("size", "()I", vec![]),
+            ("iterator", "()Ljava/util/Iterator;", vec![]),
+            ("stream", "()Ljava/util/stream/Stream;", vec![]),
+            ("listElements", "()Ljava/util/stream/Stream;", vec![]),
+            ("getTags", "()Ljava/util/stream/Stream;", vec![]),
+            ("keySet", "()Ljava/util/Set;", vec![]),
+            ("registryKeySet", "()Ljava/util/Set;", vec![]),
+            ("entrySet", "()Ljava/util/Set;", vec![]),
+            ("getAny", "()Ljava/util/Optional;", vec![]),
+            (
+                "getRandom",
+                "(Lnet/minecraft/util/RandomSource;)Ljava/util/Optional;",
+                vec![Value::Ref(None)],
+            ),
+            ("asHolderIdMap", "()Lnet/minecraft/core/IdMap;", vec![]),
+        ];
+        let launch = |counted: bool| {
+            let mut host = StdHost::new().with_real_fabric_selection();
+            let marker = crate::runtime::callback_marker::test_token("registry");
+            let simple = host
+                .register_simple_registry(&host_ids::registry_key_of("demo:simple"), &marker)
+                .unwrap();
+            host.jar_registries.insert(OWN.to_owned());
+            if counted {
+                host.count_bootstrap_callback(&crate::runtime::MixinInjectionPlan::inject_at_return(
+                    call(REGISTRY, "<clinit>", "()V"),
+                    call("demo/mixin/Boot", "boot", "()V"),
+                ));
+                host.end_registry_order_loss();
+            }
+            let registries = [
+                simple,
+                host_registry::built_registry(host_registry::MAPPED, OWN),
+                host_registry::registry(
+                    crate::runtime::vanilla_registries::registry_id(
+                        "net/minecraft/core/registries/BuiltInRegistries",
+                        "SOUND_EVENT",
+                    )
+                    .unwrap(),
+                ),
+                host_registry::root_registry(),
+            ];
+            (host, registries)
+        };
+        let exact = |host: &mut StdHost, registry: &Value, read: &(&str, &str, Vec<Value>)| {
+            let before = host.unknown_host_call_count();
+            let answer =
+                host.invoke_linked_instance(&call(REGISTRY, read.0, read.1), registry, &read.2);
+            answer.is_ok() && host.unknown_host_call_count() == before
+        };
+        let mut wrong = Vec::new();
+        for read in &reads {
+            let (mut host, registries) = launch(true);
+            for (at, registry) in registries.iter().enumerate() {
+                if exact(&mut host, registry, read) {
+                    wrong.push((at, read.0, read.1));
+                }
+            }
+        }
+        assert_eq!(wrong, []);
+        // The same reads tell something without the callback, so the loss is what counts them.
+        let (mut host, registries) = launch(false);
+        assert!(exact(&mut host, &registries[0], &reads[0]), "containsKey");
+        for registry in &registries[..2] {
+            assert!(exact(&mut host, registry, &reads[8]), "iterator");
+        }
+    }
+
     #[test]
     fn only_the_registrys_own_key_set_is_one() {
         let set = "()Ljava/util/Set;";

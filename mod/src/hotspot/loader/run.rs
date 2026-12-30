@@ -718,8 +718,8 @@ pub(crate) fn run<'vm>(
         let mut stage = None;
         let mut added = Vec::new();
         let mut next = 0;
-        if booted && fabric.is_some() && game_ran()? {
-            used_from = Some(0);
+        if booted && fabric.is_some() {
+            used_from = game_ran()?.map(|why| (0, why));
         }
         while booted && next < entrypoints.len() {
             let index = next;
@@ -727,7 +727,7 @@ pub(crate) fn run<'vm>(
             let (kind, entry) = &entrypoints[index].clone();
             if fabric.is_some() && kind != "preLaunch" && started_at.is_none() {
                 started_at = Some(index);
-                start_the_game(env, &mut pre_launch, members)?;
+                start_the_game(env, &mut pre_launch, members, used_from.is_some())?;
                 if index != 0 {
                     // Some `preLaunch` entrypoint was dispatched.
                     bridge::try_with(|s| s.keep_registry_sync_after_pre_launch())
@@ -806,8 +806,8 @@ pub(crate) fn run<'vm>(
                 // What it left out is not known.
                 use_the_game("an entrypoint that failed")?;
             }
-            if kind == "preLaunch" && used_from.is_none() && game_ran()? {
-                used_from = Some(index);
+            if kind == "preLaunch" && used_from.is_none() {
+                used_from = game_ran()?.map(|why| (index, why));
             }
         }
         // Also after a `break`, and for a launch that never booted.
@@ -822,7 +822,7 @@ pub(crate) fn run<'vm>(
         }
         if booted && fabric.is_some() && started_at.is_none() {
             // Only `preLaunch` entrypoints, or none.
-            start_the_game(env, &mut pre_launch, members)?;
+            start_the_game(env, &mut pre_launch, members, used_from.is_some())?;
         }
         // The game freezes its registries here (`bridge/entity_freeze.rs`).
         failures
@@ -873,11 +873,16 @@ pub(crate) fn run<'vm>(
                     (stage.as_str(), entry.class.as_str(), *returned)
                 }),
         );
-        let first_member = bootstrap_members
+        let mut first_member = bootstrap_members
             .as_ref()
             .and_then(|members| members.first());
+        if let (Some(member), Some((_, why))) = (&mut first_member, &used_from) {
+            member["game_used_in_pre_launch"] = why.as_str().into();
+        }
         // From here on the real launch had run code that Decaf counts and does not run.
-        let void_from = first_member.as_ref().and_then(|_| used_from.or(started_at));
+        let void_from = first_member
+            .as_ref()
+            .and_then(|_| used_from.map(|(from, _)| from).or(started_at));
         let exact_returns = exact_returns(&first_failure, returned.len(), void_from, first_member);
         // Hooks.startClient/startServer invoke main before the side-specific
         // stage. Fabric collects failures across the whole stage, then throws.
@@ -1202,25 +1207,27 @@ fn enter_pre_launch(env: &mut jni::JNIEnv, now: &mut bool, before: bool) -> Resu
 }
 
 /// `preLaunch` is over, and the launch class starts the game's own bootstrap. Decaf runs none of it.
-/// What the mods' Mixins put there is counted by now, or here, if an entrypoint changed the selection.
+/// What the mods' Mixins put there is counted by now, or here, if an entrypoint changed the selection
+/// or (`used`) used the game.
 fn start_the_game(
     env: &mut jni::JNIEnv,
     pre_launch: &mut bool,
     members: &mut Option<fabric::BootstrapMembers>,
+    used: bool,
 ) -> Result<(), String> {
     game_init_trace::close(env, game_files);
     use_the_game("the end of preLaunch")?;
     enter_pre_launch(env, pre_launch, false)?;
     crate::runtime::epoch_ladder::stage("the game's bootstrap");
     if let Some(members) = members {
-        members.select_again(env)?;
+        members.select_again(env, used)?;
     }
     bridge::try_with(|s| s.end_bootstrap()).map_err(|e| format!("{e:?}"))
 }
 
-/// Whether a class of the game may have run by now, and with it what is merged into it.
-fn game_ran() -> Result<bool, String> {
-    bridge::try_with(|s| s.game_ran_in_pre_launch().is_some()).map_err(|e| format!("{e:?}"))
+/// Why a class of the game may have run by now, and with it what is merged into it.
+fn game_ran() -> Result<Option<String>, String> {
+    bridge::try_with(|s| s.game_ran_in_pre_launch()).map_err(|e| format!("{e:?}"))
 }
 
 /// The report's `exact_returns`: how many entrypoints returned before the first failure and before

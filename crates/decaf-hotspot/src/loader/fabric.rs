@@ -2565,6 +2565,7 @@ fn same_callback(planned: &MixinInjectionPlan, selected: &MixinInjectionPlan) ->
 }
 
 const IN_THE_WINDOW: &str = "the game uses the class before the first main entrypoint";
+const USED_EARLY: &str = "a preLaunch entrypoint used the game, and maybe the class";
 const PLACE_UNKNOWN: &str =
     "whether the game uses the class before the first main entrypoint is not known";
 
@@ -2591,10 +2592,11 @@ impl BootstrapMember {
     /// the class's initializer. What has no one place comes last.
     fn place(&self, client: bool) -> (bool, usize) {
         let owner = self.plan.target.owner.as_str();
-        if matches!(
-            owner,
-            "net/minecraft/server/Main" | "net/minecraft/client/main/Main"
-        ) {
+        let launch_class = match client {
+            true => "net/minecraft/client/main/Main",
+            false => "net/minecraft/server/Main",
+        };
+        if owner == launch_class {
             return (false, 0);
         }
         let place = self
@@ -2627,7 +2629,7 @@ impl BootstrapMembers {
             true => mixins_apply(env, planned)?,
             false => vec![Applies::May; planned.len()],
         };
-        this.rows = this.unlisted(env)?;
+        this.rows = this.unlisted(env, false)?;
         for (planned, applies) in planned.iter().zip(applies) {
             let plan = &planned.plan;
             let mut listed = false;
@@ -2677,8 +2679,13 @@ impl BootstrapMembers {
         self.rows.sort_by_key(|row| row.place(client));
     }
 
-    /// The members of the selection as it is now that count and that no row has.
-    fn unlisted(&mut self, env: &mut JNIEnv) -> Result<Vec<BootstrapMember>, String> {
+    /// The members of the selection as it is now that count and that no row has. With `anywhere`
+    /// those of a class outside the window count too.
+    fn unlisted(
+        &mut self,
+        env: &mut JNIEnv,
+        anywhere: bool,
+    ) -> Result<Vec<BootstrapMember>, String> {
         if !self.selected {
             return Ok(Vec::new());
         }
@@ -2688,7 +2695,8 @@ impl BootstrapMembers {
         let mut new = Vec::new();
         self.outside = 0;
         for mut row in found {
-            match counted_in(self.client, &row.plan.target.owner, self.game_jar) {
+            let why = counted_in(self.client, &row.plan.target.owner, self.game_jar);
+            match why.or(anywhere.then_some(USED_EARLY)) {
                 None => self.outside += 1,
                 Some(why) if seen.insert(member_key(&row.plan)) => {
                     row.why = why.into();
@@ -2718,9 +2726,13 @@ impl BootstrapMembers {
     }
 
     /// The bootstrap begins. A `preLaunch` entrypoint can have added a Mixin config, or changed what
-    /// the selection says: count what is new.
-    pub fn select_again(&mut self, env: &mut JNIEnv) -> Result<(), String> {
-        let new = self.unlisted(env)?;
+    /// the selection says: count what is new. `used`: one may have used any game class. That matters
+    /// here only if nothing else counts, since then the launch is not exact from there on anyway.
+    pub fn select_again(&mut self, env: &mut JNIEnv, used: bool) -> Result<(), String> {
+        let mut new = self.unlisted(env, false)?;
+        if used && self.rows.is_empty() && new.is_empty() {
+            new = self.unlisted(env, true)?;
+        }
         let members: Vec<_> = new.iter().map(|row| row.plan.clone()).collect();
         crate::bridge::try_with(|s| s.count_late_bootstrap_members(&members))
             .map_err(|e| format!("{e:?}"))?;
@@ -3023,10 +3035,8 @@ mod tests {
     #[test]
     fn a_hook_after_one_the_jvm_does_not_run_is_left() {
         let hook = |handler: &str, left: Option<&str>| LaunchHook {
-            provider: "demo".into(),
             mixin: "demo.mixin.M".into(),
             handler: handler.into(),
-            ran: false,
             left: left.map(str::to_owned),
         };
         let counted = |handlers: &[&str]| -> Vec<(String, String)> {

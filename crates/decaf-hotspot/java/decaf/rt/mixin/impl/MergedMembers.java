@@ -103,10 +103,13 @@ final class MergedMembers {
                 }
                 continue;
             }
-            ClassModel model;
             try {
-                model = CF.parse(Service.classBytes(mixin));
-                merge(out, model, mixin, targets, configs, mappers);
+                byte[] own = Service.ofMod(mixin.replace('.', '/'));
+                merge(out, CF.parse(own == null ? Service.classBytes(mixin) : own), mixin, targets, configs, mappers);
+                if (own == null) {
+                    // A shim's class file lacks members of the real one.
+                    add(out, targets, "", mixin, "*", "", "unlisted");
+                }
             } catch (Exception | LinkageError unreadable) {
                 unread.add(mixin + " cannot be read");
             }

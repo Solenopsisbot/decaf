@@ -204,6 +204,22 @@ fn uses_no_game_code(key: &str) -> bool {
     ) || horizon_native_java::counted_without_caller_code(key)
 }
 
+/// Whether the counted member `key` only lists members of a class. That initializes none (JVMS 5.5)
+/// and runs no code of a mod. It can still show that the loader is not Knot's, so the files do not
+/// wait for it ([`uses_no_game_code`]).
+fn reads_members(key: &str) -> bool {
+    let name = key
+        .strip_prefix("java/lang/Class#get")
+        .and_then(|rest| rest.split('(').next());
+    name.is_some_and(|name| {
+        let name = name.strip_prefix("Declared").unwrap_or(name);
+        matches!(
+            name.strip_suffix('s').unwrap_or(name),
+            "Field" | "Method" | "Constructor"
+        )
+    })
+}
+
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
@@ -272,19 +288,24 @@ impl Backend {
     }
 
     /// The first sign that game code may have run, if any (module docs).
-    fn game_use(&mut self) -> Option<String> {
+    pub(super) fn game_use(&mut self) -> Option<String> {
         let [load, differs] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
         if let Some(sign) = differs.as_ref().or(load) {
             return Some(sign.clone());
         }
-        self.game_ran()
+        self.initialized(uses_no_game_code)
     }
 
     /// The first sign that a game class may have been initialized: [`Self::game_use`] without what
     /// only says that the real launch differs or loads a class.
     pub(super) fn game_ran(&mut self) -> Option<String> {
+        self.initialized(|key| uses_no_game_code(key) || reads_members(key))
+    }
+
+    /// `harmless` says which counted calls surely initialized no game class.
+    fn initialized(&mut self, harmless: fn(&str) -> bool) -> Option<String> {
         let by_name = BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if by_name.is_some() {
             return by_name;
@@ -304,7 +325,7 @@ impl Backend {
                 }
             }
         }
-        if let Some(key) = self.hold.counted.keys().find(|key| !uses_no_game_code(key)) {
+        if let Some(key) = self.hold.counted.keys().find(|key| !harmless(key)) {
             return Some(format!("a counted call of {key}"));
         }
         let vm = super::BRIDGE_VM.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,7 +416,7 @@ impl Backend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! No JVM: what JVMTI says of a class is `game_init_trace.rs`'s own test.
     use super::*;
     use crate::bridge::{RouteKind, RouteSpec};
@@ -408,7 +429,7 @@ mod tests {
     /// The signs are one set for the process.
     static ALONE: Mutex<()> = Mutex::new(());
 
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 

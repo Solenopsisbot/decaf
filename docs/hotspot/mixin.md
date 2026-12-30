@@ -1245,13 +1245,15 @@ bootstrap, then `main` and the side's entrypoints. Decaf never runs that `main`,
 does nothing. Some mods depend on one: Not Enough Crashes publishes its platform object from a
 `HEAD` hook, and its `main` entrypoint reads it (`NecPlatform.instance() is null` without it).
 
-Decaf runs such a hook when it needs nothing of `main`. `LaunchMain` decides by the handler's shape,
+A `decaf-hotspot run` launch counts such a hook and does not run it ("Mods' code inside the game's
+bootstrap" below), so that entrypoint fails there. The rest of this section is about an embedded
+start and `ticks`, which run a hook when it needs nothing of `main`. `LaunchMain` decides by the handler's shape,
 never by mod. The handler must be a plain static `@Inject(method = "main", at = @At("HEAD"))` whose
 whole body is `Y.f = new X();`, any number of times, with `X` and `Y` classes the mod loader defines.
 The code that runs is the handler's own, copied unchanged into a class beside the launch class. The
 mod loader rewrites, defines and attributes that class as it does any mod class, so the constructor's
 host calls count or refuse as usual. It runs once, after the last `preLaunch` entrypoint and before
-the first other one (`fabric::LaunchMain`, in the CLI and the embedded start).
+the first other one (`fabric::LaunchMain`).
 
 Order and certainty come from the launch's real selection:
 
@@ -1264,10 +1266,7 @@ Order and certainty come from the launch's real selection:
 - An exception or refusal leaves `main`, so the launch fails there (`launch main <mixin>#<handler>`)
   and no later hook or entrypoint runs.
 
-The report's `launch_main` lists each `HEAD` hook with `ran`, or `left` and why. A hook Decaf leaves is
-not a counted call, as before: nothing yet counts a selected Mixin whose target never runs. Hooks
-elsewhere in `main` are not listed. Class transformers other than Mixin (libjf's `libjf:asm`) are not
-read.
+Class transformers other than Mixin (libjf's `libjf:asm`) are not read.
 
 ### Mods' code that runs as Mixins are applied
 
@@ -1292,11 +1291,11 @@ the server's own libraries have and Decaf's class path lacks: the mod goes on an
 ### The end of the game's bootstrap
 
 After `main` starts, Fabric's game runs `Bootstrap.bootStrap()`, then reaches the first `main`
-entrypoint. Decaf never runs that method. In an embedded start, in `ticks` and with `--facts-json`
-the interpreter's pass (`bootstrap_mixins.rs`) runs the callbacks it can order. It does not model the
-order of two mods' Mixins into one class: with a second mod in `Bootstrap` it counts them all. A
-`run` launch has no such pass ("Callbacks inside the game's bootstrap" below) and counts the same
-ones. Cristel Lib builds its config map from such a callback (`@At("TAIL")`,
+entrypoint. Decaf never runs that method. A `run` launch counts every hook in it ("Mods' code inside
+the game's bootstrap" below) and runs none. This section is about an embedded start and `ticks`.
+There the interpreter's pass (`bootstrap_mixins.rs`) runs the callbacks it can order. It does not
+model the order of two mods' Mixins into one class: with a second mod in `Bootstrap` it counts them
+all. Cristel Lib builds its config map from such a callback (`@At("TAIL")`,
 `CristelLib.preInit()`), and its `main` entrypoint throws `Tried to access Registry before
 initialized` without it. Configurable, ModernFix and Fabric API share the class.
 
@@ -1304,8 +1303,7 @@ initialized` without it. Configurable, ModernFix and Fabric API share the class.
 static `@Inject(method = "bootStrap", at = @At("TAIL"))` whose whole body is one call `X.m()` of a
 static `()V` method of a class the mod loader defines. It decides by shape, never by mod. As for
 `main`, the handler's own code runs unchanged from a class beside `Bootstrap`. It runs once, after
-the launch class's hooks and before the first entrypoint that is not `preLaunch`, in the CLI and the
-embedded start.
+the launch class's hooks and before the first entrypoint that is not `preLaunch`.
 
 - **Nothing is taken back.** Every callback into `Bootstrap` that the pass counted stays counted, the
   one that runs here included, and the file epoch the pass set stays. A hook therefore finds files as
@@ -1314,7 +1312,6 @@ embedded start.
 - **Never twice.** Only a callback the pass counted at this point may run
   (`StdHost::bootstrap_callbacks_left`, matched by target class, method, `TAIL` and handler). One it
   ran stays the interpreter's, even when the same handler was counted for another target of its Mixin.
-  Without the pass there is only the JVM to run it.
 - **Order.** Hooks at the end run in Mixin's apply order, then the class's. One Decaf cannot run, or
   that may not apply, stops every later one. So does one the interpreter ran: its statics are not the
   JVM's, so the later hooks stay counted and do not run. `RETURN` shares the point, so it is one of
@@ -1329,78 +1326,82 @@ embedded start.
   stays. This holds even if nothing was refused or counted while the hook ran. A hook runs only on a
   launch the pass already counted, so its failure may come from what Decaf did not do before it: an
   earlier callback it skipped, a failed `preLaunch` entrypoint, a class the shims lack. But if the
-  failure is the game's own, no later entrypoint runs there. So the entrypoints' rows are marked
-  hypothetical (fabric.md, `after_failed_bootstrap`), and the failure has its place in launch order.
-  A failed `main` hook (above) still stops the launch.
+  failure is the game's own, no later entrypoint runs there. A failed `main` hook (above) still stops
+  the launch.
 
-The report's `bootstrap_tail` lists the hooks at the end, with `ran`, or `left` and why.
+### Mods' code inside the game's bootstrap
 
-### Callbacks inside the game's bootstrap
+Mixins put code of mods into classes that the game uses between the last `preLaunch` entrypoint and
+the first `main` entrypoint: the launch class, `Bootstrap`, the registries, blocks and items, data
+components, data fixers. Real Fabric runs it there. Decaf has none of those classes' code, so a
+`decaf-hotspot run` launch (`FabricConfig::count_bootstrap`) **counts all of it and runs none**.
 
-A Mixin can also put code at the end of a game class's static initializer, or of another static
-method the bootstrap calls once. Better Combat registers its data component type at the end of
-`DataComponents.<clinit>`, Repurposed Structures builds its registry at the `RETURN` of
-`BuiltInRegistries.<clinit>`. The interpreter's pass ran some of these before the JVM started. The
-classes they use were then initialized twice, once in each, and at the wrong time.
+Running a part of it was tried and removed. A callback run alone, outside the method it belongs to,
+finds statics, registries and files as the game never has them, and what it does then is not what the
+real launch does. No check of the callback's own code shows that. An embedded start and `ticks` still
+run the two kinds of hook above.
 
-A `decaf-hotspot run` launch (`FabricConfig::bootstrap_in_jvm`) has no such pass. The interpreter only lists
-the callbacks with their turn in the bootstrap (`plan_selected_bootstrap_injectors`) and initializes
-nothing. Once Mixin has selected, each callback is one of three (`BootstrapCallbacks`):
+**What is counted.** Everything a selected Mixin merges into such a class (`MergedMembers.java`), by
+Mixin's own selection and with its refmaps:
 
-- **Not applied**: Mixin considered this Mixin for this target, by the name the refmap gives it, and
-  does not apply it. The game has no such callback, so nothing is counted. The pass could not know
-  this. The report names each one (`not_applied_callbacks`).
-- **Counted**: as the pass counts one, with the same key. The game folder becomes unknown when the
-  pass's effects do.
-- **Due**: it runs in the JVM after the launch class's `main` hooks, in the order of the
-  bootstrap's turns, then Mixin's apply order. It is not counted if it is exact.
+- a handler of any injector: Mixin's, MixinExtras's, or one Decaf does not know, into a static
+  method, an instance method, a constructor or a static initializer
+- an `@Overwrite`, a method without an annotation, a lambda, an `@Accessor`, an `@Invoker`
+- the Mixin's static and instance initializers, if they have code, and a field with a constant
+- an interface of a mod that the Mixin adds, since the class then has its default methods
 
-The list is read from annotations, and Mixin has the last word on what is into what. A target Mixin
-never considered for that Mixin says that the annotations were misread, not that the callback is
-absent: it is counted. The other way round, every injector of every selected Mixin into a game class
-is read with its refmaps (`BootstrapTail.selected`), whatever its kind. One that the bootstrap would
-run and that the list lacks is counted too. So is, once, a config that cannot be listed because it
-was added after the selection. A listed Mixin that no jar has is none: Mixin goes on without it. Both
-are asked again when the bootstrap starts. What a Mixin merges
-into the target without an injector (an `@Overwrite`, its own static initializer) is not counted here.
+A `@Shadow`, an abstract method and an empty initializer add nothing. The Mixin's class is read from
+the mod's jar, not from a shim that replaces it. What the merged code calls in turn is not listed: the
+count of the member stands for it.
 
-A callback is due when it is a plain static `@Inject` at `TAIL` (or `RETURN` of a static initializer,
-which has one), takes only the `CallbackInfo` and does not use it, and runs straight through using
-static members and new objects of the mods' own classes. Its code then runs unchanged from a class
-of its own. What keeps a hook at the end of `bootStrap` from running (order, plugins, a cancel) keeps
-these too. A handler with a `@Shadow`, a branch, a lambda or a use of the game or of its own class is
-counted.
+**Which classes.** `bootstrap_window` (`bootstrap_mixins.rs`) has the answer from two lists made from
+the game, not from any pack. `fabric_server_bootstrap_classes_26_3.txt` has the classes a Fabric
+server without mods loads before the first `main` entrypoint (`tools/trace_fabric_bootstrap_classes.py`),
+and `bootstrap_clinit_order_26_3*.txt` the order in which each side's bootstrap initializes classes
+(`tools/trace_bootstrap_clinit_order.py`). Each file names its game jar by SHA-256.
 
-A due callback is counted after all, with the folder unknown from there on, when:
+- A class in a list counts.
+- A class of the server game jar that is in neither does not, in a server launch whose own game jar
+  has that digest. The report has the number (`outside_the_window`).
+- Any other class counts, because its place is not known: every class not listed for a client or for
+  another jar, a library's class, a class no jar has.
 
-- a mod uses the game before the bootstrap starts. The target's class may have been initialized
-  there. The count comes before that first use is answered. The callback still runs, for what it does
-  to the mods' own state, and every game answer inside it is counted, but for the list below.
-- an earlier callback, or it itself, uses the game out of the bootstrap's order. That need not cross
-  the bridge: an enum constant, `Class.forName` or a mod's subclass initializes a class silently. So
-  after each callback JVMTI says which game classes are initialized. One whose turn is later, or not
-  known, counts that callback and every one after it.
-- it uses a member that answers otherwise in the half built game (`bridge/bootstrap_window.rs`). The
-  models know only the finished game, so inside the bootstrap a short list of members is
-  answered: identifiers, keys, data component builders, the registries themselves,
-  `Registry.register`, Fabric's registry builder and codecs. A call of any other is counted.
-- it registers into a registry whose earlier rows are not known at its turn. Known are a mod's own
-  registries, and the data component types from the end of `DataComponents.<clinit>` to the freeze.
-- it fails, or one before it did. The game's bootstrap ends there, so nothing of it runs after a
-  failure. The entrypoints run, marked hypothetical, as at the end of the bootstrap.
+The lists say that a class is loaded or initialized there, not which of its methods run. So more is
+counted than the real launch runs. A list of the methods that run in the window would make it exact.
 
-A counted callback may have registered into any registry. From the first one on no walk of a
-registry is exact, the mods' own registries included, and each is counted
-(`StdHost::lose_registry_order`). A registry that a mod makes after the bootstrap is the exception:
-no callback can have added to it. Positive lookups of an entry that was seen stay answered. The
-report's `registration_order_unknown_from` has the number of rows before that point and the callback.
+**What is dropped.** The interpreter lists the callbacks it can read from the annotations before the
+JVM starts (`plan_selected_bootstrap_injectors`). One is dropped only when Mixin considered this Mixin
+for this target, by the name the refmap gives it, and does not apply it: the game has no such callback
+(`not_applied_callbacks`). A target Mixin never considered says that the annotations were misread, and
+the callback is counted. A config that cannot be listed because it was added after the selection
+counts once. A listed Mixin that no jar has is none: Mixin goes on without it. The selection is read
+again when `preLaunch` is over, and what is new is counted then.
 
-A callback at the end of `Bootstrap.bootStrap()` that the pass would have run is due as well, and
-`BootstrapTail` runs it. With a second mod in `Bootstrap` it stays counted and runs, as above.
+**What a count means for the rest.** The code may have written any file, registered anything and
+thrown. So:
 
-The report's `bootstrap_callbacks` has one row for each callback that applies or may: `ran`, `failed`
-and why it is `counted`, and the number `not_applied`. An embedded start and `ticks` keep the
-interpreter's pass.
+- The game folder is unknown from there on, at the latest from the end of `preLaunch`
+  (`bridge/bootstrap_hold.rs`).
+- No read of what a registry contains is exact any more, the mods' own registries included
+  (`StdHost::lose_registry_order`): not a walk, a size, a raw id, a tag or a random entry, and not
+  that an entry is absent. Each is counted. An entry that was seen is still found. A registry that a
+  mod makes after the bootstrap is the exception, since nothing of it can have been added there.
+  `registration_order_unknown_from` has the number of rows before that point and the member.
+- No later entrypoint's result is exact. `exact_returns` and `after_counted_bootstrap` say so
+  ([fabric.md](fabric.md)).
+
+A `preLaunch` entrypoint that uses the game initializes the class there, and what is merged into it
+runs then. From the first such entrypoint on, itself included, nothing is exact
+(`State::game_ran_in_pre_launch`). A use need not cross the bridge: an enum constant, `Class.forName`
+or a mod's subclass initializes a class silently, and JVMTI tells. A refused call, or a counted one
+that is not known to leave the game alone, is taken for a use. It may have been of a class outside
+the lists, so if nothing else is counted, what is merged into those counts then.
+
+So with one member counted, only `preLaunch` entrypoints can be exact, never one of `main`.
+
+The report's `bootstrap_callbacks.callbacks` has a row for each member, in the order the launch gets
+to the classes: `mod`, `target`, `mixin`, `handler` (the member), `kind`, `turn` and why it is
+`counted`. `ran` is always false.
 
 ### State graph Mixins that change no answer
 

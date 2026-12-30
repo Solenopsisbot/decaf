@@ -934,7 +934,7 @@ mod tests {
             .with_real_fabric_selection()
             .with_strict_unknown_host_calls();
         let marker = crate::callback_marker::test_token("bootstrap");
-        let mut made = |host: &mut StdHost, id: &str| {
+        let made = |host: &mut StdHost, id: &str| {
             let key = crate::host_ids::registry_key_of(id);
             host.register_simple_registry(&key, &marker).unwrap()
         };

@@ -138,6 +138,13 @@ mod tests {
 
         let mut counts = launch();
         assert_eq!(counts.game_ran_in_pre_launch(), None);
+        // Listing a class's members initializes nothing. The file hold still ends there.
+        for name in ["getDeclaredField", "getMethods", "getConstructor"] {
+            let list = member("java/lang/Class", name, "()V");
+            let _ = counts.backend.host().unknown_operand_call(&list);
+        }
+        assert_eq!(counts.game_ran_in_pre_launch(), None);
+        assert!(counts.backend.game_use().is_some());
         let get = member("net/minecraft/core/Registry", "get", "()V");
         let _ = counts.backend.host().unknown_operand_call(&get);
         assert!(
@@ -146,5 +153,12 @@ mod tests {
                 .unwrap()
                 .contains("Registry#get")
         );
+        // What runs code of the class does, or may.
+        for name in ["forName", "newInstance", "getEnumConstants", "getFieldsOf"] {
+            let mut runs = launch();
+            let call = member("java/lang/Class", name, "()V");
+            let _ = runs.backend.host().unknown_operand_call(&call);
+            assert!(runs.game_ran_in_pre_launch().is_some(), "{name}");
+        }
     }
 }

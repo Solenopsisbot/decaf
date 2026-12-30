@@ -320,6 +320,12 @@ public final class Service {
                 + decaf.rt.sandbox.AsyncFiles.digest(original));
     }
 
+    /** The class file in the mod that has {@code name} (internal), where a mod does: real Fabric's, never a shim's. */
+    static byte[] ofMod(String name) throws IOException {
+        URL mod = loader.findResource(name + ".class");
+        return mod == null ? null : bytes(mod);
+    }
+
     private static byte[] bytes(URL url) throws IOException {
         try (InputStream in = open(url)) {
             return in.readAllBytes();
