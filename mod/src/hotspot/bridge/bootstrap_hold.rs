@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 /// What Java saw that only the real launch does. Set where the bridge state may be borrowed and
 /// loader monitors are held, so it takes this lock alone.
-static SIGNS: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+static SIGNS: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
 
 /// The kinds of [`SIGNS`]. `RealLoads.java` has the same numbers.
 #[derive(Clone, Copy)]
@@ -72,9 +72,12 @@ enum Sign {
     Load = 0,
     /// Other code runs in the real launch: a use of the game for all this can tell.
     Differs = 1,
+    /// A mod reached the mod loader's fields. On Fabric that is how a mod puts its own
+    /// transformer in front of every class the loader defines from then on.
+    Reached = 2,
 }
 
-fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 2]> {
+fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 3]> {
     SIGNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -82,10 +85,18 @@ fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 2]> {
 pub(crate) fn real_launch_sign(kind: i32, what: String) {
     let kind = if kind == Sign::Load as i32 {
         Sign::Load
+    } else if kind == Sign::Reached as i32 {
+        Sign::Reached
     } else {
         Sign::Differs
     };
     signs()[kind as usize].get_or_insert(what);
+}
+
+/// The first reach of the mod loader's fields in this launch: entrypoints and callbacks run after
+/// it may have run on classes Fabric would have transformed otherwise.
+pub(crate) fn loader_reached() -> Option<String> {
+    signs()[Sign::Reached as usize].clone()
 }
 
 /// What the bootstrap pass left in the host, read right after it.
@@ -194,7 +205,7 @@ fn uses_no_game_code(key: &str) -> bool {
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
-        *signs() = [None, None];
+        *signs() = [None, None, None];
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
         let looked_at = host.unknown_host_call_count();
@@ -259,7 +270,7 @@ impl Backend {
 
     /// The first sign that game code may have run, if any (module docs).
     fn game_use(&mut self) -> Option<String> {
-        let [load, differs] = &*signs();
+        let [load, differs, _] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
         if let Some(sign) = differs.as_ref().or(load) {

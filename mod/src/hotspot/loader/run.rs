@@ -711,12 +711,16 @@ pub(crate) fn run<'vm>(
         let mut stage = None;
         let mut added = Vec::new();
         let mut next = 0;
+        // The first entrypoint, launch `main` and bootstrap tail during or before which a mod
+        // reached the loader's fields (`bridge/bootstrap_hold.rs`, `loader_reached`).
+        let mut reached = ReachedFrom::default();
         while booted && next < entrypoints.len() {
             let index = next;
             next += 1;
             let (kind, entry) = &entrypoints[index].clone();
             if fabric.is_some() && kind != "preLaunch" && launch_main.is_none() {
                 let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
+                reached.launch_main = bridge::bootstrap_hold::loader_reached().is_some();
                 if let Some(failure) = failure {
                     failures.push(failure);
                     break;
@@ -729,6 +733,7 @@ pub(crate) fn run<'vm>(
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let failure =
                     run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
+                reached.bootstrap_tail = bridge::bootstrap_hold::loader_reached().is_some();
                 failures.extend(failure);
             }
             if let Some(plan) = fabric.as_mut()
@@ -799,6 +804,9 @@ pub(crate) fn run<'vm>(
                 }
                 Err(e) => failures.push(format!("{kind} {}: {e}", entry.class)),
             }
+            if reached.entrypoint.is_none() && bridge::bootstrap_hold::loader_reached().is_some() {
+                reached.entrypoint = Some(index);
+            }
             if !returned[index] {
                 // What it left out is not known.
                 use_the_game("an entrypoint that failed")?;
@@ -817,9 +825,11 @@ pub(crate) fn run<'vm>(
         if booted && fabric.is_some() && launch_main.is_none() {
             // Only `preLaunch` entrypoints, or none.
             let failure = run_launch_main(env, &mut pre_launch, &mut launch_main)?;
+            reached.launch_main = bridge::bootstrap_hold::loader_reached().is_some();
             if failure.is_none() {
                 let failure =
                     run_bootstrap_tail(env, fabric.as_ref(), &mut pre_launch, &mut bootstrap_tail)?;
+                reached.bootstrap_tail = bridge::bootstrap_hold::loader_reached().is_some();
                 failures.extend(failure);
             }
             failures.extend(failure);
@@ -900,6 +910,9 @@ pub(crate) fn run<'vm>(
                 if !unfinished.is_empty() {
                     result["jar_left_unfinished_by"] = unfinished.into();
                 }
+            }
+            if reached.entrypoint.is_some_and(|from| index >= from) {
+                result["possibly_untransformed"] = true.into();
             }
             if added.contains(&index) {
                 // In no mod's metadata: a mod put it in the loader's storage.
@@ -1089,6 +1102,26 @@ pub(crate) fn run<'vm>(
                 .as_ref()
                 .map(fabric::BootstrapTail::report)
                 .into();
+            if let Some(by) = bridge::bootstrap_hold::loader_reached() {
+                // Whether the mod's transformer changes anything is not known: what ran from here
+                // on is not shown to be what Fabric runs.
+                report["fabric_loader_reached"] = json!({
+                    "by": by,
+                    "entrypoints_from": reached.entrypoint,
+                    "launch_main": reached.launch_main,
+                    "bootstrap_tail": reached.bootstrap_tail,
+                });
+                for (hooks, ran) in [
+                    ("launch_main", reached.launch_main),
+                    ("bootstrap_tail", reached.bootstrap_tail),
+                ] {
+                    for hook in report[hooks].as_array_mut().into_iter().flatten() {
+                        if ran {
+                            hook["possibly_untransformed"] = true.into();
+                        }
+                    }
+                }
+            }
             // M1: the decisions the host's own Mixin index follows (`Counted.decided`); null when
             // it has none and still reads the interpreter's plugin sessions. When no Mixin configs
             // ran (`report["mixin"]` is null) and `--mixin-selection` was requested, expose the
@@ -1175,6 +1208,14 @@ fn enter_pre_launch(env: &mut jni::JNIEnv, now: &mut bool, before: bool) -> Resu
 }
 
 /// [`fabric::LaunchMain`] in the state `preLaunch` entrypoints run in; `Some` when a hook failed.
+/// What ran during or after the first reach of the mod loader's fields.
+#[derive(Default)]
+struct ReachedFrom {
+    entrypoint: Option<usize>,
+    launch_main: bool,
+    bootstrap_tail: bool,
+}
+
 fn run_launch_main(
     env: &mut jni::JNIEnv,
     pre_launch: &mut bool,

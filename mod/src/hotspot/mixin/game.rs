@@ -404,7 +404,7 @@ fn jar_policy(env: &mut JNIEnv) -> Option<[u8; 6]> {
 fn has_loader(env: &mut JNIEnv) -> bool {
     let present = env.with_local_frame(4, |env| {
         let loader = env
-            .get_static_field(SERVICE, "loader", "Ljava/net/URLClassLoader;")?
+            .get_static_field(SERVICE, "loader", "Ljava/lang/ClassLoader;")?
             .l()?;
         Ok::<_, jni::errors::Error>(!loader.is_null())
     });
@@ -1620,6 +1620,7 @@ fn class_bytes(env: &mut JNIEnv, name: &str) -> Result<Option<Vec<u8>>, String> 
     if name.starts_with("decaf/")
         || name.ends_with("/MixinServiceKnot")
         || name.ends_with("/MixinLogger")
+        || name.ends_with("/KnotClassLoader")
     {
         return Ok(None);
     }
@@ -1643,7 +1644,7 @@ pub(crate) fn launch_class_sha256(env: &mut JNIEnv, name: &str) -> Option<String
 pub(crate) fn launch_static_boolean(env: &mut JNIEnv, class: &str, field: &str) -> Option<bool> {
     let read = env.with_local_frame(8, |env| -> jni::errors::Result<Option<bool>> {
         let loader = env
-            .get_static_field(SERVICE, "loader", "Ljava/net/URLClassLoader;")?
+            .get_static_field(SERVICE, "loader", "Ljava/lang/ClassLoader;")?
             .l()?;
         if loader.is_null() {
             return Ok(None);
@@ -1670,7 +1671,7 @@ pub(crate) fn launch_static_boolean(env: &mut JNIEnv, class: &str, field: &str) 
 fn loader_resource(env: &mut JNIEnv, path: &str, parent: bool) -> Result<Option<Vec<u8>>, String> {
     let read = env.with_local_frame(8, |env| -> jni::errors::Result<Option<Vec<u8>>> {
         let loader = env
-            .get_static_field(SERVICE, "loader", "Ljava/net/URLClassLoader;")?
+            .get_static_field(SERVICE, "loader", "Ljava/lang/ClassLoader;")?
             .l()?;
         if loader.is_null() {
             return Ok(None);
