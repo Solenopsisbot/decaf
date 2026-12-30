@@ -146,7 +146,8 @@ fn valid_set<'l>(env: &mut JNIEnv<'l>) -> Result<Option<JObject<'l>>, Fail> {
         Counted,
     }
     let read = retrying(env, |state, env| {
-        if !state.beacon_effects_known(env) {
+        const FIELD: (&str, &str, &str) = (OWNER, "VALID_EFFECTS", "Ljava/util/Set;");
+        if !state.beacon_effects_known(env) || !state.backend.answers_for(&[FIELD]) {
             // The placeholder refuses the change the game would have made.
             state.backend.beacon_effects_unseen = true;
             return Ok(Read::Counted);

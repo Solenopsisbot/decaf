@@ -165,7 +165,9 @@ fn measure_item(env: &mut JNIEnv<'_>, id: &str, value: &Value) -> Result<(), Str
         let global = env.new_global_ref(&object)?;
         env.delete_local_ref(object)?;
         // As at every answer path: a selected game Mixin may sit in one of these.
-        state.backend.note_hooked_members(&MEMBERS);
+        if !state.backend.answers_for(&MEMBERS) {
+            return Err(Fail::Refuse("a selected Mixin may change it".into()));
+        }
         Ok((global, routes))
     })
     .map_err(|fail| match fail {

@@ -21,6 +21,7 @@ pub(super) extern "system" fn block_drops<'l>(
             let drops = if state.pinned_fabric_surface()
                 && state.routes.uses_facts(&state.facts)
                 && state.is_instance_of(env, &builder, PROPERTIES)?
+                && state.backend.answers_for(&[(PROPERTIES, "drops", DROPS)])
             {
                 let builder = state.decode_value(env, &builder, &format!("L{PROPERTIES};"))?;
                 state.backend.host().block_drops(&builder)

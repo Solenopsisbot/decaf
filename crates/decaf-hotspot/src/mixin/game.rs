@@ -38,8 +38,8 @@
 //! A failure to read or install leaves the host `Pending`, so the gated answers stay counted:
 //! the launch does not fail over it.
 use horizon_native_java::{
-    ArrayAccessor, ClassFile, GameMixins, GraphEvidence, GraphPins, MixinConfig, NameScan,
-    PackScan, PluginConfigs, PluginEdit, SchemaScan, SelectedRow, Selection, Supplied,
+    ArrayAccessor, ClassFile, FieldScan, GameMixins, GraphEvidence, GraphPins, MixinConfig,
+    NameScan, PackScan, PluginConfigs, PluginEdit, SchemaScan, SelectedRow, Selection, Supplied,
 };
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JValue};
@@ -126,7 +126,7 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
         evidence.versioned = versioned;
         evidence.refmaps = refmaps;
         // A Java error leaves the selection unread, a loader without the list leaves it unknown.
-        let opened = super::optional_strings(env, "mutableFields")?;
+        evidence.opened = super::optional_strings(env, "mutableFields")?;
         let classes = Classes::new(env);
         let lookup = |name: &str| classes.get(name);
         let (mut selection, _) = build_or_load(
@@ -147,7 +147,7 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
             paths,
             cache.as_deref(),
         )?;
-        selection.open_fields(opened);
+        selection.open_fields(evidence.opened.take());
         Ok(selection)
     })();
     let result = selection.and_then(|selection| {
@@ -588,6 +588,7 @@ fn build_or_load<'a>(
     selection.resolve_graph_classes(lookup, &resolve);
     selection.resolve_versioned_types(&evidence.versioned, &resolve);
     report_plugins(&edits);
+    selection.store_fields(stored_fields(evidence.opened.as_deref(), paths));
     // An unresolved selected class is safe to count for this launch, but a
     // later working loader must have another chance to supply its evidence.
     let resolved = cache_state.is_some()
@@ -620,6 +621,25 @@ fn build_or_load<'a>(
         );
     }
     Ok((selection, false))
+}
+
+/// Which game fields some class of the launch's jars may store, of those its class tweakers open
+/// and those that never were final, or `None` when that is not known.
+fn stored_fields(opened: Option<&[String]>, paths: &[String]) -> Option<BTreeSet<String>> {
+    let mut fields: Vec<String> = horizon_native_java::storable_fields().collect();
+    fields.extend_from_slice(opened?);
+    let start = || FieldScan::new(&fields);
+    let stored =
+        each_pack_class(paths, start, FieldScan::add, FieldScan::merge).and_then(FieldScan::finish);
+    match &stored {
+        Ok(stored) => eprintln!(
+            "decaf: game mixin gate: a class may store {} of {} game fields that are not final",
+            stored.len(),
+            fields.len(),
+        ),
+        Err(why) => eprintln!("decaf: game mixin gate: any game field may be stored: {why}"),
+    }
+    stored.ok()
 }
 
 fn hex_digest(digest: &[u8; 32]) -> String {
@@ -736,7 +756,7 @@ fn compute_cache_key(
     let jar_digests = hash_paths(digests_dir, paths)?;
 
     let mut h = Sha256::new();
-    hash_field(&mut h, b"decaf-game-mixin-cache-v16");
+    hash_field(&mut h, b"decaf-game-mixin-cache-v17");
     hash_field(&mut h, &exe_digest);
     hash_field(&mut h, &policy);
     hash_field(&mut h, &evidence.digest);
@@ -754,6 +774,15 @@ fn compute_cache_key(
         hash_field(&mut h, mixin.as_bytes());
     }
     hash_field(&mut h, &(evidence.refmaps.len() as u64).to_be_bytes());
+    match &evidence.opened {
+        None => hash_field(&mut h, &[0]),
+        Some(fields) => {
+            hash_field(&mut h, &(fields.len() as u64 + 1).to_be_bytes());
+            for field in fields {
+                hash_field(&mut h, field.as_bytes());
+            }
+        }
+    }
     for (config, digest) in &evidence.refmaps {
         hash_field(&mut h, config.as_bytes());
         hash_field(&mut h, digest);
@@ -1470,6 +1499,8 @@ struct LaunchEvidence {
     incomplete: BTreeSet<String>,
     /// Real Mixin's ordered, effective ownership and mapping decisions.
     prepared: Vec<Option<MixinConfig>>,
+    /// The fields the launch's class tweakers make `mutable`, if the loader said.
+    opened: Option<Vec<String>>,
     /// What Mixin read as each prepared config's refmap ([`refmaps`]).
     refmaps: BTreeMap<String, [u8; 32]>,
     configs: Vec<Option<MixinConfig>>,
@@ -1513,6 +1544,7 @@ impl LaunchEvidence {
         Self {
             prepared,
             refmaps: Default::default(),
+            opened: None,
             configs,
             certain,
             versioned: Default::default(),
@@ -1782,6 +1814,7 @@ mod tests {
         let evidence = super::LaunchEvidence {
             prepared: configs.iter().cloned().map(Some).collect(),
             refmaps: Default::default(),
+            opened: None,
             configs: configs.iter().cloned().map(Some).collect(),
             versioned: Default::default(),
             incomplete: Default::default(),

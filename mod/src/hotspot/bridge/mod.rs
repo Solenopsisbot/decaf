@@ -49,6 +49,7 @@ mod item_values;
 mod lanes;
 pub mod launch_notes;
 mod live_translations;
+mod member_gate;
 pub(crate) mod mining_speed;
 mod mob_categories;
 mod own_tag_ints;
@@ -102,6 +103,7 @@ use chat_values::{STYLE, TEXT_COLOR, is_chat_handle};
 use command_source::COMMAND_SOURCE;
 use file_to_id::FILE_TO_ID;
 use item_values::TOOL_MATERIAL;
+use member_gate::Entry;
 
 const BEES_COMPONENT: &str = "net/minecraft/world/item/component/Bees";
 
@@ -1815,6 +1817,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     KEY_CALL_MISSED.store(false, Ordering::Release);
     worker_answers::install(&state);
     registration_effects::FAST_ROUTE_NOTES_DUE.store(true, Ordering::Release);
+    member_gate::forget_fast_routes();
     SESSION_POISONED.store(state.poisoned.is_some(), Ordering::Release);
     let session_id = state.session_id;
     let ledger = Arc::clone(&state.ledger);
@@ -5063,7 +5066,8 @@ impl State {
         };
         let id = self.routes.link(route).map_err(Fail::Refuse)?;
         let route = Arc::clone(self.route(id)?);
-        let v = self.backend.dispatch(&route, None, &[], &[])?;
+        // Which constant a Java enum object is, and not what a member answers: no gate.
+        let v = self.backend.static_field(&route.member)?;
         self.enum_values
             .insert((owner.to_owned(), name.to_owned()), v.clone());
         Ok(v)
@@ -8448,7 +8452,10 @@ impl State {
         args: Option<&JObjectArray>,
     ) -> Result<Produced<'l>, Fail> {
         // Binds models, checks the route's kind and notes it (w1220 P5 re-check, R-P1-2).
-        let route = self.enter_boxed_route(id, kind)?;
+        let route = match self.enter_boxed_route(id, kind)? {
+            Entry::Answer(route) => route,
+            Entry::Count(route) => return self.count_boxed(env, &route, recv, args),
+        };
         if self.backend.brush_register_open && self.registers_other_item(env, args)? {
             self.backend.brush_register_open = false;
         }
@@ -8563,6 +8570,10 @@ impl State {
             }
             _ => None,
         };
+        // An inherited method of the JDK's is the receiver's own class's.
+        if !self.backend.admits(&route, receiver.as_ref()) {
+            return self.count_boxed(env, &route, recv, args);
+        }
         if let Some(answer) = self.live_translation(env, &route, receiver.as_ref())? {
             return Ok(answer);
         }
@@ -9806,6 +9817,10 @@ impl Backend {
         {
             return Err(Fail::Refuse("closed server level argument".into()));
         }
+        // The one place that counts a member no model may answer (`member_gate.rs`).
+        if !self.admits(route, receiver) {
+            return self.count_unadmitted(route, receiver, args);
+        }
         let r = &route.member;
         if r.owner != FILE_TO_ID
             && matches!(r.name.as_str(), "prefix" | "extension")
@@ -10084,37 +10099,7 @@ impl Backend {
                 r.descriptor.as_str(),
                 "(Ljava/lang/Object;)Z" | "(Lnet/fabricmc/loader/api/Version;)Z"
             );
-        // Never expose a counted primitive as a real property, component
-        // or entity setting on either transport.
-        let guarded_receiver = matches!(receiver, Some(Value::Host(h))
-            if matches!(h.kind(), HostKind::BlockStateProperty | HostKind::MapColor | HostKind::SoundType
-                | HostKind::CauldronLevels
-                | HostKind::ColorCollection
-                | HostKind::GameRuleCategory
-                | HostKind::FileToIdConverter
-                | HostKind::DataComponentPatch
-                | HostKind::FabricBooleanRuleBuilder
-                | HostKind::FabricSingleVersionPredicate
-                | HostKind::Component)
-                || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
-                || h.is_vanilla_entity_type()
-                || h.is_entity_constant()
-                || self.host().is_built_entity_type(h)
-                || h.is_parsed_fabric_version()
-                || transfer::static_root(h)
-                || h.is_vanilla_sound_holder()
-                || h.is_vanilla_poi_holder()
-                || h.is_vanilla_poi_type()
-                || self.host().verified_rule_handle(h)
-                || self.host().is_tool_material_constant(h)
-                || self.host().owns_select_property_type(h)
-                || (h.kind() == HostKind::Registry && r.name == "containsKey"
-                    && self.host().is_simple_registry(&Value::Host(h.clone())))
-                || (h.kind() == HostKind::JarObject
-                    && h.class() == Some(COMPONENT_TYPE)
-                    && r.owner == COMPONENT_TYPE
-                    && matches!(r.name.as_str(), "isTransient" | "ignoreSwapAnimation")
-                    && r.descriptor == "()Z"));
+        let guarded_receiver = self.guards_primitives(r, receiver);
         let before = (route.reference_result()
             || predicate_test
             || guarded_receiver
@@ -10261,6 +10246,40 @@ impl Backend {
             door.refuse_placeholder_arguments(args)?;
         }
         result
+    }
+
+    /// Never expose a counted primitive of these as a real property, component or entity setting,
+    /// on either transport.
+    fn guards_primitives(&mut self, r: &MethodRef, receiver: Option<&Value>) -> bool {
+        matches!(receiver, Some(Value::Host(h))
+            if matches!(h.kind(), HostKind::BlockStateProperty | HostKind::MapColor | HostKind::SoundType
+                | HostKind::CauldronLevels
+                | HostKind::ColorCollection
+                | HostKind::GameRuleCategory
+                | HostKind::FileToIdConverter
+                | HostKind::DataComponentPatch
+                | HostKind::FabricBooleanRuleBuilder
+                | HostKind::FabricSingleVersionPredicate
+                | HostKind::Component)
+                || h.class() == Some("net/fabricmc/fabric/api/attachment/v1/AttachmentType")
+                || h.is_vanilla_entity_type()
+                || h.is_entity_constant()
+                || self.host().is_built_entity_type(h)
+                || h.is_parsed_fabric_version()
+                || transfer::static_root(h)
+                || h.is_vanilla_sound_holder()
+                || h.is_vanilla_poi_holder()
+                || h.is_vanilla_poi_type()
+                || self.host().verified_rule_handle(h)
+                || self.host().is_tool_material_constant(h)
+                || self.host().owns_select_property_type(h)
+                || (h.kind() == HostKind::Registry && r.name == "containsKey"
+                    && self.host().is_simple_registry(&Value::Host(h.clone())))
+                || (h.kind() == HostKind::JarObject
+                    && h.class() == Some(COMPONENT_TYPE)
+                    && r.owner == COMPONENT_TYPE
+                    && matches!(r.name.as_str(), "isTransient" | "ignoreSwapAnimation")
+                    && r.descriptor == "()Z"))
     }
 
     fn static_field(&mut self, r: &MethodRef) -> Result<Value, Fail> {
@@ -14117,12 +14136,15 @@ extern "system" fn call<'l>(
         // w1220 P5 re-check (R-P1-2): a fast path is an answer path too. If the note cannot
         // borrow the state, the call takes its route and meets what any other native meets.
         let due = registration_effects::FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire);
+        // It passes the gate of every game member too (`member_gate.rs`), or its route counts it.
         let fast = fast_route(id).filter(|_| {
-            !due || access(|s| {
-                s.note_fast_route_entry(id);
-                Ok(())
+            access(|s| {
+                if due {
+                    s.note_fast_route_entry(id);
+                }
+                Ok(s.admits_fast_route(id))
             })
-            .is_ok()
+            .unwrap_or_else(|_| !due && member_gate::last_admitted(id))
         });
         if fast.is_some() {
             live_translations::note_fast_call();
@@ -14906,10 +14928,14 @@ extern "system" fn pack_component<'l>(
             let Some((major, sub)) = s.backend.host().world_pack_format(&version, &pack) else {
                 return Ok(-1);
             };
+            if !s
+                .backend
+                .answers_for(registration_effects::PACK_COMPONENT_MEMBERS)
+            {
+                return Ok(-1);
+            }
             // Both packVersion and its component accessor were modelled.
             s.backend.host_calls += 2;
-            s.backend
-                .note_hooked_members(registration_effects::PACK_COMPONENT_MEMBERS);
             Ok(if minor != 0 { sub } else { major })
         },
     )
@@ -14925,8 +14951,18 @@ extern "system" fn note_enum_read<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>) {
         |s, _| {
             s.ensure_models_bound()?;
             s.backend.host_calls += 1;
-            s.backend
-                .note_hooked_members(registration_effects::ENUM_READ_MEMBERS);
+            if !s
+                .backend
+                .answers_for(registration_effects::ENUM_READ_MEMBERS)
+            {
+                // Java has the value already. It stays counted, as a read the bridge refused.
+                let (owner, name, descriptor) = registration_effects::ENUM_READ_MEMBERS[0];
+                s.backend.record_counted_member(&MethodRef {
+                    owner: owner.into(),
+                    name: name.into(),
+                    descriptor: descriptor.into(),
+                })?;
+            }
             Ok(())
         },
     )
@@ -15447,7 +15483,12 @@ extern "system" fn alias(
                     ..route.member.clone()
                 },
             };
+            let declaration_member = route.member.clone();
+            let member = spec.member.clone();
             let id = s.routes.link(spec).map_err(Fail::Refuse)?;
+            // The gate asks about the member that answers, not the name the call has for it.
+            let host = s.backend.host();
+            host.name_inherited_member(member, &declaration_member);
             // An alias of a fast route is answered as its declaration is.
             if let Some(fast) = fast_route(declaration) {
                 let mut routes = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
@@ -15586,6 +15627,10 @@ extern "system" fn set_component_codec(
                 return Ok(0);
             }
             s.ensure_models_bound()?;
+            // Either counts on its own when it runs.
+            if !s.backend.admits(&field, None) || !s.backend.admits(&setter, Some(&receiver)) {
+                return Ok(0);
+            }
             let codec = if source == CONTAINER_CONTENTS {
                 // A Mixin that may change the field leaves the original pair, which counts it.
                 if !s.selected_mixins_leave(owner, name, descriptor, &[]) {

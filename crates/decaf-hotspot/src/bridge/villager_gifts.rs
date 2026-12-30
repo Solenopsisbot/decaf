@@ -127,7 +127,8 @@ fn gifts<'l>(env: &mut JNIEnv<'l>) -> Result<Option<JObject<'l>>, Fail> {
         Counted,
     }
     let read = retrying(env, |state, env| {
-        if !state.villager_gifts_known(env) {
+        const GIFTS: (&str, &str, &str) = (OWNER, FIELD, "Ljava/util/Map;");
+        if !state.villager_gifts_known(env) || !state.backend.answers_for(&[GIFTS]) {
             return Ok(Read::Counted);
         }
         let Some(held) = state.villager_gifts.clone() else {

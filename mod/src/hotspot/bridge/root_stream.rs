@@ -313,8 +313,12 @@ pub(super) extern "system" fn vanilla_item_key<'l>(
             let Some(key) = s.backend.host().vanilla_item_codec_key(&registry, &item) else {
                 return Ok(std::ptr::null_mut());
             };
-            s.backend
-                .note_hooked_members(super::registration_effects::VANILLA_ITEM_KEY_MEMBERS);
+            if !s
+                .backend
+                .answers_for(super::registration_effects::VANILLA_ITEM_KEY_MEMBERS)
+            {
+                return Ok(std::ptr::null_mut());
+            }
             Ok(
                 s.encode_value(env, key, "Lnet/minecraft/resources/Identifier;")?
                     .into_raw(),
@@ -351,8 +355,12 @@ pub(super) extern "system" fn vanilla_item<'l>(
             let Some(item) = s.backend.host().vanilla_item_codec_value(&registry, &id) else {
                 return Ok(std::ptr::null_mut());
             };
-            s.backend
-                .note_hooked_members(super::registration_effects::VANILLA_ITEM_READ_MEMBERS);
+            if !s
+                .backend
+                .answers_for(super::registration_effects::VANILLA_ITEM_READ_MEMBERS)
+            {
+                return Ok(std::ptr::null_mut());
+            }
             Ok(
                 s.encode_value(env, item, "Lnet/minecraft/world/item/Item;")?
                     .into_raw(),
@@ -384,8 +392,12 @@ pub(super) extern "system" fn ingredient_keys<'l>(
             let Some(keys) = s.backend.host().vanilla_ingredient_codec_keys(&ingredient) else {
                 return Ok(std::ptr::null_mut());
             };
-            s.backend
-                .note_hooked_members(super::registration_effects::VANILLA_ITEM_KEY_MEMBERS);
+            if !s
+                .backend
+                .answers_for(super::registration_effects::VANILLA_ITEM_KEY_MEMBERS)
+            {
+                return Ok(std::ptr::null_mut());
+            }
             let out =
                 env.new_object_array(keys.len() as i32, "java/lang/Object", JObject::null())?;
             for (i, key) in keys.into_iter().enumerate() {
@@ -428,8 +440,12 @@ pub(super) extern "system" fn ingredient_of_keys<'l>(
             let Some(ingredient) = s.backend.host().vanilla_ingredient_codec_value(&ids) else {
                 return Ok(std::ptr::null_mut());
             };
-            s.backend
-                .note_hooked_members(super::registration_effects::VANILLA_ITEM_READ_MEMBERS);
+            if !s
+                .backend
+                .answers_for(super::registration_effects::VANILLA_ITEM_READ_MEMBERS)
+            {
+                return Ok(std::ptr::null_mut());
+            }
             Ok(s.encode_value(
                 env,
                 ingredient,

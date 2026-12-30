@@ -157,6 +157,11 @@ impl State {
             || !self.entity_types_open()
             || !self.pinned_fabric_surface()
             || !self.is_instance_of(env, key, IDENTIFIER)?
+            || !self.backend.answers_for(&[
+                (MAPPED_REGISTRY, "keySet", "()Ljava/util/Set;"),
+                (IDENTIFIER, "hashCode", "()I"),
+                (IDENTIFIER, "equals", "(Ljava/lang/Object;)Z"),
+            ])
         {
             return Ok(false);
         }

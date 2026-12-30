@@ -118,6 +118,7 @@ impl State {
         };
         let admitted = route.kind == RouteKind::Virtual
             && is_source(&source)
+            && self.backend.admits(&route, Some(&source))
             && self.command_clean()
             && self
                 .backend

@@ -124,6 +124,11 @@ pub(super) extern "system" fn get<'l>(
             if out.is_null()
                 || env.get_array_length(&out)? != 1
                 || s.potion_receiver(env, &item)? != Some(true)
+                || !s.backend.answers_for(&[(
+                    "net/minecraft/world/item/Item",
+                    "craftingRemainingItem",
+                    TEMPLATE,
+                )])
             {
                 return Ok(0);
             }

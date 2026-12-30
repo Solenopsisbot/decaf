@@ -546,14 +546,16 @@ impl State {
             }
             Ask::Look => {
                 // The route names `BlockPlaceContext`, and Carpet's handler sits in its parent.
-                self.backend.note_hooked_members(&[(
+                let admitted = self.backend.answers_for(&[(
                     USE_CONTEXT,
                     route.member.name.as_str(),
                     route.member.descriptor.as_str(),
                 )]);
-                self.placement
-                    .as_ref()
-                    .is_some_and(|p| p.proofs.carpet_idle)
+                admitted
+                    && self
+                        .placement
+                        .as_ref()
+                        .is_some_and(|p| p.proofs.carpet_idle)
                     && self.placement_keeps(&[PLACE_CONTEXT, USE_CONTEXT, DIRECTION], None)
             }
             Ask::Step(..) => self.placement_keeps(&[BLOCK_POS, VEC3I, DIRECTION], None),

@@ -111,6 +111,13 @@ impl State {
             return Ok(None);
         }
         self.ensure_models_bound()?;
+        if !self.backend.answers_for(&[(
+            "net/minecraft/world/level/block/DispenserBlock",
+            "DISPENSER_REGISTRY",
+            "Ljava/util/Map;",
+        )]) {
+            return Ok(None);
+        }
         let key = self.decode_value(env, key, ITEM_DESC)?;
         let java = self
             .handles

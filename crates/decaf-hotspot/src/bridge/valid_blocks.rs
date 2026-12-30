@@ -219,6 +219,13 @@ impl State {
                 return Ok(Read::Counted);
             }
         }
+        if !self.backend.answers_for(&[(
+            "net/minecraft/world/level/block/entity/BlockEntityType",
+            "validBlocks",
+            "Ljava/util/Set;",
+        )]) {
+            return Ok(Read::Counted);
+        }
         let Some(held) = self.beehive_valid_blocks.clone() else {
             return Ok(Read::First);
         };

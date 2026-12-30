@@ -167,16 +167,19 @@ impl State {
                 Self::lookup_declined(why);
                 return Ok(None);
             }
-            self.backend.host_calls += 1;
             // The bodies this answer stands for; the factory's own note is made at the entry.
-            self.backend.note_hooked_members(&[
+            if !self.backend.answers_for(&[
                 (
                     REGISTRY,
                     "createRegistrationLookup",
                     "()Lnet/minecraft/core/HolderGetter;",
                 ),
                 (REGISTRY, "validateWrite", "()V"),
-            ]);
+            ]) {
+                Self::lookup_declined("a selected Mixin");
+                return Ok(None);
+            }
+            self.backend.host_calls += 1;
             return Ok(Some(Produced::RegistrationLookup(Call { registry })));
         }
         let Some(receiver) = receiver.filter(|receiver| java_allocated(receiver)) else {

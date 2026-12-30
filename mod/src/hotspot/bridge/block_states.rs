@@ -411,13 +411,14 @@ impl State {
         let Some((receiver, ctor, hooks)) = self.backend.default_writes_open.take() else {
             return Ok(());
         };
-        if self.backend.host().constructor_default_kept(&receiver) {
-            // The handler still ran in the game: the file epoch hears of it as before.
-            self.backend.note_hooked_members(&[(
+        // The handler still ran in the game: the file epoch hears of it as before.
+        if self.backend.host().constructor_default_kept(&receiver)
+            && self.backend.answers_for(&[(
                 BLOCK,
                 "registerDefaultState",
                 "(Lnet/minecraft/world/level/block/state/BlockState;)V",
-            )]);
+            )])
+        {
             return Ok(());
         }
         self.backend

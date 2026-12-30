@@ -27,6 +27,7 @@
 //! too: [`Backend::note_game_mixin_hooked_answer`] after a dispatch, and, since the re-check
 //! (R-P1-2), [`Backend::note_hooked_route_entry`] where every boxed, scalar and fast call enters.
 
+use super::member_gate::Entry;
 use super::{
     Backend, Fail, JNIEnv, JObject, JObjectArray, JString, Route, RouteKind, State, Value,
     string_value,
@@ -299,7 +300,7 @@ impl State {
         &mut self,
         id: i32,
         kind: Option<RouteKind>,
-    ) -> Result<Arc<Route>, Fail> {
+    ) -> Result<Entry, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
         self.translations.enter(&route.member);
@@ -327,13 +328,28 @@ impl State {
             self.backend.poi_map_exposed = false;
             self.backend.poi_register_open = true;
         }
-        Ok(route)
+        Ok(self.entry(route))
+    }
+
+    /// The entry of every scalar lane call (`lanes.rs`'s `$scalar`), like the other two. `false`:
+    /// the call is counted.
+    pub(super) fn enter_scalar_lane(&mut self, id: i32) -> Result<bool, Fail> {
+        // A route linked since the model session was built binds now, before the
+        // route is read.
+        self.ensure_models_bound()?;
+        self.translations.close();
+        let Some(route) = self.routes.get(id) else {
+            return Ok(true);
+        };
+        // w1220 P5 re-check (R-P1-2): before any answer path.
+        self.backend.note_hooked_route_entry(route);
+        Ok(self.backend.admits(route, None))
     }
 
     /// The entry of every object-lane call (`lanes.rs`'s `$object`): the models are bound, the
     /// route has a reference result, and the hooked-answer note runs before any answer path.
     /// [`Self::enter_boxed_route`]'s twin, for the same reason.
-    pub(super) fn enter_object_lane(&mut self, id: i32) -> Result<Arc<Route>, Fail> {
+    pub(super) fn enter_object_lane(&mut self, id: i32) -> Result<Entry, Fail> {
         self.ensure_models_bound()?;
         let route = Arc::clone(self.route(id)?);
         self.translations.close();
@@ -346,7 +362,7 @@ impl State {
         if super::entity_data::needs_boxed_route(&route.member) {
             return self.count_entity_call(&route.member);
         }
-        Ok(route)
+        Ok(self.entry(route))
     }
 }
 

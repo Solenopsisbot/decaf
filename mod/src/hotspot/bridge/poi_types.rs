@@ -963,8 +963,12 @@ impl State {
         {
             return Ok(Recorded::Unknown);
         }
-        self.backend
-            .note_hooked_members(&[(POI_TYPES, REGISTER, REGISTER_DESC)]);
+        if !self
+            .backend
+            .answers_for(&[(POI_TYPES, REGISTER, REGISTER_DESC)])
+        {
+            return Ok(Recorded::Unknown);
+        }
         self.backend.host_calls += 1;
         if !writes.is_empty() {
             self.backend.host().note_poi_states_undelivered();

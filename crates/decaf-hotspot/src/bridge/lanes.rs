@@ -2,6 +2,7 @@
 //! descriptor. No descriptor parsing, JNI object reads or heap argument
 //! buffers are needed for a warm primitive/handle call.
 
+use super::member_gate::Entry;
 use super::{
     Backend, Fail, Produced, State, native_call, native_object, null_receiver, object_for_id,
 };
@@ -48,7 +49,7 @@ fn bits(ty: u8, result: Value) -> Result<jlong, Fail> {
     })
 }
 
-fn dispatch<const N: usize>(
+pub(super) fn dispatch<const N: usize>(
     backend: &mut Backend,
     handles: &super::handles::Handles,
     route: &Route,
@@ -91,16 +92,21 @@ pub(super) fn invoke<const N: usize>(
     recv: jlong,
     args: [jlong; N],
 ) -> Result<jlong, Fail> {
-    // A route linked since the model session was built binds now, before the
-    // route is read.
-    state.ensure_models_bound()?;
-    state.translations.close();
-    // w1220 P5 re-check (R-P1-2): before any answer path.
+    let admitted = state.enter_scalar_lane(id)?;
     if let Some(route) = state.routes.get(id) {
-        state.backend.note_hooked_route_entry(route);
         if super::entity_data::needs_boxed_route(&route.member) {
             let route = Arc::clone(route);
             return state.count_entity_call(&route.member);
+        }
+        if !admitted {
+            if route.reference_result() {
+                return Err(Fail::Refuse(
+                    "reference route through scalar result entry point".into(),
+                ));
+            }
+            let route = Arc::clone(route);
+            let answer = state.count_lane(&route, recv, args)?;
+            return bits(route.result_code, answer);
         }
     }
     if let Some(route) = state.routes.get(id)
@@ -203,8 +209,14 @@ macro_rules! lane {
         extern "system" fn $object(mut env: JNIEnv, _class: JClass, id: jint, recv: jlong, $($arg: jlong),*) -> jobject {
             native_object(&mut env, |s| s.member_text(id), |s, env| {
                 // Binds models, checks the route and notes it (w1220 P5 re-check, R-P1-2).
-                let route = s.enter_object_lane(id)?;
                 let args = [$($arg),*];
+                let route = match s.enter_object_lane(id)? {
+                    Entry::Answer(route) => route,
+                    Entry::Count(route) => {
+                        let answer = s.count_lane(&route, recv, args)?;
+                        return Ok(Produced::Value(answer, Arc::clone(&route.result)));
+                    }
+                };
                 if route.member.owner == super::FILE_TO_ID {
                     s.check_converter_route(id)?;
                     if route.member.name == "json" {
