@@ -219,6 +219,9 @@ impl ModLanguage {
                     crate::default_language::LANGUAGE,
                     "net/minecraft/server/packs/PackType",
                     "net/minecraft/network/chat/Component",
+                    "net/minecraft/network/chat/MutableComponent",
+                    "net/minecraft/network/chat/FormattedText",
+                    "net/minecraft/network/chat/ComponentContents",
                     CONTENTS,
                 ])
                 .chain(&crate::default_language::READERS)
@@ -1077,5 +1080,49 @@ mod tests {
         let mut withdrawn = launch().host();
         withdrawn.withdraw_server_mod_language();
         assert_eq!(printed(&mut withdrawn, &key(KEY)).1, 1);
+    }
+
+    #[test]
+    fn b10_gson_helper_shadow_or_mixin_closes_server_language() {
+        const GSON_HELPER: &str = "net/minecraft/util/GsonHelper";
+        let Some(compiled) = compiled() else {
+            return;
+        };
+        let Some(extra) = javac(
+            "server-language-b10",
+            &[
+                (
+                    "net/minecraft/util/GsonHelper.java",
+                    "package net.minecraft.util; public class GsonHelper {}",
+                ),
+                (
+                    "demo/GsonHelperMixin.java",
+                    "package demo; import org.spongepowered.asm.mixin.*; \
+                     import org.spongepowered.asm.mixin.injection.*; \
+                     import org.spongepowered.asm.mixin.injection.callback.*; \
+                     @Mixin(targets = \"net.minecraft.util.GsonHelper\") public class GsonHelperMixin { \
+                       @Inject(method = \"convertToString\", at = @At(\"HEAD\")) private static void h(CallbackInfo ci) {} }",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        // Negative twin: without GsonHelper shadow or Mixin, server language answers cleanly.
+        assert!(answered(&Launch::new(&compiled)));
+        // Offending 1: mod jar shadowing net/minecraft/util/GsonHelper must be rejected.
+        let shadowed = jar(&[("net/minecraft/util/GsonHelper.class", &extra[GSON_HELPER])]);
+        assert!(
+            ModLanguage::known(&[shadowed], &[])
+                .unwrap_err()
+                .contains(GSON_HELPER)
+        );
+        // Offending 2: Mixin targeting net/minecraft/util/GsonHelper must close mod_language_exact.
+        let mut with_mixin = Launch::new(&compiled);
+        with_mixin.compiled.insert(
+            "demo/GsonHelperMixin".into(),
+            extra["demo/GsonHelperMixin"].clone(),
+        );
+        with_mixin = with_mixin.with("demo/GsonHelperMixin", GSON_HELPER);
+        assert!(!answered(&with_mixin));
     }
 }
