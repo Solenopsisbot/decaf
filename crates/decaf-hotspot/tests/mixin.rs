@@ -6231,7 +6231,8 @@ public class Main {
                     "fabric-api.datagen",
                     "fabric-api.datagen.output-dir",
                     "fabric.client.gametest.testModResourcesPath",
-                    "fabric.client.gametest.disableJoinAsyncStackTraces"
+                    "fabric.client.gametest.disableJoinAsyncStackTraces",
+                    "max.bg.threads"
                 ])
             );
             assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
@@ -6275,6 +6276,87 @@ public class Main {
         output.contains("requires fabric-api.datagen to be absent"),
         "{output}"
     );
+}
+
+/// A config plugin that sizes the game's worker pool: it reads `max.bg.threads`, which a play
+/// client launches without, then writes it. The play client answers both, so selection counts
+/// nothing and the files are still known. The other client profile does not specify the key, and
+/// a write of a key the launch specifies is still refused.
+#[test]
+fn play_client_worker_pool_size_is_read_and_written() {
+    let work = work("play-threads");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    let opts = format!("-Ddecaf.rewrite.cache={}", work.0.join("cache").display());
+    for (flag, key, refused) in [
+        ("--fabric-play-client", "max.bg.threads", None),
+        (
+            "--fabric-play-client",
+            "fabric-api.datagen.output-dir",
+            Some("setProperty"),
+        ),
+        (
+            "--fabric-production-client",
+            "max.bg.threads",
+            Some("getProperty"),
+        ),
+    ] {
+        rt.compile(&[
+            (
+                "demo/Main.java",
+                r#"package demo;
+public class Main {
+    static boolean selected;
+    public static void run() {
+        if (!selected || !"3".equals(System.getProperty("max.bg.threads")))
+            throw new AssertionError("plugin did not set the pool size");
+    }
+}"#,
+            ),
+            (
+                "demo/Plug.java",
+                &plugin(
+                    &format!(
+                        r#"if (System.getProperty("max.bg.threads") != null)
+                    throw new AssertionError("max.bg.threads");
+                if (System.setProperty("{key}", "3") != null)
+                    throw new AssertionError("previous value");
+                Main.selected = true;"#
+                    ),
+                    "return true;",
+                ),
+            ),
+        ]);
+        let jar = rt.jar(
+            "threads.jar",
+            json!({"schemaVersion":1,"id":"threadprobe","version":"1","environment":"client",
+                "entrypoints":{"main":["demo.Main::run"]},
+                "mixins":[{"environment":"client","config":"probe.json"}]}),
+            &["demo/Main", "demo/Plug"],
+            vec![(
+                "probe.json",
+                br#"{"required":true,"package":"probe.mixin","plugin":"demo.Plug","mixins":[]}"#
+                    .to_vec(),
+            )],
+        );
+        let (r, _, _) = rt.run_output(&work.0, &[&jar], "fabric-client", &parent, &opts, &[flag]);
+        assert_eq!(r["booted"], refused.is_none(), "{r}");
+        if let Some(call) = refused {
+            assert!(
+                r["fabric_boot"]["selection_failure"]
+                    .to_string()
+                    .contains(call),
+                "{r}"
+            );
+        } else {
+            assert_eq!(r["entrypoint_results"][0]["returned"], true, "{r}");
+            assert_eq!(r["unknown_host_call_count"], 0, "{r}");
+            assert_eq!(r["fabric_boot"]["after_open"]["root_unknown"], false, "{r}");
+        }
+    }
 }
 
 /// ClientGameTestMixinConfigPlugin tests presence, while Formations

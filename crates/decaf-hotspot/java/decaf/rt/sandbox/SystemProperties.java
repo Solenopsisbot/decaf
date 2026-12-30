@@ -101,6 +101,12 @@ public final class SystemProperties {
             "fabric-api.datagen.output-dir", "fabric.client.gametest.testModResourcesPath",
             "fabric.client.gametest.disableJoinAsyncStackTraces");
 
+    /**
+     * The game's worker pool size, which the client's {@code Util} reads. A play client launches
+     * without it, and a mod may set it, so there it is an ordinary table entry that starts unset.
+     */
+    private static final String WORKER_THREADS = "max.bg.threads";
+
     // Explicit CLI input, independent of the embedded JVM's properties.
     // The play profile also specifies the data generator and test resource path inputs.
     private static boolean clientUnset(String key) {
@@ -345,14 +351,17 @@ public final class SystemProperties {
         productionClient = playClient || "fabric-production-client".equals(model);
         clientGameCwd = gameCwd && productionClient;
         if (playClient) {
-            for (String key : PLAY_UNSET) {
-                if (System.getProperty(key) != null) {
-                    throw decaf.rt.Bridge.refuse("Fabric play client requires " + key + " to be absent");
-                }
-            }
+            for (String key : PLAY_UNSET) requirePlayUnset(key);
+            requirePlayUnset(WORKER_THREADS);
         }
         setFabricLoadLate(null);
         checkHostCharset(java.nio.charset.Charset.defaultCharset());
+    }
+
+    private static void requirePlayUnset(String key) {
+        if (System.getProperty(key) != null) {
+            throw decaf.rt.Bridge.refuse("Fabric play client requires " + key + " to be absent");
+        }
     }
 
     /**
@@ -403,6 +412,7 @@ public final class SystemProperties {
     /** (b3) True iff {@code key} is launch-/host-dependent or JVM-cached (reads and writes both count). */
     static boolean isLaunchCounted(String key) {
         if (key == null || INTRINSIC_EXACT.contains(key) || isStockFixed(key)) return false;
+        if (playClient && WORKER_THREADS.equals(key)) return false;
         if (STOCK_FIXED.containsKey(key)) return true;
         if (LAUNCH_COUNTED_EXACT.contains(key)) return true;
         for (String prefix : LAUNCH_COUNTED_PREFIXES) {
