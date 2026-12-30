@@ -5,9 +5,10 @@ package decaf.rt.real.swap;
  * Java stand-in.
  *
  * <p>Every method answers exactly or returns {@link #COUNT}. {@link Guard} records the count and
- * throws {@link Counted}. An answer must be of a game class, a value or container that nobody can
- * change, a {@link View}, or something {@link #fixed} speaks for. Anything else is refused: what
- * a mod changed in it would reach nobody. Arrays are always refused.
+ * throws {@link Counted}. An answer must be a game object whose fields are asked for, a value or
+ * container that nobody can change, a {@link View}, or something {@link #fixed} speaks for.
+ * Anything else is refused: what a mod changed in it would reach nobody. Arrays are always
+ * refused.
  *
  * <p>An implementation tells objects apart by their handle. It must not call {@code equals},
  * {@code hashCode} or any other method of an object it answers for: that call comes back here.
@@ -23,6 +24,17 @@ public interface Host {
     Object RUN = new Object() {
         @Override public String toString() {
             return "RUN";
+        }
+    };
+
+    /**
+     * From {@link #read}, for an object the host {@link Guard#adopt adopted}: the JVM's own field
+     * is the truth. The host says so only if it holds no value of its own for the field, or is
+     * told of every change through {@link #write}.
+     */
+    Object KEEP = new Object() {
+        @Override public String toString() {
+            return "KEEP";
         }
     };
 
@@ -49,8 +61,19 @@ public interface Host {
     }
 
     /**
-     * Whether nobody can change this answer. Asked for an object of a library or mod class that
-     * {@link Guard} knows nothing about, such as an authlib profile.
+     * Whether the host is done with something it was given, an argument of a call it answered or a
+     * value written to a field: it read or copied what it needs, as the game would have, and will
+     * neither change the object nor look at it again. If the game would keep the object, the host
+     * must {@link Guard#adopt adopt} it instead. Asked for objects the JVM owns.
+     */
+    default boolean borrows(Object self, String member, Object given) {
+        return false;
+    }
+
+    /**
+     * Whether nobody can change this answer, or a change to it is seen by the host. Asked for an
+     * object the JVM owns, and for one of a library or mod class that {@link Guard} knows nothing
+     * about, such as an authlib profile.
      */
     default boolean fixed(Object answer) {
         return false;

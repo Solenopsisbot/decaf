@@ -94,4 +94,8 @@ public class Thing implements Cloneable {
             return age;
         }
     }
+
+    public int take(Object given) {
+        return given == null ? 0 : 1;
+    }
 }

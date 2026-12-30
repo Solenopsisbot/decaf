@@ -60,6 +60,7 @@ public final class After {
     static final Map<String, Object> PUT = new HashMap<>();
     static final List<String> CURRENT = new ArrayList<>();
     static final List<Object> FIXED = new ArrayList<>();
+    static final List<String> BORROWED = new ArrayList<>();
     static final List<String> LENT = new ArrayList<>();
     static Object method = Host.RUN;
     static boolean weaves;
@@ -109,6 +110,10 @@ public final class After {
                 return LENT.contains(field);
             }
 
+            @Override public boolean borrows(Object self, String member, Object given) {
+                return BORROWED.contains(member);
+            }
+
             @Override public boolean fixed(Object v) {
                 return FIXED.contains(v);
             }
@@ -126,6 +131,7 @@ public final class After {
         methods();
         added();
         answers();
+        adopted();
         System.out.println(checks + " checks, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }
@@ -357,5 +363,75 @@ public final class After {
             Object o = many[i];
             check(Integer.valueOf(i).equals(of(() -> get.invoke(o))), "own value " + i);
         }
+    }
+
+    /** An object built after the stop and handed over: two owners are never both believed. */
+    static void adopted() throws Throwable {
+        ANSWERS.clear();
+        method = Host.RUN;
+        Living host = (Living) Guard.allocate(Living.class, 400);
+        Living mine = new Living(5);
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", null);
+        check(of(() -> {
+            host.owner = mine;
+            return "done";
+        }) == THREW, "a field of the host's takes an object the JVM owns");
+        BORROWED.add("g/Thing#owner:Ljava/lang/Object;");
+        check("done".equals(of(() -> {
+            host.owner = mine;
+            return "done";
+        })), "unless the host says it keeps nothing of it");
+        BORROWED.clear();
+        method = 1;
+        for (Object given : new Object[] {mine, List.of(mine), new ArrayList<>(), new int[1], new Object()}) {
+            check(of(() -> host.take(given)) == THREW, "an argument the JVM owns: " + given.getClass());
+        }
+        for (Object given : new Object[] {null, host, "text", List.of("text", host), 5}) {
+            check(Integer.valueOf(1).equals(of(() -> host.take(given))), "an argument that is a value or the host's");
+        }
+        BORROWED.add("g/Thing#take(Ljava/lang/Object;)I");
+        check(Integer.valueOf(1).equals(of(() -> host.take(mine))), "a call that keeps nothing of its argument");
+        BORROWED.clear();
+        method = Host.RUN;
+        check(Integer.valueOf(1).equals(of(() -> host.take(mine))), "the real body gives nothing to the host");
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", mine);
+        check(of(() -> host.owner) == THREW, "an object the JVM owns as the answer");
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", List.of(List.of(mine)));
+        check(of(() -> host.owner) == THREW, "and inside a container");
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", Host.KEEP);
+        check(of(() -> host.owner) == THREW, "nothing to keep in an object no constructor ran for");
+        ANSWERS.clear();
+
+        check(Integer.valueOf(20).equals(of(() -> mine.health)), "a constructed object is its own");
+        mine.health = 3;
+        Guard.adopt(mine, 401);
+        check(Guard.handle(mine) == 401, "the handle of an adopted object");
+        check(of(() -> mine.health) == THREW, "after the hand-over its fields are asked for");
+        ANSWERS.put("g/Living#health:I", Host.KEEP);
+        check(Integer.valueOf(3).equals(of(() -> mine.health)), "the host leaves a field with the JVM");
+        PUT.clear();
+        mine.health = 4;
+        check(Integer.valueOf(4).equals(PUT.get("g/Living#health:I")) && mine.health == 4, "and is told of a write");
+        ANSWERS.put("g/Living#health:I", 9);
+        check(Integer.valueOf(9).equals(of(() -> mine.health)), "or keeps it itself");
+        method = 12;
+        check(Integer.valueOf(12).equals(of(mine::age)), "its world methods are asked for");
+        method = Host.RUN;
+        var get = java.lang.invoke.MethodHandles.publicLookup().unreflect(Thing.class.getMethod("mod$extra"));
+        check(Integer.valueOf(0).equals(of(() -> get.invoke(mine))), "a Mixin's field is its own: its constructor ran");
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", null);
+        check("done".equals(of(() -> {
+            host.owner = mine;
+            return "done";
+        })), "an adopted object can be given to the host");
+        ANSWERS.put("g/Thing#owner:Ljava/lang/Object;", mine);
+        check(of(() -> host.owner) == mine, "and comes back from it");
+        try {
+            Guard.adopt(mine, 402);
+            check(false, "adopted twice");
+        } catch (IllegalStateException e) {
+            check(true, "adopted once");
+        }
+        ANSWERS.clear();
     }
 }

@@ -21,7 +21,9 @@ import java.util.concurrent.atomic.LongAdder;
  * <ul>
  * <li>{@code 0}: made before the stop, or allocated by nobody we know;
  * <li>{@code 1}: its constructor ran after the stop. Its fields are its own;
- * <li>{@code 2} and up: host-backed. The number is the host's handle.
+ * <li>{@code 2} and up: host-backed. The number is the host's handle;
+ * <li>{@code -2} and down: constructed after the stop, then taken over by the host
+ *     ({@link #adopt}). The handle is the number without its sign.
  * </ul>
  *
  * Until the stop {@link #epoch} is 0 and every check returns at once. A check never replaces the
@@ -137,11 +139,32 @@ public final class Guard {
         return o;
     }
 
+    /**
+     * The host takes over an object whose constructor ran after the stop, such as an entity a mod
+     * adds to a level. From here on its game fields and world methods are asked for like those of
+     * an {@link #allocate allocated} object, and {@link Host#KEEP} leaves a field with the JVM.
+     * What a mod's class declares and what Mixins added stay the object's own: their initializers
+     * ran.
+     */
+    public static void adopt(Object o, int handle) {
+        if (epoch != REAL) throw new IllegalStateException("not stopped");
+        if (handle <= REAL) throw new IllegalArgumentException("handle " + handle);
+        long at = markOffset(o.getClass());
+        if (at < 0) throw count("adopt " + o.getClass().getName() + ": its fields are not checked", null);
+        if (!U.compareAndSetInt(o, at, REAL, -handle)) {
+            throw new IllegalStateException("not an object made after the stop: " + o.getClass().getName());
+        }
+    }
+
     /** The handle behind an object, or 0 if it is not host-backed. */
     public static int handle(Object o) {
         long at = o == null ? -1 : markOffset(o.getClass());
         int mark = at < 0 ? 0 : U.getInt(o, at);
-        return mark > REAL ? mark : 0;
+        return hosted(mark) ? Math.abs(mark) : 0;
+    }
+
+    private static boolean hosted(int mark) {
+        return mark != 0 && mark != REAL;
     }
 
     public static Map<String, Long> counts() {
@@ -206,12 +229,18 @@ public final class Guard {
             left(o, m);
             return;
         }
-        if (m.added && OWN.containsKey(new Own(o, offset(o, m), null))) {
+        if (m.added && (mark < 0 || OWN.containsKey(new Own(o, offset(o, m), null)))) {
             add(answers, "own " + m.key);
             return;
         }
-        Object v = host.read(o, mark, m.key);
+        Object v = host.read(o, Math.abs(mark), m.key);
         if (v == Host.COUNT) throw count("get " + m.key, o);
+        if (v == Host.KEEP) {
+            // An object no constructor ran for has nothing to keep.
+            if (mark > 0) throw count("get " + m.key + ": nothing was ever stored there", o);
+            add(answers, "keep " + m.key);
+            return;
+        }
         fits(v, m.desc, o, "get " + m.key);
         add(answers, "get " + m.key);
         store(o, offset(o, m), m.desc, v);
@@ -337,12 +366,13 @@ public final class Guard {
             return;
         }
         if (m.added) {
-            OWN.put(new Own(o, offset(o, m), GONE), true);
+            if (mark > 0) OWN.put(new Own(o, offset(o, m), GONE), true);
             for (Object dead; (dead = GONE.poll()) != null; ) OWN.remove(dead);
             add(answers, "own " + m.key);
             return;
         }
-        if (!host.write(o, mark, m.key, v)) throw count("put " + m.key, o);
+        if (!host.write(o, Math.abs(mark), m.key, v)) throw count("put " + m.key, o);
+        given(o, m.key, v);
         add(answers, "put " + m.key);
     }
 
@@ -383,23 +413,40 @@ public final class Guard {
         if (epoch == 0) return false;
         long at = markOffset[id];
         if (at == 0) markOffset[id] = at = markOffset(self.getClass());
-        return at > 0 && U.getInt(self, at) > REAL;
+        return at > 0 && hosted(U.getInt(self, at));
     }
 
     /** The host's answer, or {@link Host#RUN}. */
     public static Object call(Object self, Object[] args, int id) {
         Member m = members[id];
-        Object v = host.call(self, U.getInt(self, markOffset(self.getClass())), m.key, m.woven, args);
+        Object v = host.call(self, handle(self), m.key, m.woven, args);
         if (v == Host.RUN) {
             add(bodies, m.key);
             return v;
         }
         if (v == Host.COUNT) throw count((m.woven ? "call (woven) " : "call ") + m.key, self);
         if (m.woven && !host.weaves(m.key)) throw count("call (woven, answered without its Mixins) " + m.key, self);
+        for (Object a : args) given(self, m.key, a);
         String r = m.desc.substring(m.desc.indexOf(')') + 1);
         if (!r.equals("V")) fits(v, ":" + r, self, "call " + m.key);
         add(answers, "call " + m.key);
         return v;
+    }
+
+    /**
+     * After the host answered a call or took a write: what it was given. An object the JVM still
+     * owns would now have two owners. The host moves its copy, the mod reads the old fields.
+     */
+    private static void given(Object self, String member, Object v) {
+        if (v == null || v instanceof Enum<?>) return;
+        long at = markOffset(v.getClass());
+        if (at >= 0 ? U.getInt(v, at) != REAL : !Rewriter.game(v.getClass()) && steady(v)) return;
+        if (!host.borrows(self, member, v)) throw count("given to " + member + ": a " + v.getClass().getName() + " the JVM owns", self);
+    }
+
+    /** Settled, and no object in it is the JVM's own. */
+    private static boolean steady(Object v) {
+        return settled(v, 0, new int[] {256}, true);
     }
 
     public static int asInt(Object v) {
@@ -689,8 +736,8 @@ public final class Guard {
         } catch (ClassNotFoundException e) {
             throw count(what + ": " + e, self);
         }
-        if (v instanceof Host.View || constant(v) || Rewriter.game(v.getClass()) || markOffset(v.getClass()) >= 0
-            || host.fixed(v)) return;
+        // An object the JVM owns is no answer either: what a mod does to it stays here.
+        if (v instanceof Host.View || steady(v) || host.fixed(v)) return;
         throw count(what + ": nothing says that a " + v.getClass().getName() + " cannot change", self);
     }
 
@@ -699,24 +746,32 @@ public final class Guard {
      * object in it answers for its own fields. {@code left} limits how many elements are looked at.
      */
     private static boolean settled(Object v, int depth, int[] left) {
-        if (v == null || Rewriter.game(v.getClass()) || markOffset(v.getClass()) >= 0) return true;
+        return settled(v, depth, left, false);
+    }
+
+    /** With {@code hosted}, a marked object must also have its fields asked for: not the JVM's own. */
+    private static boolean settled(Object v, int depth, int[] left, boolean hosted) {
+        if (v == null) return true;
+        long at = markOffset(v.getClass());
+        if (at >= 0) return !hosted || U.getInt(v, at) != REAL;
+        if (Rewriter.game(v.getClass())) return true;
         if (depth > 4 || !constant(v)) return false;
         Iterable<?> all = switch (v) {
             case Map<?, ?> m -> {
-                if (!settled(m.keySet().iterator(), m.size(), depth, left)) yield null;
+                if (!settled(m.keySet().iterator(), m.size(), depth, left, hosted)) yield null;
                 yield m.values();
             }
             case Iterable<?> i when !(v instanceof java.nio.file.Path) -> i;
             case java.util.Optional<?> o -> o.stream().toList();
             default -> List.of();
         };
-        return all != null && settled(all.iterator(), 0, depth, left);
+        return all != null && settled(all.iterator(), 0, depth, left, hosted);
     }
 
-    private static boolean settled(java.util.Iterator<?> all, int size, int depth, int[] left) {
+    private static boolean settled(java.util.Iterator<?> all, int size, int depth, int[] left, boolean hosted) {
         if (size > left[0]) return false;
         while (all.hasNext()) {
-            if (--left[0] < 0 || !settled(all.next(), depth + 1, left)) return false;
+            if (--left[0] < 0 || !settled(all.next(), depth + 1, left, hosted)) return false;
         }
         return true;
     }

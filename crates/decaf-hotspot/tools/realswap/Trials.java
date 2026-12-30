@@ -32,6 +32,17 @@ final class Trials {
     static int next = 2;
     private static final Map<String, Object> states = new HashMap<>();
     private static final Map<String, Object> made = new HashMap<>();
+    /** Handles of objects mods built and the host took over: the JVM keeps every field of them. */
+    private static final java.util.Set<Integer> adopted = new java.util.HashSet<>();
+    /** The host answers a level's next entity id itself. The bridge has no such route today. */
+    private static boolean givesIds;
+    private static int ids = 1 << 30;
+
+    /** What a host does when a mod hands it an object to keep. */
+    private static void adopt(Object o) {
+        Guard.adopt(o, next);
+        adopted.add(next++);
+    }
 
     private Trials() {}
 
@@ -42,6 +53,7 @@ final class Trials {
 
         @Override public Object read(Object self, int handle, String field) {
             Object v = answers.getOrDefault(field, COUNT);
+            if (v == COUNT && adopted.contains(handle)) v = KEEP;
             if (v == COUNT) v = fact(self, field);
             if (v == COUNT && probe) v = invent(field);
             ask("get " + field + (v == COUNT ? " COUNT" : ""));
@@ -49,8 +61,9 @@ final class Trials {
         }
 
         @Override public boolean write(Object self, int handle, String field, Object value) {
-            ask("put " + field + (probe ? "" : " COUNT"));
-            return probe;
+            boolean mine = adopted.contains(handle);
+            ask("put " + field + (mine ? " KEPT" : probe ? "" : " COUNT"));
+            return mine || probe;
         }
 
         @Override public Object call(Object self, int handle, String method, boolean woven, Object[] args) {
@@ -58,6 +71,15 @@ final class Trials {
             if (v == RUN) v = routed(self, method.substring(method.indexOf('#') + 1, method.indexOf(')') + 1));
             ask((woven ? "call (woven) " : "call ") + method + (v == RUN ? " body" : " ROUTED"));
             return v;
+        }
+
+        @Override public boolean borrows(Object self, String member, Object given) {
+            return member.contains("#getBlockState(");
+        }
+
+        /** The real store is the only one there is, so a change to it is no copy's change. */
+        @Override public boolean fixed(Object answer) {
+            return answer == savedData;
         }
 
         @Override public boolean current(Object self, String field) {
@@ -119,6 +141,7 @@ final class Trials {
                 case "getServer()" -> server;
                 case "getGameTime()", "getDayTime()" -> 1L;
                 case "isClientSide()" -> false;
+                case "getNextEntityId()" -> givesIds ? ids++ : Host.RUN;
                 case "dimension()" -> dimensions.get(at);
                 case "players()" -> at == 0 ? List.of(player) : List.of();
                 case "getDataStorage()" -> savedData == null ? Host.RUN : savedData;
@@ -506,12 +529,29 @@ final class Trials {
             boolean list = n++ < 3;
             String end = trial("new " + id + ", strict", list, () -> make.invoke(factory, t, host));
             ends.merge(end.replaceAll(" on a .*", ""), 1, Integer::sum);
-            probe = true;
-            String after = trial("new " + id + ", PROBE", list, () -> make.invoke(factory, t, host));
-            ends.merge("probe: " + after.replaceAll("\\[.*|'.*", ""), 1, Integer::sum);
-            probe = false;
+            // One more route, the next id: the constructor runs, the host takes the object over, and
+            // its own tick runs on the fields it has and a level that asks the host.
+            givesIds = true;
+            Object[] held = new Object[1];
+            String built = trial("new " + id + ", with ids", list, () -> held[0] = make.invoke(factory, t, host));
+            ends.merge("with ids: " + kind(built), 1, Integer::sum);
+            if (built.startsWith("returned") && held[0] != null) {
+                Method tick = type("net.minecraft.world.entity.Entity").getMethod("tick");
+                String did = trial("tick " + id + ", adopted", true, () -> {
+                    adopt(held[0]);
+                    tick.invoke(held[0]);
+                    return "ticked";
+                });
+                ends.merge("tick: " + kind(did), 1, Integer::sum);
+            }
+            givesIds = false;
         }
-        out("# mod entity types " + n + ": " + ends);
+        out("# mod entity types " + n);
+        ends.forEach((k, v) -> out("   " + v + " " + k));
+    }
+
+    private static String kind(String end) {
+        return end.replaceAll(" on a .*|@.*|\\{.*|\\[.*|'.*", "").replaceAll("returned .*", "returned");
     }
 
     /** A block that can hold each block entity type of a mod, and its default state, found before the stop. */
@@ -570,8 +610,12 @@ final class Trials {
             }
             Method fire = tick;
             for (int way = 0; way < 2; way++) {
-                probe = way == 1;
-                String did = trial("tick " + id + (probe ? ", PROBE" : ", strict"), true, () -> {
+                boolean taken = way == 1;
+                String did = trial("tick " + id + (taken ? ", adopted" : ", strict"), true, () -> {
+                    if (taken) {
+                        held[1] = beType.getMethod("create", pos, state).invoke(t, zero, held[0]);
+                        adopt(held[1]);
+                    }
                     type("net.minecraft.world.level.block.entity.BlockEntity").getMethod("setLevel", type("net.minecraft.world.level.Level"))
                         .invoke(held[1], host);
                     Object ticker = getTicker.invoke(block, host, held[0], t);
@@ -579,9 +623,8 @@ final class Trials {
                     fire.invoke(ticker, host, zero, held[0], held[1]);
                     return "ticked";
                 });
-                ends.merge((probe ? "probe tick: " : "tick: ") + did.replaceAll(" on a .*|\\[.*|'.*", ""), 1, Integer::sum);
+                ends.merge((taken ? "adopted tick: " : "tick: ") + did.replaceAll(" on a .*|\\[.*|'.*", ""), 1, Integer::sum);
             }
-            probe = false;
         }
         out("# mod block entity types " + n + ", with a block " + homes.size());
         ends.forEach((k, v) -> out("   " + v + " " + k));

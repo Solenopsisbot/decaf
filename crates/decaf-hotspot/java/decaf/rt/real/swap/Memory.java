@@ -36,6 +36,8 @@ abstract class Memory {
 
     abstract void putDouble(Object o, long at, double v);
 
+    abstract boolean compareAndSetInt(Object o, long at, int from, int to);
+
     abstract Object getReference(Object o, long at);
 
     abstract void putReference(Object o, long at, Object v);
