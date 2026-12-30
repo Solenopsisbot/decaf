@@ -353,7 +353,7 @@ final class FabricClassLoader extends ModClassLoader {
                         + ("CLIENT".equals(side) ? "\nclient-mod-list-v1\nclient-map-accessors-v3\nvoice-packs-v1" : "")
                         + ("SERVER".equals(side) ? "\nserver-map-accessor-writes-v1" : "")
                         + "\nstatic-invokers-v2"
-                        + "\nbeacon-accessor-v2"
+                        + "\nbeacon-accessor-v3"
                         + (transfer ? "\nmod-events-v1" : "")
                         + (clientPlugin ? "\nindigo-plugin-" + INDIGO_SHA256 : "")
                         + (versionReader ? "\nlattice-world-version-v2-" + LatticeVersion.DIGEST : "")
