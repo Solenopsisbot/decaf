@@ -304,12 +304,13 @@ final class Models {
         if (owner.equals("java/nio/file/Files") && name.equals("copy")
                 && desc.equals("(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J")
                 && ModThreads.onDispatchOutsideTask()
-                && args[0] instanceof ResourceStream stream
+                && args[0] instanceof java.io.InputStream stream && isJarResourceStream(stream)
                 && args[1] instanceof Path path && path.getClass() == DEFAULT_PATH
                 && args[2] instanceof CopyOption[] options && options.length == 0) {
             String text = pathText(path);
             if (plainText(text)) {
-                Long copied = stream.copyToMissing(owner, name, desc, text);
+                Long copied = stream instanceof ResourceStream resource ? resource.copyToMissing(owner, name, desc, text)
+                        : copyModEntry(stream, owner, name, desc, text);
                 if (copied != null) return copied;
             }
         }
@@ -664,25 +665,10 @@ final class Models {
     }
 
     private static Object resource(ClassLoader loader, String owner, String name, String desc, Object[] args) {
-        Object answer = answered(loader, owner, name, desc, args);
-        String path = (String) args[args.length - 1];
-        if (path != null && args[0] instanceof Class<?> type) path = absolute(type, path);
-        int size = -1;
-        if (answer instanceof java.util.Enumeration<?> found) {
-            var copies = java.util.Collections.list(found);
-            size = copies.size();
-            answer = java.util.Collections.enumeration(copies);
-        }
-        if (answer == null || size == 0) RealLoads.unanswered(loader, owner, name, desc, path);
-        else if (name.startsWith("getSystemResource")) RealLoads.system(loader, owner, name, desc, path);
-        else if (name.equals("getResources")) RealLoads.listed(loader, owner, name, desc, path, size);
-        return answer;
-    }
-
-    private static Object answered(ClassLoader loader, String owner, String name, String desc, Object[] args) {
         String path = (String) args[args.length - 1];
         Class<?> type = args.length > 0 && args[0] instanceof Class<?> c ? c : null;
-        if (PluginCalls.inWindow() && path != null && !name.equals("resources")) {
+        boolean window = PluginCalls.inWindow(), windowCounted = false;
+        if (window && path != null && !name.equals("resources")) {
             String resolved = path;
             if (type != null) {
                 Class<?> base = DecafNames.element(type);
@@ -694,31 +680,37 @@ final class Models {
                 String rel = resolved.startsWith("/") ? resolved.substring(1) : resolved;
                 if (Boundary.gameOrShimBytes(loader, rel.substring(0, rel.length() - 6))) {
                     Boundary.countInert(owner, name, desc);
+                    windowCounted = true;
                 }
             }
         }
-        if (name.equals("getResource")) {
-            Object receiver = type == null ? args[0] : type.getClassLoader();
-            if (receiver instanceof ModClassLoader mod && mod.fabricSources() != null) {
-                // A ClassLoader request already names an absolute resource.
-                if (type != null) path = absolute(type, path);
-                URL found = mod.fabricSources().resource(mod, path);
-                if (found != null) return found;
-                if (type != null && path.equals(type.getName().replace('.', '/') + ".class"))
-                    throw Bridge.refuse("no exact Fabric class resource for " + type.getName());
-            }
+        ModClassLoader fabric = name.equals("resources") ? null : fabricLoader(loader, args);
+        if (fabric != null) {
+            Object answer = ClassResources.answer(fabric, owner, name, desc, args, window);
+            if (answer != ClassResources.UNANSWERED) return answer;
+            // A plugin window's count makes its decisions unknown and lets selection go on, so
+            // here the plugin still gets the host's copy, or null.
+            if (!windowCounted) Boundary.countInert(owner, name, desc);
+            RealLoads.unexact(path);
         }
+        Object answer = hostAnswer(loader, owner, name, desc, type, path);
+        if (fabric == null && !name.equals("resources")) {
+            int size = -1;
+            if (answer instanceof java.util.Enumeration<?> found) {
+                var copies = java.util.Collections.list(found);
+                size = copies.size();
+                answer = java.util.Collections.enumeration(copies);
+            }
+            RealLoads.unknownClassPath(loader, owner, name, desc, path, answer, size);
+        }
+        return answer;
+    }
+
+    /** The host's own copy of the resource, for a request {@link ClassResources} does not answer. */
+    private static Object hostAnswer(ClassLoader loader, String owner, String name, String desc, Class<?> type,
+            String path) {
         if (name.equals("getResourceAsStream") || name.equals("getSystemResourceAsStream")) {
-            byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
-                    "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
-            if (bytes == null && name.equals("getResourceAsStream")) bytes = modClassFile(type, args[0], path);
-            if (bytes == null) return null;
-            // An absolute flat Class resource uses the host key verbatim after
-            // stripping '/'. Never infer a package-relative lookup for a copy.
-            boolean flat = loader instanceof ModClassLoader && args[0] instanceof Class<?> c
-                    && c.getClassLoader() == loader && path != null
-                    && path.startsWith("/") && path.length() > 1 && path.indexOf('/', 1) < 0;
-            return new ResourceStream(bytes, flat);
+            return hostStream(loader, type, path, path);
         }
         String marker = (String) Boundary.model("java/lang/ClassLoader", "getSystemResource",
                 "(Ljava/lang/String;)Ljava/net/URL;", new String[] {path});
@@ -726,31 +718,88 @@ final class Models {
         List<URL> urls = url == null ? List.of() : List.of(url);
         return switch (name) {
             case "getResources", "getSystemResources" -> Collections.enumeration(urls);
-            case "resources" -> {
-                Boundary.count("java/lang/ClassLoader", name, "(Ljava/lang/String;)Ljava/util/stream/Stream;");
-                yield null;
-            }
+            case "resources" -> Boundary.counted("java/lang/ClassLoader", name,
+                    "(Ljava/lang/String;)Ljava/util/stream/Stream;", java.util.stream.Stream.class);
             default -> url;
         };
     }
 
-    /**
-     * The class file a mod's jar has at {@code path}, or null when none has it. The host's resources
-     * leave class files out, but Knot's loader opens one as any other entry. A config plugin that
-     * reads its own Mixins this way decides by them.
-     */
-    private static byte[] modClassFile(Class<?> type, Object receiver, String path) {
-        if (path == null || !path.endsWith(".class")) return null;
-        Object loader = type == null ? receiver : type.getClassLoader();
-        if (!(loader instanceof ModClassLoader mod) || mod.fabricSources() == null) return null;
-        return mod.fabricSources().bytes(mod, type == null ? path : absolute(type, path));
+    /** The Fabric launch's mod loader that {@code caller}, or the asked loader or class, belongs to. */
+    private static ModClassLoader fabricLoader(ClassLoader caller, Object[] args) {
+        if (caller instanceof ModClassLoader mod && mod.fabricSources() != null) return mod;
+        Object asked = args.length == 0 ? null
+                : args[0] instanceof Class<?> type ? type.getClassLoader() : args[0];
+        return asked instanceof ModClassLoader mod && mod.fabricSources() != null ? mod : null;
     }
 
-    /** {@code Class.resolveName}: strips one leading slash or prefixes the package. */
-    private static String absolute(Class<?> type, String path) {
-        if (path.startsWith("/")) return path.substring(1);
-        String base = DecafNames.element(type).getPackageName();
-        return base.isEmpty() ? path : base.replace('.', '/') + "/" + path;
+    /**
+     * The host's copy of the resource {@code path}, or null when it has none. {@code asked} is the
+     * name the caller gave a {@code type} of its loader, or a loader.
+     */
+    static java.io.InputStream hostStream(ClassLoader loader, Class<?> type, String asked, String path) {
+        byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
+                "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
+        if (bytes == null) return null;
+        return new ResourceStream(bytes, flat(loader, type, asked));
+    }
+
+    /** An absolute flat {@code Class} resource, the one kind {@code Files.copy} is answered for. */
+    private static boolean flat(ClassLoader loader, Class<?> type, String asked) {
+        // An absolute flat Class resource uses the host key verbatim after
+        // stripping '/'. Never infer a package-relative lookup for a copy.
+        return loader instanceof ModClassLoader && type != null && type.getClassLoader() == loader
+                && asked != null && asked.startsWith("/") && asked.length() > 1 && asked.indexOf('/', 1) < 0;
+    }
+
+    /** A jar stream Knot's way over a mod's own entry, as {@link ClassResources} opened it. */
+    private record ModEntry(URL url, boolean flat) {}
+
+    /**
+     * Keyed by the JDK's own jar stream, which compares by identity: only that class reaches the
+     * map ({@link #modEntryOf}), so no key runs a mod's {@code hashCode}.
+     */
+    private static final java.util.Map<java.io.InputStream, ModEntry> MOD_ENTRIES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private static volatile Class<?> modStreamClass;
+
+    static void modEntry(java.io.InputStream stream, URL url, ClassLoader loader, Class<?> type, String asked) {
+        modStreamClass = stream.getClass();
+        MOD_ENTRIES.put(stream, new ModEntry(url, flat(loader, type, asked)));
+    }
+
+    private static ModEntry modEntryOf(Object value) {
+        return value != null && value.getClass() == modStreamClass ? MOD_ENTRIES.get(value) : null;
+    }
+
+    /**
+     * {@link ResourceStream#copyToMissing} for a mod's jar stream: how much of the entry is left is
+     * the stream's own {@code available()}, which reads nothing, and the stream has no mark to go
+     * back to. A closed stream whose reads throw stays counted.
+     */
+    private static Long copyModEntry(java.io.InputStream stream, String owner, String name, String desc, String path) {
+        ModEntry entry = modEntryOf(stream);
+        if (entry == null || !entry.flat()) return null;
+        synchronized (stream) {
+            try {
+                // Reads nothing, and throws where the copy's own reads would.
+                stream.read(new byte[0]);
+                int left = stream.available();
+                if (left > 65536) return null;
+                byte[] all;
+                try (var fresh = entry.url().openStream()) {
+                    all = fresh.readAllBytes();
+                }
+                if (left > all.length) return null;
+                byte[] remaining = java.util.Arrays.copyOfRange(all, all.length - left, all.length);
+                String payload = Base64.getEncoder().encodeToString(remaining);
+                Long copied = (Long) Boundary.model(owner, name, desc, new String[] {path, payload});
+                if (copied != null) stream.transferTo(java.io.OutputStream.nullOutputStream());
+                return copied;
+            } catch (java.io.IOException unreadable) {
+                return null;
+            }
+        }
     }
 
     private static URL url(URI uri, String marker) {
@@ -835,11 +884,12 @@ final class Models {
 
     /**
      * Whether {@code value} is a read-only jar-resource stream opened by Decaf: either a
-     * {@link ResourceStream} from {@code Class}/{@code ClassLoader#getResourceAsStream} or a
+     * {@link ResourceStream} from {@code Class}/{@code ClassLoader#getResourceAsStream}, the JDK's jar
+     * stream over a Fabric mod's own file ({@link #modEntry}), or a
      * {@code Files.newInputStream} stream opened over a {@link JarRoots} mod archive.
      */
     static boolean isJarResourceStream(Object value) {
-        return value instanceof ResourceStream || JarRoots.ownsInputStream(value);
+        return value instanceof ResourceStream || modEntryOf(value) != null || JarRoots.ownsInputStream(value);
     }
 
     static boolean isLocalModel(Object receiver) {

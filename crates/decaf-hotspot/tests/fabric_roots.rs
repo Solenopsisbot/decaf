@@ -52,7 +52,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -294,6 +294,7 @@ fn source_urls_match_knot_for_root_and_extracted_jar() {
     let nested = jar(&[
         ("fabric.mod.json", LIB_JSON.as_bytes().to_vec()),
         ("probe/Nested.class", bytes("probe/Nested.class")),
+        ("roots-order.txt", b"nested".to_vec()),
         (
             "META-INF/MANIFEST.MF",
             b"Manifest-Version: 1.0\r\nImplementation-Title: Nested\r\n\r\n".to_vec(),
@@ -307,6 +308,7 @@ fn source_urls_match_knot_for_root_and_extracted_jar() {
             bytes("probe/SourceRoutes.class"),
         ),
         ("probe/Sibling.class", bytes("probe/Sibling.class")),
+        ("roots-order.txt", b"root".to_vec()),
         (
             "META-INF/MANIFEST.MF",
             b"Manifest-Version: 1.0\r\nImplementation-Title: SourceRoutes\r\n\r\n".to_vec(),
@@ -791,8 +793,8 @@ public class Probe implements ModInitializer {{
         if (!container.getOrigin().toString().equals("/horizon/game/mods/{PROBE_FILE}")) {{
             throw new AssertionError(container.getOrigin().toString());
         }}
-        texts.add(String.valueOf(Probe.class.getResource("/fabric.mod.json")));
-        texts.add(String.valueOf(Probe.class.getClassLoader().getResource("fabric.mod.json")));
+        texts.add(String.valueOf(Probe.class.getResource("/assets/roots/zeta.txt")));
+        texts.add(String.valueOf(Probe.class.getClassLoader().getResource("assets/roots/zeta.txt")));
         texts.add(String.valueOf(Probe.class.getClassLoader()));
         texts.add(String.valueOf(loader.getGameDir()));
         texts.add(String.valueOf(loader.getConfigDir()));
@@ -1730,4 +1732,397 @@ public class SetsProbe implements net.fabricmc.api.ModInitializer {{
             .collect();
         assert_eq!(files, expected, "{case}: {report}");
     }
+}
+
+/// A zip of `entries`, with a directory entry for each folder, as the `jar` tool writes them.
+fn jar_with_folders(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut folders = std::collections::BTreeSet::new();
+    for (name, _) in entries {
+        for (slash, _) in name.match_indices('/') {
+            folders.insert(&name[..=slash]);
+        }
+    }
+    for folder in folders {
+        zip.add_directory(folder, SimpleFileOptions::default())
+            .unwrap();
+    }
+    for (name, bytes) in entries {
+        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Every route of a `ResourceAnswers` launch is a request Decaf cannot answer: each refused in
+/// its own entrypoint, none went on, none met a null answer, and each is counted once.
+fn every_route_refuses(report: &Value, routes: &[(&str, &str)]) {
+    let failed = report["failed"].to_string();
+    assert!(
+        !failed.contains("AssertionError") && !failed.contains("NullPointerException"),
+        "{report}"
+    );
+    let results = report["entrypoint_results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{routes:?}: {report}"));
+    for (route, _) in routes {
+        let class = format!("probe.{route}");
+        let result = results
+            .iter()
+            .find(|result| result["class"] == class.as_str());
+        assert_eq!(
+            result.map(|result| &result["returned"]),
+            Some(&serde_json::json!(false)),
+            "{route}: {report}"
+        );
+    }
+    let mut expected = BTreeMap::new();
+    for (_, member) in routes {
+        let descriptor = match member.split_once('#').unwrap().1 {
+            "getResources" => "(Ljava/lang/String;)Ljava/util/Enumeration;",
+            "resources" => "(Ljava/lang/String;)Ljava/util/stream/Stream;",
+            "getResource" => "(Ljava/lang/String;)Ljava/net/URL;",
+            _ => "(Ljava/lang/String;)Ljava/io/InputStream;",
+        };
+        *expected
+            .entry(format!("java/lang/{member}{descriptor}"))
+            .or_insert(0u64) += 1;
+    }
+    assert_eq!(counted(report), expected, "{report}");
+}
+
+/// A mod's `getResource`, `getResourceAsStream` and `getResources` (`decaf/rt/sandbox/
+/// ClassResources.java`): a mod jar's and the JDK's entries answered as Knot answers them, null
+/// only where no jar of the reference launch has the name, and every other request counted.
+/// The mods, nested ones too, are in the order of their ids, Loader's nested MixinExtras among
+/// them. Stand-in classes only.
+#[test]
+fn resource_requests_answer_as_knot_or_count() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let classes = root.join("classes");
+    let source = |name: &str, text: &str| {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        file
+    };
+    let ok = "package probe;\npublic class Ok implements net.fabricmc.api.ModInitializer {\n    \
+              public void onInitialize() {\n        try { ResourceAnswers.run(); }\n        \
+              catch (Throwable e) { throw new AssertionError(e); }\n    }\n}\n";
+    // Each request Decaf cannot answer is a server entrypoint of its own.
+    let routes = [
+        ("gameStream", "ClassLoader#getResourceAsStream"),
+        ("gameCopies", "ClassLoader#getResources"),
+        ("gameUrl", "ClassLoader#getResource"),
+        ("gameFile", "Class#getResource"),
+        ("allCopies", "ClassLoader#resources"),
+        ("lateStream", "ClassLoader#getResourceAsStream"),
+        ("lateUrl", "ClassLoader#getResource"),
+        ("shaded", "ClassLoader#getResourceAsStream"),
+        ("manifest", "ClassLoader#getResource"),
+        ("loaderClass", "ClassLoader#getResource"),
+        ("asm", "ClassLoader#getSystemResourceAsStream"),
+        ("loaderReceiver", "Class#getResource"),
+        ("extrasOwn", "ClassLoader#getResourceAsStream"),
+    ];
+    let counting = |route: &str| {
+        source(
+            &format!("src/{route}.java"),
+            &format!(
+                "package probe;\npublic class {route} implements \
+                 net.fabricmc.api.DedicatedServerModInitializer {{\n    public void \
+                 onInitializeServer() {{\n        try {{ ResourceAnswers.counted(\"{route}\"); }}\n        \
+                 catch (Exception e) {{ throw new AssertionError(e); }}\n    }}\n}}\n"
+            ),
+        )
+    };
+    let loader = inputs.loader.to_str().unwrap();
+    let mut sources = vec![
+        Path::new(ROOTS).join("ResourceAnswers.java"),
+        source("src/Ok.java", ok),
+        source("src/Other.java", "package other; public class Other {}"),
+        source("src/Nested.java", "package nested; public class Nested {}"),
+        source(
+            "src/Shaded.java",
+            "package com.google.gson; public class Shaded {}",
+        ),
+    ];
+    // Launches of their own: no mod before `mixinextras`, another game, a client.
+    let late_routes = [
+        ("lateJson", "ClassLoader#getResourceAsStream"),
+        ("lateClassJson", "Class#getResourceAsStream"),
+        ("lateDir", "ClassLoader#getResource"),
+        ("lateCopies", "ClassLoader#getResources"),
+    ];
+    let other_routes = [("otherGame", "ClassLoader#getResource")];
+    let linked_routes = [
+        ("linkedCopy", "ClassLoader#getResourceAsStream"),
+        ("linkedCopies", "ClassLoader#getResources"),
+    ];
+    let client_routes = [
+        ("clientService", "ClassLoader#getResourceAsStream"),
+        ("clientCopies", "ClassLoader#getResources"),
+    ];
+    for (class, call) in [
+        ("Late", "late"),
+        ("Client", "client"),
+        ("Closed", "closedCopy"),
+    ] {
+        let interface = if class == "Client" {
+            "net.fabricmc.api.ClientModInitializer {\n    public void onInitializeClient() {"
+        } else {
+            "net.fabricmc.api.ModInitializer {\n    public void onInitialize() {"
+        };
+        sources.push(source(
+            &format!("src/{class}.java"),
+            &format!(
+                "package probe;\npublic class {class} implements {interface}\n        \
+                 try {{ ResourceAnswers.{call}(); }}\n        catch (Throwable e) \
+                 {{ throw new AssertionError(e); }}\n    }}\n}}\n"
+            ),
+        ));
+    }
+    sources.extend(routes.iter().map(|(route, _)| counting(route)));
+    sources.extend(late_routes.iter().map(|(route, _)| counting(route)));
+    sources.extend(other_routes.iter().map(|(route, _)| counting(route)));
+    sources.extend(linked_routes.iter().map(|(route, _)| counting(route)));
+    for (route, _) in client_routes {
+        sources.push(source(
+            &format!("src/{route}.java"),
+            &format!(
+                "package probe;\npublic class {route} implements \
+                 net.fabricmc.api.ClientModInitializer {{\n    public void \
+                 onInitializeClient() {{\n        try {{ ResourceAnswers.counted(\"{route}\"); }}\n        \
+                 catch (Exception e) {{ throw new AssertionError(e); }}\n    }}\n}}\n"
+            ),
+        ));
+    }
+    javac(&["-cp", loader], &sources, &classes);
+    let dup = |who: &str| {
+        let out = root.join(who.replace(' ', "-"));
+        javac(
+            &[],
+            &[source(
+                &format!("dup-{}/Dup.java", who.len()),
+                &format!(
+                    "package dup; public class Dup {{ static final String WHO = \"{who}\"; }}"
+                ),
+            )],
+            &out,
+        );
+        fs::read(out.join("dup/Dup.class")).unwrap()
+    };
+    let bytes = |entry: &str| fs::read(classes.join(entry)).unwrap();
+    let nested = jar_with_folders(&[
+        (
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"resources_nested","version":"1.0.0"}"#.to_vec(),
+        ),
+        ("nested/Nested.class", bytes("nested/Nested.class")),
+        ("sibling.txt", b"resources_nested".to_vec()),
+    ]);
+    // Nested in the last mod, and before every other by its own id.
+    let first = jar_with_folders(&[
+        (
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"a_nested","version":"1.0.0"}"#.to_vec(),
+        ),
+        ("order.txt", b"a_nested".to_vec()),
+    ]);
+    let other = root.join("aaa_other.jar");
+    fs::write(
+        &other,
+        jar_with_folders(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"aaa_other","version":"1.0.0"}"#.to_vec(),
+            ),
+            ("other/Other.class", bytes("other/Other.class")),
+            ("dup/Dup.class", dup("first copy")),
+            ("order.txt", b"aaa_other".to_vec()),
+        ]),
+    )
+    .unwrap();
+    let probe = root.join("zzz_probe.jar");
+    let mut entries: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "fabric.mod.json",
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1, "id": "zzz_probe", "version": "1.0.0",
+                "entrypoints": {
+                    "main": ["probe.Ok"],
+                    "server": routes.map(|(route, _)| format!("probe.{route}")),
+                },
+                "jars": [{"file": "META-INF/jars/nested.jar"}, {"file": "META-INF/jars/first.jar"}],
+            }))
+            .unwrap(),
+        ),
+        ("META-INF/jars/nested.jar", nested),
+        ("META-INF/jars/first.jar", first),
+        ("probe/data.txt", b"probed".to_vec()),
+        ("sibling.txt", b"zzz_probe".to_vec()),
+        ("copy.json", br#"{"a": 1}"#.to_vec()),
+        ("dup/Dup.class", dup("the second copy")),
+        (
+            "com/google/gson/Shaded.class",
+            bytes("com/google/gson/Shaded.class"),
+        ),
+    ];
+    let counted_classes = routes.map(|(route, _)| format!("probe/{route}.class"));
+    for name in [
+        "probe/ResourceAnswers.class",
+        "probe/ResourceAnswers$Read.class",
+        "probe/Ok.class",
+    ]
+    .into_iter()
+    .chain(counted_classes.iter().map(String::as_str))
+    {
+        entries.push((name, bytes(name)));
+    }
+    fs::write(&probe, jar_with_folders(&entries)).unwrap();
+    let jars = [other, probe];
+
+    let report = launch(&inputs, "main", &jars);
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+
+    every_route_refuses(&launch(&inputs, "server", &jars), &routes);
+
+    // A jar of one mod with `probe.ResourceAnswers` and `entries`, whose `stage` entrypoints are
+    // the classes `probe.<class>`.
+    let lone = |id: &str, stage: &str, classes: &[&str], extra: &[(&str, &[u8])]| {
+        let json = serde_json::json!({
+            "schemaVersion": 1, "id": id, "version": "1.0.0",
+            "entrypoints": {stage: classes.iter().map(|c| format!("probe.{c}")).collect::<Vec<_>>()},
+        });
+        let files: Vec<String> = ["ResourceAnswers", "ResourceAnswers$Read"]
+            .iter()
+            .chain(classes)
+            .map(|class| format!("probe/{class}.class"))
+            .collect();
+        let mut entries = vec![("fabric.mod.json", serde_json::to_vec(&json).unwrap())];
+        entries.extend(files.iter().map(|name| (name.as_str(), bytes(name))));
+        entries.extend(
+            extra
+                .iter()
+                .map(|(name, content)| (*name, content.to_vec())),
+        );
+        let jar = root.join(format!("{id}.jar"));
+        fs::write(&jar, jar_with_folders(&entries)).unwrap();
+        [jar]
+    };
+    fn route_classes<'a>(routes: &[(&'a str, &str)]) -> Vec<&'a str> {
+        routes.iter().map(|(route, _)| *route).collect()
+    }
+
+    // No mod before `mixinextras`: its copy of a shared name comes first.
+    let late_txt: &[(&str, &[u8])] = &[("late.txt", b"late")];
+    let late = lone("zzz_late", "server", &route_classes(&late_routes), late_txt);
+    every_route_refuses(&launch(&inputs, "server", &late), &late_routes);
+    let report = launch(
+        &inputs,
+        "main",
+        &lone("zzz_late", "main", &["Late"], late_txt),
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+
+    // A closed stream's `Files.copy` is not answered from the entry's bytes.
+    let copy_json: &[(&str, &[u8])] = &[("copy.json", br#"{"a": 1}"#)];
+    let report = launch(
+        &inputs,
+        "main",
+        &lone("zzz_closed", "main", &["Closed"], copy_json),
+    );
+    let copy = "java/nio/file/Files#copy(Ljava/io/InputStream;Ljava/nio/file/Path;\
+                [Ljava/nio/file/CopyOption;)J";
+    assert_eq!(
+        counted(&report),
+        BTreeMap::from([(copy.to_owned(), 1)]),
+        "{report}"
+    );
+
+    // One jar's `Class-Path` names another of the launch.
+    let shared: &[(&str, &[u8])] = &[("shared.txt", b"a")];
+    let manifest: &[u8] = b"Manifest-Version: 1.0\nClass-Path: zzz_b.jar\n\n";
+    let [linker] = lone(
+        "zzz_a",
+        "server",
+        &route_classes(&linked_routes),
+        &[("shared.txt", b"a"), ("META-INF/MANIFEST.MF", manifest)],
+    );
+    let [linked] = lone("zzz_b", "server", &[], shared);
+    every_route_refuses(
+        &launch(&inputs, "server", &[linker, linked]),
+        &linked_routes,
+    );
+
+    // A shim surface that is not the pinned one says nothing of its game's class path, so only
+    // a mod's own entry is answered there.
+    let facts = fs::read_to_string(&inputs.facts).unwrap();
+    let (header, rows) = facts.split_once('\n').unwrap();
+    let format_line = header.rsplit_once(' ').unwrap().0;
+    let other_facts = root.join("other-facts.txt");
+    let other_digest = "0".repeat(64);
+    fs::write(
+        &other_facts,
+        format!("{format_line} {other_digest}\n{rows}"),
+    )
+    .unwrap();
+    // The launch refuses facts its shim jar does not name, so name them in a copy of the jar.
+    let release = inputs.facts.with_file_name("shims.jar");
+    let other_shims = root.join("other-shims.jar");
+    fs::copy(&release, &other_shims).unwrap();
+    let pinned = header.rsplit_once(' ').unwrap().1;
+    let mut stamp = Vec::new();
+    zip::ZipArchive::new(fs::File::open(&release).unwrap())
+        .unwrap()
+        .by_name(&format!("META-INF/decaf/shims/{pinned}"))
+        .unwrap()
+        .read_to_end(&mut stamp)
+        .unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&other_shims)
+        .unwrap();
+    let mut appended = ZipWriter::new_append(file).unwrap();
+    appended
+        .start_file(
+            format!("META-INF/decaf/shims/{other_digest}"),
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    appended.write_all(&stamp).unwrap();
+    appended.finish().unwrap();
+    let other_inputs = Inputs {
+        loader: inputs.loader.clone(),
+        facts: other_facts,
+        cp: inputs
+            .cp
+            .replace(release.to_str().unwrap(), other_shims.to_str().unwrap()),
+    };
+    assert_ne!(other_inputs.cp, inputs.cp);
+    let data: &[(&str, &[u8])] = &[("probe/data.txt", b"x")];
+    let other = lone(
+        "zzz_other_game",
+        "server",
+        &route_classes(&other_routes),
+        data,
+    );
+    every_route_refuses(&launch(&other_inputs, "server", &other), &other_routes);
+
+    // A client: its game jar may hold names under `META-INF/`, so those are not the JDK's alone.
+    let report = launch(
+        &inputs,
+        "client",
+        &lone("aaa_client", "client", &["Client"], &[]),
+    );
+    assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+    assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    let client = lone("aaa_client", "client", &route_classes(&client_routes), &[]);
+    every_route_refuses(&launch(&inputs, "client", &client), &client_routes);
 }

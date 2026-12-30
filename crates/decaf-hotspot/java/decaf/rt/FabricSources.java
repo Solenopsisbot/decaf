@@ -11,8 +11,10 @@ import java.nio.file.Path;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.security.cert.Certificate;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.jar.Attributes;
@@ -26,6 +28,82 @@ public final class FabricSources {
     private final Map<String, URL> manifests = new HashMap<>();
     /** The declared game folder, or null: then no unselected link is known to be absent. */
     private final FabricInstall install;
+
+    /**
+     * How many of the jars come before Loader's own nested MixinExtras in Knot's order (the mods'
+     * ids, with {@code fabric.debug.loadLate}'s moves), or -1 when the launch did not say.
+     */
+    private int loaderModAt = -1;
+
+    public void loaderModAt(int jars) { loaderModAt = jars; }
+
+    /**
+     * Whether Knot reaches one of these copies, the loader's own URLs, before Loader's nested mod.
+     * A {@code Class-Path} link only moves a jar earlier, so a copy before it stays before.
+     */
+    public boolean beforeLoaderMod(List<URL> copies) {
+        for (URL copy : copies) {
+            Source source = source(copy);
+            if (source != null && source.rank < 2L * loaderModAt) return true;
+        }
+        return false;
+    }
+
+    /** How many of the jars are mods': the rest, after them, are the server's libraries. */
+    private int modJars = Integer.MAX_VALUE;
+
+    public void modJars(int jars) { modJars = jars; }
+
+    /** Whether one of these copies, the loader's own URLs, is a mod's. */
+    public boolean anyMod(List<URL> copies) {
+        for (URL copy : copies) {
+            Source source = source(copy);
+            if (source != null && source.rank < 2L * modJars) return true;
+        }
+        return false;
+    }
+
+    private Boolean linked;
+
+    /**
+     * Whether some jar's {@code Class-Path} names another of these jars. {@code URLClassPath} then
+     * searches that one right after it, out of the order the ranks keep.
+     */
+    public boolean linked() {
+        if (linked == null) linked = findLinks();
+        return linked;
+    }
+
+    private boolean findLinks() {
+        var locations = new HashSet<String>();
+        for (Source source : sources.values()) {
+            if (source.code != null) locations.add(source.code.getLocation().toExternalForm());
+        }
+        for (var entry : sources.entrySet()) {
+            try {
+                URL url = URI.create(entry.getKey()).toURL();
+                String value;
+                try (var jar = new JarFile(Path.of(url.toURI()).toFile(), false)) {
+                    var manifest = jar.getManifest();
+                    value = manifest == null ? null : manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+                }
+                if (value == null) continue;
+                var actual = JarIndex.classPath(url, value);
+                CodeSource code = entry.getValue().code;
+                var shown = code == null ? null : JarIndex.classPath(code.getLocation(), value);
+                if (actual == null || shown == null) return true;
+                for (URL target : actual) {
+                    if (sources.containsKey(target.toExternalForm())) return true;
+                }
+                for (URL target : shown) {
+                    if (locations.contains(target.toExternalForm())) return true;
+                }
+            } catch (IOException | URISyntaxException | RuntimeException unavailable) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /** A complete game folder was checked against this launch's jar list. */
     public boolean declaredInstall() { return install != null; }
@@ -254,27 +332,48 @@ public final class FabricSources {
     public URL resource(ModClassLoader loader, String path) {
         try {
             URL selected = selected(loader, path);
-            if (selected == null) return null;
-            String file = selected.getFile();
-            String entry = file.substring(file.indexOf("!/"));
-            return URI.create("jar:" + source(selected).code.getLocation() + entry).toURL();
+            return selected == null ? null : presented(source(selected), selected);
         } catch (IOException | IllegalArgumentException e) {
             throw Bridge.refuse("unrepresentable Fabric resource URL for " + path);
         }
     }
 
-    /** The bytes behind {@link #resource}, or null: Knot opens the entry as the jar has it, for a
-     * class file too, before any transformation. */
-    public byte[] bytes(ModClassLoader loader, String path) {
+    /** The loader's own URL of the copy {@link #resource} names, or null. */
+    public URL first(ModClassLoader loader, String path) {
         try {
-            URL selected = selected(loader, path);
-            if (selected == null) return null;
-            try (var in = loader.openResource(selected)) {
-                return in.readAllBytes();
-            }
+            return selected(loader, path);
         } catch (IOException e) {
             throw Bridge.refuse("unreadable Fabric resource " + path);
         }
+    }
+
+    /** Every mod jar's copy, in Knot's class path order, as {@link #resource} names it. */
+    public List<URL> resources(ModClassLoader loader, String path) {
+        try {
+            var found = new ArrayList<Map.Entry<Source, URL>>();
+            var matches = loader.findResources(path);
+            while (matches.hasMoreElements()) {
+                URL candidate = matches.nextElement();
+                found.add(Map.entry(mapped(candidate, path), candidate));
+            }
+            found.sort(java.util.Comparator.comparingInt(match -> match.getKey().rank));
+            var out = new ArrayList<URL>();
+            for (var match : found) out.add(presented(match.getKey(), match.getValue()));
+            return out;
+        } catch (IOException | IllegalArgumentException e) {
+            throw Bridge.refuse("unrepresentable Fabric resource URL for " + path);
+        }
+    }
+
+    private Source mapped(URL candidate, String path) {
+        Source source = source(candidate);
+        if (source == null || source.code == null) throw Bridge.refuse("unmapped Fabric resource " + path);
+        return source;
+    }
+
+    private static URL presented(Source source, URL selected) throws IOException {
+        String file = selected.getFile();
+        return URI.create("jar:" + source.code.getLocation() + file.substring(file.indexOf("!/"))).toURL();
     }
 
     private URL selected(ModClassLoader loader, String path) throws IOException {
@@ -283,9 +382,7 @@ public final class FabricSources {
         URL selected = null;
         while (matches.hasMoreElements()) {
             URL candidate = matches.nextElement();
-            Source source = source(candidate);
-            if (source == null || source.code == null)
-                throw Bridge.refuse("unmapped Fabric resource " + path);
+            Source source = mapped(candidate, path);
             if (winner == null || source.rank < winner.rank) {
                 winner = source;
                 selected = candidate;

@@ -258,6 +258,7 @@ impl FabricConfig {
             "fabric-api.datagen.output-dir",
             "fabric.client.gametest.testModResourcesPath",
             "fabric.client.gametest.disableJoinAsyncStackTraces",
+            "max.bg.threads",
         ];
         if !self.production_client {
             &[]

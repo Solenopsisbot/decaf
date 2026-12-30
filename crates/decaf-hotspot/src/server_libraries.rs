@@ -39,10 +39,6 @@ const PARENT_FIRST: &[&str] = &[
     "com/llamalad7/mixinextras/",
 ];
 
-/// The SHA-256 of `sponge-mixin-0.17.5+mixin.0.8.7.jar` (`scripts/fetch_mixin.sh`'s pin), which
-/// the real launch has on the launcher's class path beside Loader and ASM.
-const MIXIN_SHA256: &str = "03f0065023bfc3045d71bfb99872451d9ad5a0800a5a0dac34ab8c7d5c134f5d";
-
 /// A modular jar's descriptor, at its root. It names no class that is ever defined, the JVM does
 /// not read it of a class path jar, and nearly every modular jar has one, so two holders of it
 /// refuse nothing.
@@ -120,11 +116,6 @@ pub struct ServerLibraries {
     pub game_sha256: String,
     /// The list's order, which is Knot's.
     pub libraries: Vec<Library>,
-    /// The verified game jar on this machine. Nothing loads from it: its entry names say what
-    /// the declared launch has.
-    pub game: PathBuf,
-    /// The Mixin jar `--cp` gave. Without it the launcher's names are not known.
-    pub mixin: Option<PathBuf>,
 }
 
 /// (CRC-32, size) of each class in a jar or folder, by internal name.
@@ -167,7 +158,6 @@ impl ServerLibraries {
 
         let game_jar = entry_bytes(&mut bundle, &format!("META-INF/versions/{}", game.path))?;
         verify(&game_jar, &game.sha256, &game.path)?;
-        let game_file = unpack(cache, game, &game_jar)?;
 
         let mut libraries = Vec::with_capacity(listed.len());
         for library in listed {
@@ -223,11 +213,6 @@ impl ServerLibraries {
             server_sha256,
             game_sha256: game.sha256.clone(),
             libraries,
-            game: game_file,
-            mixin: given
-                .iter()
-                .find(|g| g.sha256.as_deref() == Some(MIXIN_SHA256))
-                .map(|g| g.path.clone()),
         })
     }
 
@@ -237,11 +222,6 @@ impl ServerLibraries {
             .iter()
             .filter(|l| l.placement.on_class_path())
             .map(|l| l.file.as_path())
-    }
-
-    /// The jars whose entries the declared launch has, whether or not Decaf holds them.
-    pub fn declared(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.game.as_path()).chain(self.libraries.iter().map(|l| l.file.as_path()))
     }
 
     /// (jar, path the real launch has it at) for the mod loader, in order.
@@ -362,7 +342,7 @@ pub fn refuse_shadowed_mods(
 fn launcher_jar(jar: &Path) -> Result<bool, String> {
     let bytes = std::fs::read(jar).map_err(|e| format!("{}: {e}", jar.display()))?;
     let found = digest(&bytes);
-    Ok(found == MIXIN_SHA256
+    Ok(found == crate::loader::launch_classpath::mixin_sha256()
         || crate::loader::real::PINNED
             .iter()
             .any(|(_, pinned)| found == *pinned))
@@ -651,9 +631,6 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(&mods[0].0).unwrap(), own);
-        // Every jar the real launch has names what it has, the one already given too.
-        assert_eq!(read.declared().count(), 6);
-
         // A damaged copy in the cache is written again, not used.
         std::fs::write(&mods[0].0, b"damaged").unwrap();
         ServerLibraries::read(&server, given.to_str().unwrap(), &cache).unwrap();

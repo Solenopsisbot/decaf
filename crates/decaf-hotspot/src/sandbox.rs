@@ -184,6 +184,11 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
                 fn_ptr: real_launch_sign as *mut c_void,
             },
             NativeMethod {
+                name: "launchSources".into(),
+                sig: "(Ljava/lang/String;)I".into(),
+                fn_ptr: launch_sources as *mut c_void,
+            },
+            NativeMethod {
                 name: "countValueNative".into(),
                 sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)J".into(),
                 fn_ptr: count_value as *mut c_void,
@@ -1018,6 +1023,25 @@ extern "system" fn real_launch_sign<'l>(
         let what = env.get_string(&what).map(String::from);
         bridge::bootstrap_hold::real_launch_sign(kind, what.unwrap_or_else(|_| "unread".into()));
     });
+}
+
+/// `Boundary.launchSources` (`loader/launch_classpath.rs`). A name that cannot be read may be
+/// anywhere. It borrows no state, so any thread may call it.
+extern "system" fn launch_sources<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+) -> i32 {
+    bridge::worker_boundary(
+        &mut env,
+        crate::loader::launch_classpath::UNREADABLE,
+        |env| {
+            env.get_string(&name)
+                .map_or(crate::loader::launch_classpath::UNREADABLE, |name| {
+                    crate::loader::launch_classpath::sources(&String::from(name))
+                })
+        },
+    )
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its

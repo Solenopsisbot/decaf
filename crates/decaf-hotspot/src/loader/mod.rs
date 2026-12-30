@@ -4,6 +4,7 @@ pub mod exact;
 pub mod fabric;
 /// H10 in-game r4 B5: a dual-loader jar on a Fabric launch, as Fabric reads its Mixin configs.
 pub mod fabric_view;
+pub(crate) mod launch_classpath;
 pub mod neoforge;
 pub mod real;
 mod run;

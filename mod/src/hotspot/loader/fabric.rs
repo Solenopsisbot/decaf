@@ -85,11 +85,12 @@ pub struct Plan {
     /// (private class-path entry, presented jar path) pairs, in Loader's lookup order.
     /// An empty presentation marks an ambiguous or otherwise unprovable path.
     source_paths: Vec<String>,
-    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the jars whose
-    /// entries the declared launch has besides the mods': its game, libraries and launcher
-    /// (Loader, ASM and Mixin), where Mixin's jar is known. None without `--fabric-server-jar`:
-    /// then any name nothing here supplies may be one.
-    server_libraries: Option<(Vec<String>, Option<Vec<String>>)>,
+    /// (library jar, presented path) pairs the mod loader holds after `paths`, and the SHA-256 of
+    /// the server jar they came from. None without `--fabric-server-jar`.
+    server_libraries: Option<(Vec<String>, String)>,
+    /// How many of `source_paths`' pairs come before Loader's own nested MixinExtras in Knot's
+    /// order, which sorts it among the mods by its id (`FabricSources.loaderModAt`).
+    loader_mod_at: i32,
     pub entries: Vec<(String, Entrypoint)>,
     pub configs: Vec<Value>,
     refused_classes: Vec<String>,
@@ -272,6 +273,7 @@ impl Plan {
             jar_owner_mods: self.jar_owner_mods.to_vec(),
             source_paths: self.source_paths.to_vec(),
             server_libraries: self.server_libraries.clone(),
+            loader_mod_at: self.loader_mod_at,
             entries: self
                 .entries
                 .iter()
@@ -443,21 +445,27 @@ impl Plan {
             ),
             None => JObject::null(),
         };
-        let (libraries, launch_jars) = match &self.server_libraries {
-            Some((jars, inputs)) => (
-                JObject::from(crate::hotspot::jstrings(env, jars)?),
-                match inputs {
-                    Some(inputs) => JObject::from(crate::hotspot::jstrings(env, inputs)?),
-                    None => JObject::null(),
-                },
-            ),
-            None => (JObject::null(), JObject::null()),
+        let libraries = match &self.server_libraries {
+            Some((jars, _)) => JObject::from(crate::hotspot::jstrings(env, jars)?),
+            None => JObject::null(),
         };
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "serverLibraries",
-            "([Ljava/lang/String;[Ljava/lang/String;)V",
-            &[JValue::Object(&libraries), JValue::Object(&launch_jars)],
+            "([Ljava/lang/String;)V",
+            &[JValue::Object(&libraries)],
+        )
+        .map_err(|_| crate::hotspot::java_error(env))?;
+        // Whether the names Decaf keeps of the reference launch are those of this launch's jars.
+        let proven = crate::hotspot::loader::launch_classpath::proves(
+            self.server_libraries.as_ref().map(|(_, sha)| sha.as_str()),
+            &jvm_class_path(env)?,
+        );
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "launchNamesProven",
+            "(Z)V",
+            &[JValue::Bool(u8::from(proven))],
         )
         .map_err(|_| crate::hotspot::java_error(env))?;
         let (launch, view) = match &self.install_view {
@@ -470,6 +478,13 @@ impl Plan {
             ),
             None => (JObject::null(), JObject::null()),
         };
+        env.call_static_method(
+            "decaf/rt/fabric/Entrypoints",
+            "loaderModAt",
+            "(I)V",
+            &[JValue::Int(self.loader_mod_at)],
+        )
+        .map_err(|_| crate::hotspot::java_error(env))?;
         env.call_static_method(
             "decaf/rt/fabric/Entrypoints",
             "open",
@@ -1151,6 +1166,26 @@ pub fn side(kind: &str) -> &'static str {
     if stages(kind).0 { "CLIENT" } else { "SERVER" }
 }
 
+/// The class path the running JVM loads from: the one `--cp` gave it.
+fn jvm_class_path(env: &mut JNIEnv<'_>) -> Result<String, String> {
+    let name = env
+        .new_string("java.class.path")
+        .map_err(|_| crate::hotspot::java_error(env))?;
+    let value = env
+        .call_static_method(
+            "java/lang/System",
+            "getProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&name)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|_| crate::hotspot::java_error(env))?;
+    let value = jni::objects::JString::from(value);
+    env.get_string(&value)
+        .map(String::from)
+        .map_err(|_| crate::hotspot::java_error(env))
+}
+
 /// Prepare one launch of `paths` from the real loader's `selection` of them
 /// (`loader::real::select_in_vm` or `select_in_process`, for the same paths and [`side`]).
 ///
@@ -1310,6 +1345,18 @@ fn fabric_semantic_friendly(text: &str) -> Option<String> {
         friendly.push_str(build);
     }
     Some(friendly)
+}
+
+/// How many of the mods `ids` come before Loader's own nested MixinExtras in Knot's order:
+/// `ModResolver` sorts every selected mod by its id, nested ones and that one alike, and
+/// `fabric.debug.loadLate` (`late`) then moves its ids to the end in its own order.
+fn mods_before_loader_mod<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    late: Option<&BTreeMap<&str, usize>>,
+) -> i32 {
+    let rank = |id: &str| late.and_then(|late| late.get(id).copied());
+    let loader_mod = (rank("mixinextras"), "mixinextras");
+    ids.filter(|id| (rank(id), *id) < loader_mod).count() as i32
 }
 
 /// Fabric Loader 0.20.1's built-in mods: their metadata is `BuiltinModMetadata` (in a
@@ -1703,6 +1750,12 @@ fn resolve(
             }
         }
     }
+    let loader_mod_at = mods_before_loader_mod(
+        providers
+            .iter()
+            .map(|jar| jar.fabric_id.as_deref().unwrap_or_default()),
+        late.as_ref(),
+    );
     config.configure_plugins(providers.iter_mut());
     let primary = &providers[0];
     let nodes = providers
@@ -1736,23 +1789,7 @@ fn resolve(
                 .into_iter()
                 .flat_map(|(jar, shown)| [jar, shown])
                 .collect(),
-            match &libraries.mixin {
-                // The real launch also has its Loader, ASM and Mixin.
-                Some(mixin) => {
-                    let loader =
-                        super::real::class_path_value().map_err(|e| Refusal::at("resolve", e))?;
-                    Some(
-                        libraries
-                            .declared()
-                            .map(Path::to_owned)
-                            .chain(std::env::split_paths(&loader))
-                            .chain([mixin.clone()])
-                            .map(|jar| jar.to_string_lossy().into_owned())
-                            .collect(),
-                    )
-                }
-                None => None,
-            },
+            libraries.server_sha256.clone(),
         )),
         None => None,
     };
@@ -2162,6 +2199,7 @@ fn resolve(
             jar_owner_mods,
             source_paths,
             server_libraries,
+            loader_mod_at,
             entries,
             configs,
             refused_classes: refused_classes.into_iter().collect(),
