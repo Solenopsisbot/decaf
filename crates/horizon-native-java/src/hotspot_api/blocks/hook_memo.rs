@@ -24,8 +24,8 @@ use std::sync::{Arc, Weak};
 const MAX_VERDICTS: usize = 4_096;
 
 /// The classes judged before the state-graph classes, in order (the order decides which
-/// handler is the guarded one), and [`HostContext::chain_registers_later`].
-pub(super) type Chain = (Vec<String>, bool);
+/// handler is the guarded one).
+pub(super) type Chain = Vec<String>;
 
 type PackTargets = BTreeMap<String, Vec<(String, bool)>>;
 

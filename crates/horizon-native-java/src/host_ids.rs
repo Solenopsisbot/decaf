@@ -1476,6 +1476,9 @@ mod tests {
             }
         }
         impl crate::host_ref::Nested for EmptyHierarchy {
+            fn text_kept(&mut self, _: &crate::host_ref::HostRef) -> bool {
+                true
+            }
             fn hash(&mut self, _: &Value) -> Result<Option<i32>, crate::NativeError> {
                 Ok(None)
             }

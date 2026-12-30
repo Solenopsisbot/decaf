@@ -370,8 +370,10 @@ impl StdHost {
                     continue;
                 }
                 Role::Merged | Role::Overwrite => {
-                    let e = &member.effects;
-                    unread |= !e.complete() || e.cut || e.reflective();
+                    let Ok(e) = member.walked.read() else {
+                        unread = true;
+                        continue;
+                    };
                     let owner = |owner: &mixin_handlers::Owner| match owner {
                         mixin_handlers::Owner::Target => {
                             summary.targets.first().cloned().unwrap_or_default()

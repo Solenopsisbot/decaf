@@ -240,22 +240,15 @@ impl BlockHooks {
     /// accessor, or reflection, can replace it.
     ///
     /// * No selected member may store `stateDefinition` or make it mutable.
-    /// * A member that runs during `Block.<init>` after the store, or where
-    ///   that is not decidable, must have a complete, non-reflective closure
-    ///   that constructs no mod object, builds no definition and never calls
-    ///   `createBlockStateDefinition`. The guarded registerDefaultState
-    ///   handler is exempt only for owners without its property
+    /// * Every member must be read to its end ([`mixin_handlers::Walked`]). One that runs
+    ///   during `Block.<init>` after the store, or where that is not decidable, must return
+    ///   normally, build no definition and never call `createBlockStateDefinition`. The
+    ///   guarded registerDefaultState handler is exempt only for owners without its property
     ///   ([`BlockHooks::guarded_unknown`]).
     /// * A member that runs before the store, or only on other methods, can
     ///   affect neither the stored graph nor its default: the store overwrites
     ///   anything earlier, and a later write needs the first rule.
-    fn bodies(
-        &mut self,
-        ctx: &HostContext<'_, '_>,
-        target: &str,
-        review: &Review,
-        chain_registers: bool,
-    ) -> bool {
+    fn bodies(&mut self, ctx: &HostContext<'_, '_>, target: &str, review: &Review) -> bool {
         let lookup = |name: &str| ctx.runtime.mixin_class(name);
         let summary = &review.summary;
         let mixin = summary.mixin.as_str();
@@ -267,9 +260,20 @@ impl BlockHooks {
             return false;
         }
         for member in &summary.members {
-            let effects = &member.effects;
-            if effects.may_write(DEFINITION_FIELD, DEFINITION_DESC) {
-                return false;
+            // Known by the digest of its file, and not by what the walk says.
+            if member.role == Role::StaticInitializer
+                && lookup(mixin).is_some_and(|file| initializers::block_cache(ctx, target, file))
+            {
+                continue;
+            }
+            // Known to the last instruction: Mixin merges none of it.
+            if member.role == Role::Initializer
+                && lookup(mixin).is_some_and(|file| {
+                    file.method(&member.name, &member.descriptor)
+                        .is_some_and(|m| initializers::merges_nothing(file, m))
+                })
+            {
+                continue;
             }
             // `defaultBlockState` is a plain private field and
             // registerDefaultState a protected final method (javap 26.3). A
@@ -280,10 +284,17 @@ impl BlockHooks {
             let guarded_member = self.guarded.as_ref().is_some_and(|(m, name, desc)| {
                 m == mixin && *name == member.name && *desc == member.descriptor
             });
-            if !guarded_member && replaces_default(member, chain_registers, review) {
+            if guarded_member && self.conditional_property.is_some() {
+                self.guarded_unknown = true;
+                continue;
+            }
+            if replaces_default(member) {
                 self.register = true;
                 self.conditional_property = None;
                 self.guarded = None;
+            }
+            if member.walked.may_write(DEFINITION_FIELD, DEFINITION_DESC) {
+                return false;
             }
             if member.role == Role::Shadow || member.role == Role::Accessor {
                 continue;
@@ -294,13 +305,11 @@ impl BlockHooks {
                 let Some(file) = lookup(mixin) else {
                     return false;
                 };
-                if !(initializers::bounded(effects)
-                    && effects.calls.is_empty()
+                if !(initializers::bounded(&member.walked).is_some_and(|e| e.calls.is_empty())
                     && file
                         .method("<clinit>", "()V")
                         .and_then(|m| initializers::constant(file, m))
                         .is_some())
-                    && !initializers::block_cache(ctx, target, file)
                 {
                     return false;
                 }
@@ -323,23 +332,16 @@ impl BlockHooks {
             if !window {
                 continue;
             }
-            let known = effects.complete()
-                && !effects.reflective()
-                && effects.instances.is_empty()
-                && !effects.may_call("createBlockStateDefinition")
-                && !effects.calls.iter().any(|call| {
-                    call.name == "<init>"
-                        && matches!(&call.owner, mixin_handlers::Owner::Class(o) if o == BUILDER || o == DEFINITION)
-                });
+            let known = member.walked.read().is_ok_and(|effects| {
+                !effects.stops
+                    && !effects.calls.iter().any(|call| {
+                        call.name == "createBlockStateDefinition"
+                            || call.name == "<init>"
+                                && matches!(&call.owner, mixin_handlers::Owner::Class(o)
+                                    if o == BUILDER || o == DEFINITION)
+                    })
+            });
             if known {
-                continue;
-            }
-            if self.conditional_property.is_some()
-                && self.guarded.as_ref().is_some_and(|(m, name, desc)| {
-                    m == mixin && *name == member.name && *desc == member.descriptor
-                })
-            {
-                self.guarded_unknown = true;
                 continue;
             }
             return false;
@@ -350,27 +352,9 @@ impl BlockHooks {
 
 /// Whether a selected member may store `Block.defaultBlockState` or call
 /// `registerDefaultState` ([`BlockHooks::bodies`]): an accessor setter or an
-/// invoker naming them (mod code may call either at any time), or a body
-/// whose closure stores the field, names the method or uses reflection
-/// beyond the exact operations reviewed in `client_graph`.
-///
-/// A body whose closure is not fully known (`Effects::opaque`) replaces the
-/// default only when `chain_registers` ([`HostContext::chain_registers_later`]).
-/// Code past the unknown call is not merged into Block (a class nested in
-/// the Mixin is part of the closure, not past it), unless the walk left some
-/// of the merged code itself unread (`Effects::cut`, reflective too), which
-/// always replaces it. The field is private, so without reflection only merged code or an accessor stores it.
-/// The method is `protected final`, so only a Block subclass calls it, and
-/// on this block only a class in the block's own chain (JVMS 4.10.1.8: the
-/// receiver must be the caller's class or a subclass). The game's own
-/// classes call it only in constructors (javap 26.3, every caller). Reflection
-/// from code Decaf never follows is the same for a handler on any class and
-/// is not what this proof reads.
-fn replaces_default(
-    member: &mixin_handlers::MemberSummary,
-    chain_registers: bool,
-    review: &Review,
-) -> bool {
+/// invoker naming them (mod code may call either at any time), or a body that was
+/// not read to its end, stores the field or names the method.
+fn replaces_default(member: &mixin_handlers::MemberSummary) -> bool {
     match member.role {
         Role::Shadow => false,
         Role::Accessor => {
@@ -381,12 +365,13 @@ fn replaces_default(
             .selectors
             .iter()
             .any(|s| s.may_select("registerDefaultState")),
-        _ => {
-            (chain_registers && !member.effects.complete())
-                || (member.effects.reflective() && !review.default_reflection_kept())
-                || member.effects.may_write(DEFAULT_FIELD, STATE_DESC)
-                || member.effects.may_call("registerDefaultState")
-        }
+        _ => member.walked.read().map_or(true, |effects| {
+            member.walked.may_write(DEFAULT_FIELD, STATE_DESC)
+                || effects
+                    .calls
+                    .iter()
+                    .any(|call| call.name == "registerDefaultState")
+        }),
     }
 }
 
@@ -527,9 +512,7 @@ impl StateAnswer {
     /// of [`Self::methods`]' classes, may change this answer:
     ///
     /// * a member on one of the methods, one that stores the field (an accessor
-    ///   setter too) or is reflective, or merged code left unread. With
-    ///   `reflection_kept` every reflective operation was reviewed and none
-    ///   reaches the field ([`Review::reflection_kept`]); the other rules stay;
+    ///   setter too), or one that was not read to its end;
     /// * an injector in a state's constructor that can replace a value it
     ///   stores: any but `@Inject`, unless every point is an `INVOKE` other
     ///   than the super constructor's (its result reaches neither field). A
@@ -546,7 +529,6 @@ impl StateAnswer {
         target: &str,
         summary: &mixin_handlers::MixinSummary,
         file: Option<&ClassFile>,
-        reflection_kept: bool,
     ) -> bool {
         if summary.opaque.is_some() {
             return true;
@@ -574,20 +556,20 @@ impl StateAnswer {
                             && replaces_a_stored_value(role, member))
                 }
             };
+            let Ok(effects) = member.walked.read() else {
+                return true;
+            };
             on_method
-                || member.effects.cut
-                || (member.effects.reflective() && !reflection_kept)
-                || (self.kind == Decided::Air && calls_air(target, &member.effects))
+                || (self.kind == Decided::Air && calls_air(target, effects))
                 || (self.kind == Decided::Default
-                    && member
-                        .effects
+                    && effects
                         .calls
                         .iter()
                         .any(|call| call.name == "registerDefaultState" && on_target(&call.owner)))
-                || (member.effects.writes.iter().any(|write| {
+                || (effects.writes.iter().any(|write| {
                     write.name == field && write.descriptor == descriptor && on_target(&write.owner)
                 }) && !(self.kind == Decided::Default
-                    && file.is_some_and(|file| sets_own_default(file, member))))
+                    && file.is_some_and(|file| sets_own_default(file, member, effects))))
         })
     }
 }
@@ -621,8 +603,8 @@ fn calls_air(target: &str, effects: &mixin_handlers::Effects) -> bool {
 /// Whether a selected Mixin on one of [`AIR_SOURCES`] may give a vanilla block
 /// other properties than the game does, as far as `isAir` goes:
 ///
-/// * a member that may make properties air ([`calls_air`]), that replaces
-///   `BlockBehaviour.properties`, or merged code left unread;
+/// * a member that was not read, may make properties air ([`calls_air`]) or replaces
+///   `BlockBehaviour.properties`;
 /// * an overwrite of, or a cancellable `@Inject` or one with a [`LOCAL_REF`]
 ///   in, one of the `makers`;
 /// * another injector there, unless what it puts in place cannot carry other
@@ -661,11 +643,11 @@ fn changes_air(
             }
         };
         replaced
-            || member.effects.cut
-            || calls_air(target, &member.effects)
             || member
-                .effects
-                .may_write("properties", BLOCK_PROPERTIES_DESC)
+                .walked
+                .read()
+                .map_or(true, |effects| calls_air(target, effects))
+            || member.walked.may_write("properties", BLOCK_PROPERTIES_DESC)
     })
 }
 
@@ -715,7 +697,11 @@ fn keeps_properties(
 /// handed the block's state while its default is registered answers a state of
 /// the same block. Nothing but the handler's own body may store it: a helper
 /// method of the Mixin is a member of its own, and a nested class is refused.
-fn sets_own_default(file: &ClassFile, member: &mixin_handlers::MemberSummary) -> bool {
+fn sets_own_default(
+    file: &ClassFile,
+    member: &mixin_handlers::MemberSummary,
+    effects: &mixin_handlers::Effects,
+) -> bool {
     let own_handler = matches!(&member.role, Role::Injector(kind) if kind == "Inject")
         && member.selectors.iter().all(|s| {
             matches!(s, mixin_handlers::Selector::Exact { name, .. } if name == "registerDefaultState")
@@ -726,8 +712,7 @@ fn sets_own_default(file: &ClassFile, member: &mixin_handlers::MemberSummary) ->
             .filter(|argument| argument.contains(STATE_DESC))
             .count()
             == 1
-        && member
-            .effects
+        && effects
             .writes
             .iter()
             .filter(|write| write.name == DEFAULT_FIELD)
@@ -869,26 +854,13 @@ const PROPERTY_CLASSES: [&str; 4] = [
 ///   an unannotated method with a target method's signature as an
 ///   overwrite, and the target's method list is not known here).
 /// * On a graph class every other member (the Mixin's own constructor
-///   too) is non-reflective where it is read, stores no field of the target
+///   too) is read to its end, stores no field of the target
 ///   (other than one the Mixin adds) or of another graph class, and reads
-///   no array field of them: an array it reads it could store into or hand
-///   to code that does. For the same reason no handler is handed one: an
+///   no array field of them: an array it reads it could keep where other
+///   code finds it. For the same reason no handler is handed one: an
 ///   array parameter (`@ModifyExpressionValue` on the read of
 ///   `propertyKeys`), or a MixinExtras `LocalRef` or Mixin's `Args`, which
-///   hold values of any type. Calls into the game's own methods
-///   (`setValue`, `trySetValue`) keep the game's rules.
-/// * A class nested in the Mixin has the merged code's access as a nestmate.
-///   When the member creates one, the summary's effects include all of its
-///   methods, so the rules above read those too.
-///   Merged or nested code the walk left unread is no proof: such a closure
-///   is reflective (`Effects::cut`).
-/// * Other code past an unknown call (`Effects::opaque`) is not merged into
-///   the class, so it has none of that access: it can reach the graph's state
-///   only through one of the ways in above, each checked where it is
-///   declared, or through reflection. Reflection from code Decaf never
-///   follows is not something a check on graph-class Mixins can see: a
-///   handler on any other class could do the same. The proof covers the
-///   access a Mixin on a graph class adds, and says so.
+///   hold values of any type.
 fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, review: &Review) -> bool {
     let property = PROPERTY_CLASSES.contains(&target);
     if !property && !GRAPH_CLASSES.contains(&target) {
@@ -921,15 +893,14 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, review: &Review) -
             && field.descriptor == "Z"
             && field.owner.is(target, STATE_BASE)
     };
-    let body_kept = |effects: &mixin_handlers::Effects| {
-        !effects.cut
-            && (!effects.reflective() || review.reflection_kept())
-            && !effects.writes.iter().any(|field| {
+    let body_kept = |member: &mixin_handlers::MemberSummary| {
+        member.walked.read().is_ok_and(|effects| {
+            !effects.writes.iter().any(|field| {
                 game_field(field) && !is_random_tick_cache(field) && !review.private_cache(field)
-            })
-            && !effects.reads.iter().any(|field| {
+            }) && !effects.reads.iter().any(|field| {
                 field.descriptor.starts_with('[') && game_field(field) && !review.shape_input(field)
             })
+        })
     };
     let handed_an_array = |member: &mixin_handlers::MemberSummary| {
         matches!(member.role, Role::Injector(_))
@@ -955,9 +926,9 @@ fn graph_inputs_kept(ctx: &HostContext<'_, '_>, target: &str, review: &Review) -
         }
         // The Mixin's own constructor (a plain super call plus optional own
         // constant field stores, `inspect`) is still checked by `body_kept`.
-        Role::Initializer => body_kept(&member.effects),
+        Role::Initializer => body_kept(member),
         _ if property => false,
-        _ => body_kept(&member.effects),
+        _ => body_kept(member),
     })
 }
 
@@ -1074,77 +1045,6 @@ impl HostContext<'_, '_> {
             .then(|| name.to_string())
     }
 
-    /// Whether a class in the block's own chain may call
-    /// `registerDefaultState` on it after construction: a mod class with a
-    /// method other than a constructor that invokes it, or that names it in
-    /// a method handle (`this::registerDefaultState`), or a class Decaf can
-    /// read neither as a mod class nor as a game class. The game's classes
-    /// call it only in constructors (javap 26.3: every caller in the jar), but
-    /// one the host table lacks is known only if [`bases`] pins it.
-    /// Only these classes can reach the protected method on this block
-    /// without reflection ([`replaces_default`]).
-    fn chain_registers_later(&self, ctor: &MethodRef, bases: &[String]) -> bool {
-        const REGISTER: &str = "registerDefaultState";
-        std::iter::once(ctor.owner.as_str())
-            .chain(bases.iter().map(String::as_str))
-            .any(|class| {
-                let Some(file) = self.runtime.class(class) else {
-                    return crate::runtime::interface_mixins::vanilla_supertypes(class).is_none()
-                        && !self.pinned_constructor_registers(class);
-                };
-                if !file.meta.reparsable {
-                    return true;
-                }
-                let handle = file.pool.iter().any(|entry| match entry {
-                    // A field handle names no method; anything unreadable counts.
-                    crate::runtime::Cp::MethodHandle {
-                        reference_kind,
-                        reference_index,
-                    } => {
-                        *reference_kind >= 5
-                            && !file
-                                .method_ref(*reference_index)
-                                .is_ok_and(|m| m.name != REGISTER)
-                    }
-                    _ => false,
-                });
-                handle
-                    || file.methods.iter().filter(|m| m.name != "<init>").any(|m| {
-                        let Some(code) = m.code.as_deref() else {
-                            return false;
-                        };
-                        let mut pc = 0;
-                        while pc < code.len() {
-                            if matches!(code[pc], 0xb6..=0xb9) {
-                                let Some(&[hi, lo]) = code.get(pc + 1..pc + 3) else {
-                                    return true;
-                                };
-                                match file.method_site(u16::from_be_bytes([hi, lo])) {
-                                    Ok(site) if site.method.name != REGISTER => {}
-                                    _ => return true,
-                                }
-                            }
-                            let Some(len) = crate::runtime::reference_identity::instruction_length(code, pc)
-                            else {
-                                return true;
-                            };
-                            pc += len;
-                        }
-                        false
-                    })
-            })
-    }
-
-    /// [`bases::registers_only_in_constructors`] for the class this launch
-    /// loads: Fabric's game class, with no jar providing another.
-    fn pinned_constructor_registers(&self, class: &str) -> bool {
-        let host = &*self.runtime.host;
-        bases::registers_only_in_constructors(class)
-            && !host.is_neoforge_game_classes()
-            && !host.linked_classes.contains_key(class)
-            && self.runtime.linked.get(class).is_none()
-    }
-
     /// Whether `Block` and the classes its states are built from are the ones
     /// this launch's Fabric game provides, with no jar replacing any. A block
     /// made by `new Block(..)` has no mod class whose superclass chain says
@@ -1186,6 +1086,14 @@ impl HostContext<'_, '_> {
         })
     }
 
+    /// Say once per launch which Mixin's members a block answer is counted under.
+    fn note_changed_blocks(&self, what: &str, target: &str, mixin: &str) {
+        if let crate::runtime::GameMixins::Selected(selection) = &*self.runtime.host.game_mixins {
+            let why = crate::runtime::game_mixin_gate::unread_members(&self.handler_summary(target, mixin));
+            selection.note(&format!("{what} {target}"), &format!("{mixin}: {why}"));
+        }
+    }
+
     /// `None` while the launch's selection is not known.
     fn state_answer_changed(&self, answer: &StateAnswer) -> Option<bool> {
         let lookup = |name: &str| self.runtime.mixin_class(name);
@@ -1196,32 +1104,26 @@ impl HostContext<'_, '_> {
                     !self.runtime.host.block_plugins_harmless(target)
                         || selected.iter().any(|mixin| {
                             // `proven` covers `getBlock` alone of these answers (below).
-                            !self.graph_proofs(target, mixin).plugin_harmless
-                                || changes(&mixin_handlers::summarize(mixin, &lookup), mixin)
+                            let changed = !self.graph_proofs(target, mixin).plugin_harmless
+                                || changes(&self.handler_summary(target, mixin), mixin);
+                            if changed {
+                                self.note_changed_blocks(
+                                    "an answer of a block's state from",
+                                    target,
+                                    mixin,
+                                );
+                            }
+                            changed
                         }),
                 )
             };
         let mut changed = false;
         for (target, _) in answer.methods {
             changed |= judge(target, &|summary, mixin| {
-                // The state graph's two reviews say `getBlock` stays vanilla's: the
-                // equivalence proof names it, and the reviewed reflection stores no
-                // field of a state. Neither was asked about `isAir` or a default.
-                // The default has its own review, the one `replaces_default` reads:
-                // those reflective sites neither store nor register a default.
-                if answer.kind == Decided::Air {
-                    return answer.changed_by(target, summary, lookup(mixin), false);
-                }
-                if answer.kind == Decided::Owner && self.graph_proofs(target, mixin).proven {
-                    return false;
-                }
-                let review = Review::for_mixin(self, target, mixin);
-                let kept = if answer.kind == Decided::Default {
-                    review.default_reflection_kept()
-                } else {
-                    review.reflection_kept()
-                };
-                answer.changed_by(target, &review.summary, lookup(mixin), kept)
+                // The state graph's equivalence proof names `getBlock`. It was not asked about
+                // `isAir` or a default.
+                !(answer.kind == Decided::Owner && self.graph_proofs(target, mixin).proven)
+                    && answer.changed_by(target, summary, lookup(mixin))
             })?;
         }
         if answer.kind == Decided::Air {
@@ -1325,16 +1227,15 @@ impl HostContext<'_, '_> {
 
     /// All a verdict takes from one constructor.
     fn judged_chain(&self, ctor: &MethodRef, bases: &[String]) -> Chain {
-        let targets = std::iter::once(&ctor.owner)
+        std::iter::once(&ctor.owner)
             .chain(bases.iter().filter(|&b| *b != ctor.owner))
             .cloned()
-            .collect();
-        (targets, self.chain_registers_later(ctor, bases))
+            .collect()
     }
 
     /// The verdict for `chain`, and whether every Mixin it had to judge was known. If not,
     /// the block counts now and the same question may have another answer later.
-    fn judge_block_hooks(&self, (targets, chain_registers): &Chain) -> (BlockHooks, bool) {
+    fn judge_block_hooks(&self, targets: &Chain) -> (BlockHooks, bool) {
         let mut hooks = BlockHooks::default();
         for target in targets
             .iter()
@@ -1358,15 +1259,19 @@ impl HostContext<'_, '_> {
                     continue;
                 }
                 let review = Review::for_mixin(self, target, name);
+                let before = (hooks.graph, hooks.register);
                 if self
                     .runtime
                     .mixin_class(name)
                     .and_then(|file| hooks.inspect(self, target, file))
                     .is_none()
-                    || !hooks.bodies(self, target, &review, *chain_registers)
+                    || !hooks.bodies(self, target, &review)
                     || !graph_inputs_kept(self, target, &review)
                 {
                     hooks.graph = true;
+                }
+                if before != (hooks.graph, hooks.register) {
+                    self.note_changed_blocks("the states of blocks over", target, name);
                 }
             }
         }
@@ -1377,7 +1282,7 @@ impl HostContext<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::mixin_handlers::testing::javac_release;
+    use crate::runtime::mixin_handlers::{Effects, Walked, testing::javac_release};
 
     /// Game stubs to compile against. Only the Mixin and mod classes go in
     /// the jar; the game classes stay outside, as in a real session.
@@ -2370,7 +2275,7 @@ mod tests {
             (
                 FACES,
                 "@Inject(method = \"canBeReplaced\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+                 private void h(CallbackInfo ci) { ci.isCancelled(); }",
                 true,
             ),
             (
@@ -2964,15 +2869,13 @@ mod tests {
             return;
         };
         assert!(hooks.graph);
-        // The same reflection on a gameplay method runs only when that method
-        // does: not a definition hook, but it may replace the default then
-        // (review R-P2-1), so default reads count.
+        // Nor on a gameplay method: nobody read what the handler does.
         let (hooks, counted) = hooks_for(
             "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
              private void h(CallbackInfo ci) throws Exception { Helper.poke(this); }",
         )
         .unwrap();
-        assert!(!hooks.graph && hooks.register);
+        assert!(hooks.graph);
         assert_eq!(counted, 1);
         // A known gameplay body does not.
         let (hooks, counted) = hooks_for(
@@ -3009,7 +2912,7 @@ mod tests {
         assert_eq!(hooks.conditional_property.as_deref(), Some("layers"));
         assert!(hooks.guarded_unknown);
         assert_eq!(counted, 1);
-        // A known body past the same guard needs no deferral.
+        // The guard itself calls the game, so no guarded body is read: every one is deferred.
         let (hooks, _) = hooks_for(
             "@Inject(method = \"registerDefaultState\", at = @At(\"RETURN\"))\n\
              private void h(BlockState state, CallbackInfo ci) {\n\
@@ -3017,7 +2920,7 @@ mod tests {
              }",
         )
         .unwrap();
-        assert!(!hooks.graph && !hooks.guarded_unknown);
+        assert!(!hooks.graph && hooks.guarded_unknown);
         assert_eq!(hooks.conditional_property.as_deref(), Some("layers"));
     }
 
@@ -3247,9 +3150,11 @@ mod tests {
         );
         for (body, settled, harmless, kept) in [
             (format!("{USE}{{ }}"), true, true, true),
-            (reads.clone(), true, true, true),
-            (reads.clone(), true, false, false),
-            (reads, false, true, false),
+            (format!("{USE}{{ Counter.bump(); }}"), true, true, true),
+            (format!("{USE}{{ Counter.bump(); }}"), true, false, false),
+            (format!("{USE}{{ Counter.bump(); }}"), false, true, false),
+            // A static read by the class's name may initialize a game class: not read.
+            (reads, true, true, false),
             (
                 "@Shadow @Mutable @Final public static net.minecraft.world.level.block.state.properties.IntegerProperty HONEY_LEVEL;".to_owned(),
                 true,
@@ -3308,8 +3213,8 @@ mod tests {
     }
 
     /// A gameplay handler on AbstractBedBlock hooks no bed constructor. An
-    /// unpinned one keeps the bed statics under the shared rule only: if its
-    /// closure reads `PART` and stores into an array, it still mixes them.
+    /// unpinned one keeps the bed statics under the shared rule only: if it is not
+    /// read to its end, it hooks the bed and mixes them.
     #[test]
     fn verified_block_bed_mixins_are_judged_by_the_shared_statics_rule() {
         use super::super::bases;
@@ -3318,7 +3223,12 @@ mod tests {
         const READ: &str = "net.minecraft.world.level.block.AbstractBedBlock.PART.hashCode();";
         for (body, kept) in [
             (format!("{HANDLER}{{ }}"), true),
-            (format!("{HANDLER}{{ {READ} }}"), true),
+            (
+                format!("{HANDLER}{{ Object[] a = new Object[1]; a[0] = ci; }}"),
+                true,
+            ),
+            // It calls a method of an object whose class nobody knows.
+            (format!("{HANDLER}{{ {READ} }}"), false),
             (
                 format!("{HANDLER}{{ Object[] a = new Object[1]; a[0] = ci; {READ} }}"),
                 false,
@@ -3341,7 +3251,8 @@ mod tests {
                 BLOCK_CLASS.to_owned(),
             ];
             let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
-            assert!(!hooks.graph && !hooks.register, "{body}");
+            let read = !body.contains("PART.hashCode");
+            assert_eq!((hooks.graph, hooks.register), (!read, !read), "{body}");
             let mixed = ctx.mixed_sources();
             assert_eq!(!mixed(bases::ABSTRACT_BED), kept, "{body}");
             let base = bases::base(bases::BED).unwrap();
@@ -3493,7 +3404,7 @@ mod tests {
                 "",
                 "@Shadow public static Object HALF;\n\
                  @Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) { if (HALF == null) ci.hashCode(); }",
+                 private void h(CallbackInfo ci) { if (HALF == null) ci.isCancelled(); }",
                 false,
                 true,
             ),
@@ -3549,7 +3460,7 @@ mod tests {
                 "net.minecraft.world.level.block.DoublePlantBlock",
                 "@Shadow protected StateDefinition stateDefinition;\n\
                  @Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) { if (stateDefinition == null) ci.hashCode(); }",
+                 private void h(CallbackInfo ci) { if (stateDefinition == null) ci.isCancelled(); }",
             ),
         ]) else {
             return;
@@ -3560,18 +3471,24 @@ mod tests {
             BLOCK_CLASS,
         ]);
         for (mixin, register, kept) in [
-            ("M0", true, true),
-            ("M1", false, false),
+            // Reflection: not read.
+            ("M0", true, false),
+            // It reads the graph and stores into its own array, and is read to its end.
+            ("M1", false, true),
             ("M2", false, true),
         ] {
             let mut session = selected_session(&classes, &[mixin]);
             let mut ctx = session.enter();
             let before = ctx.host().unknown_host_call_count();
             let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
-            assert_eq!((hooks.graph, hooks.register), (false, register), "{mixin}");
-            // Both of the constructor chain's writes stay counted.
+            assert_eq!(
+                (hooks.graph, hooks.register),
+                (register, register),
+                "{mixin}"
+            );
+            // An unknown graph counts its one constructor and no write in it.
             let counted = ctx.host().unknown_host_call_count() - before;
-            assert_eq!(counted, if register { 2 } else { 0 }, "{mixin}");
+            assert_eq!(counted, usize::from(register), "{mixin}");
             let mixed = ctx.mixed_sources();
             assert_eq!(!mixed(bases::DOUBLE_PLANT), kept, "{mixin}");
         }
@@ -3608,16 +3525,17 @@ mod tests {
             (
                 LANTERN,
                 "@Inject(method = \"canSurvive\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+                 private void h(CallbackInfo ci) { ci.isCancelled(); }",
             ),
         ]) else {
             return;
         };
         for (mixin, base, above, register, kept) in [
-            ("M0", bases::CHAIN, &[PILLAR, BLOCK_CLASS][..], false, false),
-            ("M1", bases::CHAIN, &[PILLAR, BLOCK_CLASS][..], false, true),
-            ("M2", bases::LANTERN, &[BLOCK_CLASS][..], true, true),
-            ("M3", bases::LANTERN, &[BLOCK_CLASS][..], false, false),
+            // A game class's static by name, and reflection: not read.
+            ("M0", bases::CHAIN, &[PILLAR, BLOCK_CLASS][..], true, false),
+            ("M1", bases::CHAIN, &[PILLAR, BLOCK_CLASS][..], true, false),
+            ("M2", bases::LANTERN, &[BLOCK_CLASS][..], true, false),
+            ("M3", bases::LANTERN, &[BLOCK_CLASS][..], true, false),
             ("M4", bases::LANTERN, &[BLOCK_CLASS][..], false, true),
         ] {
             let mut session = selected_session(&classes, &[mixin]);
@@ -3626,9 +3544,13 @@ mod tests {
             let hooks = ctx
                 .block_hooks(&block_ctor(base), &chain_of(above))
                 .unwrap();
-            assert_eq!((hooks.graph, hooks.register), (false, register), "{mixin}");
+            assert_eq!(
+                (hooks.graph, hooks.register),
+                (register, register),
+                "{mixin}"
+            );
             let counted = ctx.host().unknown_host_call_count() - before;
-            assert_eq!(counted, if register { 2 } else { 0 }, "{mixin}");
+            assert_eq!(counted, usize::from(register), "{mixin}");
             let mixed = ctx.mixed_sources();
             assert_eq!(!mixed(base), kept, "{mixin}");
             let pinned = bases::base(base).unwrap();
@@ -3651,12 +3573,12 @@ mod tests {
             (
                 EGG,
                 "@Inject(method = \"canDestroyEgg\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+                 private void h(CallbackInfo ci) { ci.isCancelled(); }",
             ),
             (
                 EGG,
                 "@Inject(method = \"fallOn\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) { ci.hashCode(); }",
+                 private void h(CallbackInfo ci) { ci.isCancelled(); }",
             ),
             (
                 EGG,
@@ -3673,7 +3595,8 @@ mod tests {
         for (mixins, register, verified, kept) in [
             (&["M0"][..], false, true, true),
             (&["M1"][..], false, false, true),
-            (&["M2"][..], true, false, true),
+            // Reflection: not read.
+            (&["M2"][..], true, false, false),
             (&["M3"][..], false, false, false),
             (&["M0", "M1"][..], false, false, true),
         ] {
@@ -3683,11 +3606,11 @@ mod tests {
             let hooks = ctx.block_hooks(&ctor, &chain).unwrap();
             assert_eq!(
                 (hooks.graph, hooks.register),
-                (false, register),
+                (register, register),
                 "{mixins:?}"
             );
             let counted = ctx.host().unknown_host_call_count() - before;
-            assert_eq!(counted, if register { 2 } else { 0 }, "{mixins:?}");
+            assert_eq!(counted, usize::from(register), "{mixins:?}");
             assert_eq!(
                 ctx.state_mixins_verified(TURTLE_EGG),
                 verified,
@@ -3817,22 +3740,13 @@ mod tests {
             };
             assert!(hooks.graph || hooks.register, "{body}: {hooks:?}");
         }
-        // Review R-P2-1: an incomplete closure (a virtual call into mod
-        // code) may do the same when a class in the block's own chain calls
-        // the protected registerDefaultState outside a constructor: here
-        // ResetBlock.reset, which the call may reach on this block. A chain
-        // that calls it only in constructors (Block's own, ModBlock) cannot
-        // be made to by code that is not merged into Block.
+        // Review R-P2-1: a virtual call into mod code may do the same. Nobody read what it runs, so
+        // it hooks every block, whatever the block's own classes call.
         let unknown = "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
              private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }";
-        for (owner, register) in [
-            ("demo/ResetBlock", true),
-            ("demo/ModBlock", false),
-            (BLOCK_CLASS, false),
-        ] {
+        for owner in ["demo/ResetBlock", "demo/ModBlock", BLOCK_CLASS] {
             let (hooks, _) = hooks_for_owner(owner, unknown).unwrap();
-            assert!(!hooks.graph, "{owner}");
-            assert_eq!(hooks.register, register, "{owner}");
+            assert!(hooks.graph && hooks.register, "{owner}");
         }
         // An accessor setter or an invoker lets mod code do the same at any
         // time; a getter does not.
@@ -3986,37 +3900,34 @@ mod tests {
                 "@org.spongepowered.asm.mixin.gen.Accessor(\"min\") public abstract int min();",
                 false,
             ),
-            // Proved: a gameplay handler whose closure is not fully known.
-            // Code past the unknown call is not merged into the class and
-            // has no way into the graph's private state (the 198's
+            // A gameplay handler that was not read to its end (the 198's
             // BlockStateBase gameplay injectors are this shape).
             (
                 "StateHolder",
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }",
-                false,
+                true,
             ),
-            // Proved: allocating an array by class (balm's
-            // `BlockStateBaseMixin`) and a pattern switch (wover's) reach no
-            // field the handler does not name (w1220-p1b, F-2).
+            // Reflection and a dynamic call: allocating an array by class (balm's
+            // `BlockStateBaseMixin`), a pattern switch (wover's) and wover's codec
+            // names, read from a class's public fields.
             (
                 "StateHolder",
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { Object[] own = (Object[]) java.lang.reflect.Array.newInstance(String.class, 1); Counter.bump(); }",
-                false,
+                true,
             ),
             (
                 "StateHolder",
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { Object o = this; int kind = switch (o) { case Resettable r -> 1; case String s -> 2; default -> 3; }; }",
-                false,
+                true,
             ),
-            // Proved: wover's codec names, read from a class's public fields.
             (
                 "StateHolder",
                 "@Inject(method = \"getValues\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) throws Exception { for (java.lang.reflect.Field f : Counter.class.getFields()) { f.get(null); } }",
-                false,
+                true,
             ),
             // `Array.set` stores into an array the summary cannot name.
             (
@@ -4326,11 +4237,10 @@ mod tests {
         }
     }
 
-    /// A reviewed reflection excuses only itself: unread code, a store of the
-    /// owner and a handler on the method still change `getBlock`. A Mixin no
-    /// review names is hooked by its reflection, as before.
+    /// Unread code, a store of the owner and a handler on the method change `getBlock`. Reflection
+    /// makes a handler unread, and read code that does none of it changes nothing.
     #[test]
-    fn a_reviewed_reflection_excuses_nothing_else() {
+    fn an_unread_handler_changes_a_states_block() {
         let Some(mut session) = probe_session(
             "BlockBehaviour.BlockStateBase",
             "@Inject(method = \"getMapColor\", at = @At(\"HEAD\"))\n\
@@ -4342,19 +4252,20 @@ mod tests {
         assert!(answers_hooked(&ctx)[0]);
         let lookup = |name: &str| ctx.runtime.mixin_class(name);
         let summary = mixin_handlers::summarize("demo/Probe", &lookup);
-        assert!(summary.members.iter().any(|m| m.effects.reflective()));
-        let changed = |summary: &mixin_handlers::MixinSummary, kept| {
-            GET_BLOCK.changed_by(STATE_BASE, summary, lookup("demo/Probe"), kept)
+        let changed = |summary: &mixin_handlers::MixinSummary| {
+            GET_BLOCK.changed_by(STATE_BASE, summary, lookup("demo/Probe"))
         };
-        assert!(changed(&summary, false));
-        assert!(!changed(&summary, true));
+        assert!(changed(&summary));
         let with = |edit: &dyn Fn(&mut mixin_handlers::MemberSummary)| {
             let mut summary = (*summary).clone();
-            let handler = summary.members.iter_mut().find(|m| m.name == "h");
-            edit(handler.unwrap());
-            changed(&summary, true)
+            let handler = summary.members.iter_mut().find(|m| m.name == "h").unwrap();
+            assert!(handler.walked.read().is_err());
+            handler.walked = Walked::no_code();
+            edit(handler);
+            changed(&summary)
         };
-        assert!(with(&|m| m.effects.cut = true));
+        assert!(!with(&|_| ()));
+        assert!(with(&|m| m.walked = Walked::unread("the walk ends")));
         assert!(with(&|m| {
             m.selectors = vec![mixin_handlers::Selector::Exact {
                 name: "getBlock".into(),
@@ -4366,20 +4277,23 @@ mod tests {
             mixin_handlers::Owner::Class(HOLDER.into()),
         ] {
             assert!(with(&|m| {
-                m.effects.writes.insert(mixin_handlers::FieldKey {
-                    owner: owner.clone(),
-                    name: "owner".into(),
-                    descriptor: "Ljava/lang/Object;".into(),
+                m.walked = Walked::of(Effects {
+                    writes: [mixin_handlers::FieldKey {
+                        owner: owner.clone(),
+                        name: "owner".into(),
+                        descriptor: "Ljava/lang/Object;".into(),
+                    }]
+                    .into(),
+                    ..Effects::default()
                 });
             }));
         }
     }
 
-    /// The same for `Blocks.X.defaultBlockState()`: an unreviewed reflection
-    /// hooks it, and a reviewed one excuses no store of the default, no call
-    /// that registers one on the block, no handler on the getter, no unread code.
+    /// The same for `Blocks.X.defaultBlockState()`: unread code, a store of the default, a call
+    /// that registers one on the block and a handler on the getter hook it.
     #[test]
-    fn a_reviewed_reflection_excuses_no_change_of_a_default() {
+    fn an_unread_handler_changes_a_default_state() {
         let Some(mut session) = probe_session(
             "Block",
             "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
@@ -4391,19 +4305,20 @@ mod tests {
         assert!(answers_hooked(&ctx)[2]);
         let lookup = |name: &str| ctx.runtime.mixin_class(name);
         let summary = mixin_handlers::summarize("demo/Probe", &lookup);
-        assert!(summary.members.iter().any(|m| m.effects.reflective()));
-        let changed = |summary: &mixin_handlers::MixinSummary, kept| {
-            DEFAULT_STATE.changed_by(BLOCK_CLASS, summary, lookup("demo/Probe"), kept)
+        let changed = |summary: &mixin_handlers::MixinSummary| {
+            DEFAULT_STATE.changed_by(BLOCK_CLASS, summary, lookup("demo/Probe"))
         };
-        assert!(changed(&summary, false));
-        assert!(!changed(&summary, true));
+        assert!(changed(&summary));
         let with = |edit: &dyn Fn(&mut mixin_handlers::MemberSummary)| {
             let mut summary = (*summary).clone();
-            let handler = summary.members.iter_mut().find(|m| m.name == "h");
-            edit(handler.unwrap());
-            changed(&summary, true)
+            let handler = summary.members.iter_mut().find(|m| m.name == "h").unwrap();
+            assert!(handler.walked.read().is_err());
+            handler.walked = Walked::no_code();
+            edit(handler);
+            changed(&summary)
         };
-        assert!(with(&|m| m.effects.cut = true));
+        assert!(!with(&|_| ()));
+        assert!(with(&|m| m.walked = Walked::unread("the walk ends")));
         assert!(with(&|m| {
             m.selectors = vec![mixin_handlers::Selector::Exact {
                 name: "defaultBlockState".into(),
@@ -4417,83 +4332,30 @@ mod tests {
             (mixin_handlers::Owner::Class("demo/ModBlock".into()), false),
         ] {
             let call = with(&|m| {
-                m.effects.calls.insert(mixin_handlers::CallKey {
-                    opcode: 0xb6,
-                    owner: owner.clone(),
-                    name: "registerDefaultState".into(),
-                    descriptor: format!("({STATE_DESC})V"),
+                m.walked = Walked::of(Effects {
+                    calls: [mixin_handlers::CallKey {
+                        opcode: 0xb6,
+                        owner: owner.clone(),
+                        name: "registerDefaultState".into(),
+                        descriptor: format!("({STATE_DESC})V"),
+                    }]
+                    .into(),
+                    ..Effects::default()
                 });
             });
             assert_eq!(call, hooked, "{owner:?}");
             let store = with(&|m| {
-                m.effects.writes.insert(mixin_handlers::FieldKey {
-                    owner: owner.clone(),
-                    name: DEFAULT_FIELD.into(),
-                    descriptor: STATE_DESC.into(),
+                m.walked = Walked::of(Effects {
+                    writes: [mixin_handlers::FieldKey {
+                        owner: owner.clone(),
+                        name: DEFAULT_FIELD.into(),
+                        descriptor: STATE_DESC.into(),
+                    }]
+                    .into(),
+                    ..Effects::default()
                 });
             });
             assert_eq!(store, hooked, "{owner:?}");
-        }
-    }
-
-    /// Run with DECAF_BLOCK_CACHE_JARS pointing at the 26.3 pack. Puzzles Lib's
-    /// and Open Parties and Claims' real Mixins on Block, whose reflection was
-    /// reviewed for a block's default, leave `Blocks.X.defaultBlockState()`
-    /// answered. Other bytes in the Mixin or a class the review read do not.
-    #[test]
-    #[ignore = "requires the 26.3 client jars"]
-    fn real_reviewed_block_mixins_keep_a_default_state_from_a_block_id() {
-        use std::io::Read;
-        let root = std::path::PathBuf::from(std::env::var_os("DECAF_BLOCK_CACHE_JARS").unwrap());
-        for (jar, package, mixin, helpers) in [
-            (
-                "puzzleslib-v26.3.19-mc26.3.x+fabric.jar",
-                "fuzs/puzzleslib/fabric/mixin",
-                "BlockFabricMixin",
-                [
-                    "fuzs/puzzleslib/fabric/api/event/v1/FabricLevelEvents",
-                    "fuzs/puzzleslib/fabric/api/event/v1/core/FabricEventFactory",
-                ],
-            ),
-            (
-                "open-parties-and-claims-fabric-26.3-0.34.1.jar",
-                "xaero/pac/common/mixin",
-                "MixinFabricBlock",
-                [
-                    "xaero/pac/common/server/core/ServerCore",
-                    "xaero/pac/common/reflect/Reflection",
-                ],
-            ),
-        ] {
-            let file = std::fs::File::open(root.join(jar)).unwrap();
-            let mut zip = zip::ZipArchive::new(file).unwrap();
-            let mut classes = std::collections::BTreeMap::new();
-            for name in std::iter::once(format!("{package}/{mixin}"))
-                .chain(helpers.iter().map(|name| name.to_string()))
-            {
-                let mut bytes = Vec::new();
-                let mut entry = zip.by_name(&format!("{name}.class")).unwrap();
-                entry.read_to_end(&mut bytes).unwrap();
-                classes.insert(name, bytes);
-            }
-            let config =
-                serde_json::json!({"package": package.replace('/', "."), "mixins": [mixin]})
-                    .to_string();
-            let hooked = |classes: &std::collections::BTreeMap<String, Vec<u8>>| {
-                let mut session = session_linking(
-                    &classes_jar(classes, &config),
-                    StdHost::with_counted_history(),
-                );
-                let ctx = session.enter();
-                assert_eq!(ctx.runtime.selected_mixins_targeting(BLOCK_CLASS).len(), 1);
-                answers_hooked(&ctx)[2]
-            };
-            assert!(!hooked(&classes), "{mixin}");
-            for name in classes.keys() {
-                let mut changed = classes.clone();
-                changed.get_mut(name).unwrap()[5] ^= 1;
-                assert!(hooked(&changed), "{name}");
-            }
         }
     }
 
@@ -4562,7 +4424,10 @@ mod tests {
             )
         };
         let mut first = true;
-        for (name, target, body, on_block, on_air) in [
+        let mut wrong = Vec::new();
+        // Whether `getBlock`, `isAir` and the default are hooked. A handler that calls the game is
+        // not read, so on a class of the graph it hooks every answer that rests on the class.
+        for (name, target, body, answers) in [
             (
                 "constructor @ModifyVariable",
                 base,
@@ -4570,8 +4435,7 @@ mod tests {
                     "@ModifyVariable(method = \"<init>\", at = @At(value = \"INVOKE\", target = \"Lnet/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase;asState()Lnet/minecraft/world/level/block/state/BlockState;\"))\n\
                      private {P} h({P} p) {{ return p; }}"
                 ),
-                true,
-                true,
+                [true, true, false],
             ),
             (
                 "constructor LocalRef",
@@ -4580,8 +4444,7 @@ mod tests {
                     "@Inject(method = \"<init>\", at = @At(value = \"INVOKE\", target = \"asState\"))\n\
                      private void h(CallbackInfo ci, com.llamalad7.mixinextras.sugar.ref.LocalRef<{P}> p) {{ p.set(null); }}"
                 ),
-                true,
-                true,
+                [true, true, false],
             ),
             (
                 "air() before the copy",
@@ -4590,8 +4453,7 @@ mod tests {
                     "@Shadow @Final protected Object owner;\n{}",
                     inject("<init>", "RETURN", "((Block) owner).properties().air();")
                 ),
-                false,
-                true,
+                [true, true, false],
             ),
             (
                 "air() on new properties",
@@ -4600,8 +4462,7 @@ mod tests {
                     "@Inject(method = \"of\", at = @At(\"RETURN\"))\n\
                      private static void h(org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<{P}> cir) {{ {P}.of().air(); }}"
                 ),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "air() after registration",
@@ -4612,8 +4473,7 @@ mod tests {
                     "net.minecraft.world.level.block.Blocks.STONE.properties().air();",
                 )
                 .replace("private void", "private static void"),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "air() in a block's constructor",
@@ -4623,36 +4483,31 @@ mod tests {
                     "RETURN",
                     "((Block) (Object) this).properties().air();",
                 ),
-                false,
-                true,
+                [false, true, true],
             ),
             (
                 "other properties registered",
                 blocks,
                 modify_arg(P, &format!("return {P}.of();")),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "properties of either branch",
                 blocks,
                 modify_arg(P, &format!("return p == null ? {P}.of() : p.sound(null);")),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "another factory",
                 blocks,
                 modify_arg("java.util.function.Function<Object, Object>", "return p;"),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "air() skipped",
                 blocks,
                 redirect("air()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "register cancelled",
@@ -4660,15 +4515,13 @@ mod tests {
                 "@Inject(method = \"register\", at = @At(\"HEAD\"), cancellable = true)\n\
                  private static void h(CallbackInfo ci) { }"
                     .into(),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "register overwritten",
                 blocks,
                 "private static Block register(Object id) { return null; }".into(),
-                false,
-                true,
+                [false, true, false],
             ),
             (
                 "BlockBehaviour's argument replaced",
@@ -4677,24 +4530,28 @@ mod tests {
                     "@ModifyVariable(method = \"<init>\", at = @At(\"HEAD\"), argsOnly = true)\n\
                      private static {P} h({P} p) {{ return {P}.of(); }}"
                 ),
-                false,
-                true,
+                [false, true, false],
             ),
-            // Controls. debugify's and sodium's `@ModifyArg` on Blocks.<clinit>
-            // return the properties they are given, through a setter.
+            // debugify's and sodium's `@ModifyArg` on Blocks.<clinit> return the properties they
+            // are given, through a setter of the game's that nobody read.
             (
                 "own properties",
                 blocks,
                 modify_arg(P, "return p.sound(\"copper\");"),
-                false,
-                false,
+                [false, true, false],
+            ),
+            // Controls.
+            (
+                "the properties it is given",
+                blocks,
+                modify_arg(P, "return p;"),
+                [false, false, false],
             ),
             (
                 "a number",
                 blocks,
                 modify_arg("float", "return p * 2;"),
-                false,
-                false,
+                [false, false, false],
             ),
             (
                 "another call replaced",
@@ -4702,8 +4559,7 @@ mod tests {
                 redirect(
                     "sound(Ljava/lang/Object;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
                 ),
-                false,
-                false,
+                [false, false, false],
             ),
             // Fabric API's.
             (
@@ -4711,29 +4567,25 @@ mod tests {
                 blocks,
                 inject("<clinit>", "TAIL", "Counter.bump();")
                     .replace("private void", "private static void"),
-                false,
-                false,
+                [false, false, false],
             ),
             (
                 "helper no block is made with",
                 blocks,
                 "private static Boolean never(Object s) { return true; }".into(),
-                false,
-                false,
+                [false, false, false],
             ),
             (
                 "other Block method",
                 "Block",
                 inject("playerDestroy", "HEAD", ""),
-                false,
-                false,
+                [false, false, false],
             ),
             (
                 "Block constructor",
                 "Block",
                 inject("<init>", "RETURN", "Counter.bump();"),
-                false,
-                false,
+                [false, false, false],
             ),
         ] {
             let Some(hooked) = hooked_answers(target, &body) else {
@@ -4741,15 +4593,18 @@ mod tests {
                 return;
             };
             first = false;
-            assert_eq!(hooked, [on_block, on_air, false], "{name}");
+            if hooked != answers {
+                wrong.push(format!("{name}: {hooked:?}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Follow-up review P2-4: `Blocks.X.defaultBlockState()` is answered from
     /// the block id. A handler on it, or a store of another block's state in
-    /// the field it returns, changes that; a `registerDefaultState` handler
-    /// that changes a property of the block's own state (Snow! Real Magic!'s
-    /// and Kiwi's shapes) does not change what is answered from the default.
+    /// the field it returns, changes that. So may a `registerDefaultState` handler
+    /// that asks the game or its settings for the state it stores (Snow! Real
+    /// Magic!'s and Kiwi's shapes).
     #[test]
     fn review_p3_a_default_state_from_a_block_id_is_hooked() {
         let on_register = |store: &str| {
@@ -4761,13 +4616,15 @@ mod tests {
             )
         };
         let mut first = true;
-        for (name, body, hooked) in [
+        let mut wrong = Vec::new();
+        // Whether `isAir` and the default are hooked: both by a handler nobody read.
+        for (name, body, answers) in [
             (
                 "handler on the getter",
                 "@Inject(method = \"defaultBlockState\", at = @At(\"HEAD\"), cancellable = true)\n\
                  private void h(CallbackInfo ci) { }"
                     .to_owned(),
-                true,
+                [false, true],
             ),
             (
                 "store from another method",
@@ -4775,13 +4632,13 @@ mod tests {
                  @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { this.defaultBlockState = null; }"
                     .into(),
-                true,
+                [false, true],
             ),
             (
                 "setter accessor",
                 "@org.spongepowered.asm.mixin.gen.Accessor(\"defaultBlockState\") public abstract void put(BlockState s);"
                     .into(),
-                true,
+                [false, true],
             ),
             (
                 "call of the setter from another method",
@@ -4789,73 +4646,82 @@ mod tests {
                  @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
                  private void h(CallbackInfo ci) { this.registerDefaultState(null); }"
                     .into(),
-                true,
+                [true, true],
             ),
             (
                 "invoker of the setter",
                 "@org.spongepowered.asm.mixin.gen.Invoker(\"registerDefaultState\") public abstract void put(BlockState s);"
                     .into(),
-                true,
+                [false, true],
             ),
             (
                 "another block's state",
                 on_register(
                     "defaultBlockState = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();",
                 ),
-                true,
+                [true, true],
             ),
             (
                 "a state from nowhere known",
                 on_register("defaultBlockState = Settings.other();"),
-                true,
+                [false, true],
             ),
             (
                 "a cast joined from two branches",
                 on_register(
                     "defaultBlockState = (BlockState) (s == null ? new java.util.ArrayList<Object>().get(0) : s.setValue(null, null));",
                 ),
-                true,
+                [true, true],
             ),
             (
                 "another block's field",
                 on_register("((Probe) new java.util.ArrayList<Object>().get(0)).defaultBlockState = s;"),
-                true,
+                [true, true],
             ),
             (
-                "store from a nested class",
-                on_register("Object o = new Runnable() { public void run() { defaultBlockState = null; } };"),
-                true,
+                "store from a nested class others run",
+                on_register("new Thread(new Runnable() { public void run() { defaultBlockState = null; } }).start();"),
+                [true, true],
             ),
-            // Controls.
+            // They call the game to choose the state.
             (
                 "Snow! Real Magic!",
                 on_register(
                     "if (s.hasProperty(Layers.LAYERS)) { defaultBlockState = (BlockState) s.setValue(Layers.LAYERS, 0); }",
                 ),
-                false,
+                [true, true],
             ),
             (
                 "Kiwi",
                 on_register(
                     "Settings t = Settings.of(this); if (t != null) { defaultBlockState = t.tune(defaultBlockState); }",
                 ),
-                false,
+                [true, true],
             ),
-            ("no store", on_register("Counter.bump();"), false),
+            // Controls.
+            (
+                "store from a nested class nobody runs",
+                on_register("Object o = new Runnable() { public void run() { defaultBlockState = null; } };"),
+                [false, false],
+            ),
+            ("no store", on_register("Counter.bump();"), [false, false]),
             (
                 "getter accessor",
                 "@org.spongepowered.asm.mixin.gen.Accessor(\"defaultBlockState\") public abstract BlockState get();"
                     .into(),
-                false,
+                [false, false],
             ),
         ] {
-            let Some(answers) = hooked_answers("Block", &body) else {
+            let Some(hooked) = hooked_answers("Block", &body) else {
                 assert!(first, "{name}: fixture did not compile");
                 return;
             };
             first = false;
-            assert_eq!(answers, [false, false, hooked], "{name}");
+            if hooked[1..] != answers || hooked[0] {
+                wrong.push(format!("{name}: {hooked:?}"));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         // Only a block known by its id is answered so.
         let r = MethodRef {
             owner: BLOCK_CLASS.into(),
@@ -5161,18 +5027,17 @@ mod tests {
             Some(ctx.block_hooks(&ctor, &[]).unwrap())
         };
         let values = "@Shadow @Final private Comparable<?>[] propertyValues;\n\
-             static void later(Object o) { }\n\
              @Inject(method = \"getValues\", at = @At(\"HEAD\"))\n";
         let mut first = true;
         for (name, body, graph) in [
             (
                 "anonymous store into a graph array",
-                "private void h(CallbackInfo ci) { later(new Runnable() { public void run() { propertyValues[0] = null; } }); }",
+                "private void h(CallbackInfo ci) { new Runnable() { public void run() { propertyValues[0] = null; } }.run(); }",
                 true,
             ),
             (
                 "inherited from a nested superclass",
-                "private void h(CallbackInfo ci) { later(new Leaf()); }\n\
+                "private void h(CallbackInfo ci) { new Leaf().run(); }\n\
                  private class Base { public void run() { propertyValues[0] = null; } }\n\
                  private class Leaf extends Base { }",
                 true,
@@ -5185,22 +5050,27 @@ mod tests {
             ),
             (
                 "created inside another nested class",
-                "private void h(CallbackInfo ci) { later(new Runnable() { public void run() { later(new Runnable() { public void run() { propertyValues[0] = null; } }); } }); }",
+                "private void h(CallbackInfo ci) { new Runnable() { public void run() { new Runnable() { public void run() { propertyValues[0] = null; } }.run(); } }.run(); }",
                 true,
             ),
             (
                 "reflection in a nested class",
-                "private void h(CallbackInfo ci) { later(new Runnable() { public void run() { try { Helper.poke(this); } catch (Exception e) { } } }); }",
+                "private void h(CallbackInfo ci) { new Runnable() { public void run() { try { Helper.poke(this); } catch (Exception e) { } } }.run(); }",
                 true,
             ),
             (
                 "harmless nested class",
-                "private void h(CallbackInfo ci) { later(new Runnable() { int[] own = new int[1]; public void run() { own[0]++; Counter.bump(); ((Resettable) (Object) this).reset(); } }); }",
+                "private void h(CallbackInfo ci) { new Runnable() { public void run() { Counter.bump(); } }.run(); }",
                 false,
             ),
             (
+                "a nested class that calls what nobody knows",
+                "private void h(CallbackInfo ci) { new Object() { void go() { ((Resettable) (Object) this).reset(); } }.go(); }",
+                true,
+            ),
+            (
                 "another mod class",
-                "private void h(CallbackInfo ci) { later(new Helper()); }",
+                "private void h(CallbackInfo ci) { new Helper(); }",
                 false,
             ),
         ] {
@@ -5220,12 +5090,12 @@ mod tests {
             let body = format!(
                 "@Shadow private BlockState defaultBlockState;\n\
                  @Shadow protected abstract void registerDefaultState(BlockState s);\n\
-                 static void later(Object o) {{ }}\n\
                  @Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
-                 private void h(CallbackInfo ci) {{ later(new Runnable() {{ public void run() {{ {run} }} }}); }}"
+                 private void h(CallbackInfo ci) {{ new Runnable() {{ public void run() {{ {run} }} }}.run(); }}"
             );
             let hooks = hooks_for("Block", &body).unwrap();
-            assert!(!hooks.graph, "{name}");
+            // A call of the game's own method is not read.
+            assert_eq!(hooks.graph, name == "method call", "{name}");
             assert_eq!(hooks.register, register, "{name}");
         }
     }
@@ -6947,8 +6817,7 @@ mod tests {
         }
     }
 
-    /// A verdict belongs to the exact chain: another base, or a class in it
-    /// that registers a default later, is judged on its own.
+    /// A verdict belongs to the exact chain: another base is judged on its own.
     #[test]
     fn a_kept_block_verdict_belongs_to_its_chain() {
         let opaque = "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
@@ -6957,16 +6826,20 @@ mod tests {
              private void h(CallbackInfo ci) { }";
         let vanilla = chain_of(&[BLOCK_CLASS, BEHAVIOUR]);
         let plain = chain_of(&["demo/ModBlock", BLOCK_CLASS, BEHAVIOUR]);
-        let resets = chain_of(&["demo/ResetBlock", BLOCK_CLASS, BEHAVIOUR]);
-        let unknown = chain_of(&[
+        let flower = chain_of(&[
             "net/minecraft/world/level/block/TallFlowerBlock",
             BLOCK_CLASS,
             BEHAVIOUR,
         ]);
         let fences = chain_of(&[FENCE, BLOCK_CLASS, BEHAVIOUR]);
         for (target, body, changed) in [
-            ("Block", opaque, &resets),
-            ("net.minecraft.world.level.block.FenceBlock", fence, &fences),
+            // Nobody read this handler: every chain has `Block`.
+            ("Block", opaque, None),
+            (
+                "net.minecraft.world.level.block.FenceBlock",
+                fence,
+                Some(&fences),
+            ),
         ] {
             let Some(mut session) = probe_session(target, body) else {
                 return;
@@ -6974,89 +6847,54 @@ mod tests {
             let mut ctx = session.enter();
             let ctor = block_ctor(BLOCK_CLASS);
             for round in 0..2 {
-                for bases in [&vanilla, &plain, &resets, &fences, &unknown] {
+                for bases in [&vanilla, &plain, &fences, &flower] {
                     let hooks = ctx.block_hooks(&ctor, bases).unwrap();
                     assert_eq!(hooks, proved_now(&ctx, &ctor, bases), "{bases:?} {round}");
-                    // Neither class has a host table row. Only FenceBlock is
-                    // covered by the separate 26.3 constructor scan.
-                    if bases == &fences || bases == &unknown {
-                        let owner = bases[0].as_str();
-                        assert!(ctx.runtime.class(owner).is_none());
-                        assert!(crate::runtime::interface_mixins::vanilla_supertypes(owner).is_none());
-                        assert_eq!(ctx.chain_registers_later(&ctor, bases), bases == &unknown);
-                    }
                     assert_eq!(
                         hooks.graph || hooks.register,
-                        bases == changed || (target == "Block" && bases == &unknown),
+                        changed.is_none_or(|changed| bases == changed),
                         "{target} {bases:?}"
                     );
                 }
-                assert_eq!(kept(&ctx), 5, "{target}");
+                assert_eq!(kept(&ctx), 4, "{target}");
             }
             // The order of the chain and the constructor's owner are part of it.
             let mut turned = fences.clone();
             turned.reverse();
             ctx.block_hooks(&ctor, &turned).unwrap();
-            assert_eq!(kept(&ctx), 6);
+            assert_eq!(kept(&ctx), 5);
             ctx.block_hooks(&block_ctor(FENCE), &fences).unwrap();
-            assert_eq!(kept(&ctx), 7);
+            assert_eq!(kept(&ctx), 6);
         }
     }
 
-    /// Farmer's Delight's WildRiceBlock chain. A handler with an unknown call
-    /// keeps the default only while no class of the chain may register one
-    /// later. The host table has neither vanilla class between the mod's and
-    /// Block, so the pinned facts decide, for exactly those two.
+    /// Farmer's Delight's WildRiceBlock chain. A handler nobody read to its end hooks it,
+    /// whatever its classes call. The same handler without the unknown call does not.
     #[test]
-    fn verified_block_double_plant_chain_registers_only_in_constructors() {
+    fn an_unread_gameplay_handler_hooks_every_chain() {
         use super::super::bases;
-        const VEGETATION: &str = "net/minecraft/world/level/block/VegetationBlock";
-        const TALL_FLOWER: &str = "net/minecraft/world/level/block/TallFlowerBlock";
-        let opaque = "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
-             private void h(CallbackInfo ci) { ((Resettable) (Object) this).reset(); }";
-        let Some(mut session) = probe_session("Block", opaque) else {
-            return;
-        };
-        for class in [
+        let chain = chain_of(&[
+            "demo/ModBlock",
             bases::DOUBLE_PLANT,
-            VEGETATION,
-            bases::LANTERN,
-            bases::MULTIFACE,
-            bases::MULTIFACE_SPREADEABLE,
-            TURTLE_EGG,
-            super::super::ENTITY_BASE,
-            "net/minecraft/world/level/block/HorizontalDirectionalBlock",
-        ] {
-            assert!(session.enter().pinned_constructor_registers(class));
-        }
-        for class in [
-            TALL_FLOWER,
-            "net/minecraft/world/level/block/WeatheringLanternBlock",
-        ] {
-            assert!(!session.enter().pinned_constructor_registers(class));
-        }
-        for class in [bases::DOUBLE_PLANT, VEGETATION] {
-            assert!(crate::runtime::interface_mixins::vanilla_supertypes(class).is_none());
-        }
+            "net/minecraft/world/level/block/VegetationBlock",
+            BLOCK_CLASS,
+            BEHAVIOUR,
+        ]);
         let ctor = block_ctor(bases::DOUBLE_PLANT);
-        let vanilla = [bases::DOUBLE_PLANT, VEGETATION, BLOCK_CLASS, BEHAVIOUR];
-        let below = |class: &str| chain_of(&[&[class][..], &vanilla[..]].concat());
-        let plant = chain_of(&vanilla);
-        for (chain, later) in [
-            (&plant, false),
-            (&below("demo/ModBlock"), false),
-            (&below("demo/ResetBlock"), true),
-            // Not pinned, whatever its superclasses are.
-            (&below(TALL_FLOWER), true),
+        for (call, hooked) in [
+            ("((Resettable) (Object) this).reset();", true),
+            ("ci.isCancelled();", false),
         ] {
-            let mut ctx = session.enter();
-            assert_eq!(ctx.chain_registers_later(&ctor, chain), later, "{chain:?}");
-            let hooks = ctx.block_hooks(&ctor, chain).unwrap();
-            assert_eq!(hooks.register, later, "{chain:?}");
+            let body = format!(
+                "@Inject(method = \"playerDestroy\", at = @At(\"HEAD\"))\n\
+                 private void h(CallbackInfo ci) {{ {call} }}"
+            );
+            let Some(mut session) = probe_session("Block", &body) else {
+                return;
+            };
+            let hooks = session.enter().block_hooks(&ctor, &chain).unwrap();
+            assert_eq!((hooks.graph, hooks.register), (hooked, hooked), "{call}");
         }
-        // The facts are about Fabric's game classes.
-        session.host_mut().neoforge_game_classes = Some(true);
-        assert!(session.enter().chain_registers_later(&ctor, &plant));
     }
 
     /// Everything a verdict was proved from makes it unusable when replaced,

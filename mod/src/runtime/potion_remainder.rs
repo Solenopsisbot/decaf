@@ -406,10 +406,9 @@ impl StdHost {
                     .flat_map(|m| &m.summary.members)
                     .filter(|member| member.role == Role::Initializer)
                     .all(|member| {
-                        let effects = &member.effects;
-                        effects.complete()
-                            && !effects.reflective()
-                            && !effects.may_call("craftRemainder")
+                        member.walked.read().is_ok_and(|effects| {
+                            !effects.calls.iter().any(|c| c.name == "craftRemainder")
+                        })
                     })
             })
     }

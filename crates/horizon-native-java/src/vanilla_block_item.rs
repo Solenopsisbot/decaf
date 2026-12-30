@@ -6,7 +6,10 @@
 //! that gives in ways no gate here proved (three rounds of review found a hole in each). The
 //! table of what `Items.<clinit>` filled (`vanilla_block_items.rs`) answers only the paths that
 //! read it on the integration branch already: a recipe's ingredient, an item stack and the client
-//! frame's item models ([`StdHost::vanilla_block_item_id`]). Those stop as soon as:
+//! frame's item models ([`StdHost::vanilla_block_item_id`]). `BY_BLOCK` is public and `Block.item`
+//! can be made so, so code a handler anywhere in the game's own start calls may write either, and
+//! no walk of one class's Mixins rules that out. Those three are therefore counted too as soon as
+//! the launch selects any game Mixin, and without one they stop as soon as:
 //! - a `BlockItem` was built for the vanilla block. Registering one makes it the block's item
 //!   (Fabric's `BlockItemTracker` calls `registerBlocks`), unless the game had asked before, which
 //!   nothing here knows. So the block counts from the constructor on, registered or not;
@@ -119,7 +122,8 @@ impl StdHost {
     /// constructor, a counted write of a link or a map write could have replaced it. Callers
     /// still check their own receiver and launch evidence.
     pub(crate) fn vanilla_block_item_id(&self, block: &str) -> Option<&'static str> {
-        if self.vanilla_row_replaced(block)
+        if !matches!(*self.game_mixins, GameMixins::Absent)
+            || self.vanilla_row_replaced(block)
             || !self.derived_kept(derived_answers::Derived::BlockItems)
         {
             return None;
@@ -152,6 +156,24 @@ mod tests {
             descriptor: "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V".into(),
         };
         host.note_block_item_blocks(&init, &[block, Value::Ref(None)]);
+    }
+
+    /// The captured row is what `Items.<clinit>` stored with vanilla's code alone. With any
+    /// selection of Mixins, an empty one too, nobody knows what else wrote it.
+    #[test]
+    fn a_vanilla_row_is_answered_only_without_game_mixins() {
+        let mut host = StdHost::new();
+        assert_eq!(
+            host.vanilla_block_item_id("minecraft:stone"),
+            Some("minecraft:stone")
+        );
+        for mixins in [
+            GameMixins::Pending,
+            GameMixins::Selected(std::sync::Arc::default()),
+        ] {
+            host.install_game_mixins(mixins);
+            assert_eq!(host.vanilla_block_item_id("minecraft:stone"), None);
+        }
     }
 
     fn as_item_call() -> MethodRef {

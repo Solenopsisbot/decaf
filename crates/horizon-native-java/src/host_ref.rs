@@ -1002,6 +1002,9 @@ pub(crate) trait Nested {
     }
     /// `String.valueOf(value)`.
     fn text(&mut self, value: &Value) -> Result<Option<String>, NativeError>;
+    /// Whether the text `handle`'s kind spells is the game's under the selected Mixins
+    /// ([`crate::game_text`]). Every context says, so no route to a text forgets to ask.
+    fn text_kept(&mut self, handle: &HostRef) -> bool;
     /// The vanilla JSON a chat component holds now (its host's state,
     /// `host_component.rs`); `None` where this context cannot read the
     /// host's table (the caller counts).
@@ -4627,8 +4630,12 @@ impl HostRef {
         self.kind.info().methods
     }
 
-    /// `toString()`; `None` when `nested` cannot print a held value.
+    /// `toString()`; `None` when `nested` cannot print a held value, or a selected Mixin may
+    /// change the text.
     pub(crate) fn to_string(&self, nested: &mut dyn Nested) -> Result<Option<String>, NativeError> {
+        if !nested.text_kept(self) {
+            return Ok(None);
+        }
         (self.methods().to_string)(self, nested)
     }
 

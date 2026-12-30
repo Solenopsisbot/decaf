@@ -103,8 +103,7 @@ impl StdHost {
             && self.game_field_untouched_beside(SOURCE, "silent", "Z", &|mixin| mixin == CARPET)
             && selection.on(SOURCE).iter().all(|m| {
                 let s = &*m.summary;
-                s.opaque.is_none()
-                    && (s.mixin == CARPET || !s.all_effects().may_write("silent", "Z"))
+                s.opaque.is_none() && (s.mixin == CARPET || !s.may_write("silent", "Z"))
             })
     }
 }

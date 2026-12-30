@@ -28,7 +28,6 @@ mod vanilla_states;
 pub(crate) mod walls;
 // For the pinned class hashes `crate::runtime::graph_mixins` checks.
 pub(crate) mod sha256;
-pub(crate) use client_graph::declared_statics_kept;
 pub use created::{EnumPlan, factory};
 pub(crate) use hook_memo::HookMemo;
 pub use hooks::{BlockHooks, block_state_answer};
@@ -767,6 +766,19 @@ pub(crate) fn property_code_kept(
         && file.is_some_and(|f| bases::property_code_kept(summary, f))
 }
 
+/// Whether `member` of `file` is known to the last instruction to cache the components of the new
+/// `Vec3i` that `Direction.<clinit>` passes to its constructor in fields of the Mixin's own
+/// ([`initializers::direction_cache`]). It is judged by those instructions, not by the walk.
+pub(crate) fn direction_cache(
+    file: Option<&ClassFile>,
+    member: &crate::runtime::mixin_handlers::MemberSummary,
+) -> bool {
+    file.is_some_and(|file| {
+        file.method(&member.name, &member.descriptor)
+            .is_some_and(|m| initializers::direction_cache(file, m).is_some())
+    })
+}
+
 /// The registry id of the vanilla block `value` names, and the class 26.3 gives it where that is
 /// known ([`crate::runtime::vanilla_blocks::block_class`]; [`StdHost::game_block_class_exact`] says whether
 /// the launch's Mixins keep it). `None` for any other value: a jar's own block is its
@@ -941,10 +953,11 @@ impl StdHost {
                 self.pack_mixin_configs(target).is_empty()
                     && self.block_plugins_harmless(target)
                     && selection.on(target).iter().all(|m| {
-                        m.property_code_kept
-                            && bases::keeps_property_values(&m.summary, &|owner, name, desc| {
-                                self.property_getter_exact(owner, name, desc)
-                            })
+                        bases::keeps_property_values(
+                            &m.summary,
+                            m.property_code_kept,
+                            &|owner, name, desc| self.property_getter_exact(owner, name, desc),
+                        )
                     })
             })
     }
@@ -965,7 +978,6 @@ pub(crate) fn feed_cache_schema(sink: &mut dyn FnMut(&[u8])) {
         sink(method.as_bytes());
     }
     sink(bases::VEC3I.as_bytes());
-    client_graph::feed_cache_schema(sink);
 }
 
 /// w1220-p1b: [`bases`]' javap-pinned `ClinitReach` for a game class, for the host's
@@ -982,8 +994,7 @@ impl HostContext<'_, '_> {
     /// Otherwise (the configured CLI launch fills only the runtime's
     /// selection) it is mixed when any Mixin real Mixin weaves into it may
     /// change its declared statics or `getstatic` resolution through it
-    /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`], through
-    /// [`declared_statics_kept`] as at the launch's gate). A duck
+    /// ([`mixin_handlers::MixinSummary::keeps_declared_statics`]). A duck
     /// Mixin adding a fieldless interface and methods keeps them.
     ///
     /// BlockStateProperties is also mixed when a Mixin on a class its
@@ -1021,14 +1032,38 @@ impl HostContext<'_, '_> {
             selected.iter().any(|mixin| {
                 !self.graph_proofs(class, mixin).plugin_harmless
                     || !(self.wall_shape_cache(class, mixin)
-                        || declared_statics_kept(
-                            class,
-                            &crate::runtime::mixin_handlers::summarize(mixin, &lookup),
-                            &lookup,
-                            &reach,
-                        ))
+                        || self
+                            .handler_summary(class, mixin)
+                            .keeps_declared_statics(&lookup, &reach))
             })
         }
+    }
+
+    /// What the members of `mixin`, one of those real Mixin weaves into `target`, do. A mod class
+    /// some Mixin edits is not read, and neither is code another Mixin on `target` may change.
+    pub(super) fn handler_summary(
+        &self,
+        target: &str,
+        mixin: &str,
+    ) -> std::sync::Arc<crate::runtime::mixin_handlers::MixinSummary> {
+        use crate::runtime::mixin_handlers::{beside_edits, summarize};
+        let lookup = |name: &str| self.runtime.mixin_class(name);
+        let edited = |name: &str| self.runtime.mixed_for_proof(name);
+        let read = |mixin: &str| summarize(mixin, &beside_edits(mixin, &lookup, &edited));
+        let mut summary = read(mixin);
+        let why = match self.judged_mixins(target) {
+            None => Some(format!("the Mixins on {target} are not all known")),
+            Some(all) => all
+                .iter()
+                .filter(|other| *other != mixin)
+                .find_map(|other| crate::runtime::game_mixin_gate::disturbs(&read(other), &summary, target)),
+        };
+        if let Some(why) = why {
+            let summary = std::sync::Arc::make_mut(&mut summary);
+            summary.refuse_members(&why);
+            summary.opaque.get_or_insert(why);
+        }
+        summary
     }
 
     /// Whether a Mixin on a single [`bases::PROPERTY_VALUE_CLASSES`] class may
@@ -1051,10 +1086,13 @@ impl HostContext<'_, '_> {
         // An index entry with no class Mixin behind it is not readable here.
         (selected.is_empty() && self.runtime.mixed_for_proof(class))
             || selected.iter().any(|mixin| {
-                let summary = crate::runtime::mixin_handlers::summarize(mixin, &lookup);
+                let summary = self.handler_summary(class, mixin);
                 !self.graph_proofs(class, mixin).plugin_harmless
-                    || !lookup(mixin).is_some_and(|file| bases::property_code_kept(&summary, file))
-                    || !bases::keeps_property_values(&summary, &method_exact)
+                    || !bases::keeps_property_values(
+                        &summary,
+                        lookup(mixin).is_some_and(|file| bases::property_code_kept(&summary, file)),
+                        &method_exact,
+                    )
             })
     }
 

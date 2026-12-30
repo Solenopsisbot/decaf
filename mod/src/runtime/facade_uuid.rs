@@ -84,7 +84,10 @@ fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
     let changes = |member: &MemberSummary| {
         let runs_in = |(name, descriptor)| may_run_in(member, owner, name, descriptor);
         let generated = matches!(member.role, Role::Accessor | Role::Invoker);
-        member.effects.cut || [GET, GET_TEXT, SET].into_iter().any(runs_in)
+        let Ok(effects) = member.walked.read() else {
+            return true;
+        };
+        [GET, GET_TEXT, SET].into_iter().any(runs_in)
             // A generated method of a getter's name overrides it, whatever it reads.
             || generated
                 && [GET, GET_TEXT].contains(&(member.name.as_str(), member.descriptor.as_str()))
@@ -93,12 +96,12 @@ fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
                 && FIELDS
                     .iter()
                     .any(|(name, _)| member.selectors.iter().any(|s| s.may_select(name)))
-            || member.effects.writes.iter().any(|field| {
+            || effects.writes.iter().any(|field| {
                 FIELDS.contains(&(field.name.as_str(), field.descriptor.as_str()))
                     && on_player(&field.owner)
             })
             // An invoker's call is recorded without a descriptor.
-            || member.effects.calls.iter().any(|call| {
+            || effects.calls.iter().any(|call| {
                 call.name == SET.0
                     && (call.descriptor == SET.1 || call.descriptor.is_empty())
                     && on_player(&call.owner)
@@ -115,7 +118,7 @@ fn changes_uuid(m: &SelectedMixin, owner: &str) -> Option<String> {
         .members
         .iter()
         .find(|member| changes(member))
-        .map(|member| format!("{:?} {}", member.role, member.name))
+        .map(crate::runtime::game_mixin_gate::describe)
 }
 
 impl StdHost {
@@ -498,7 +501,7 @@ mod tests {
         // The unread class may call setUUID.
         let stopped = select(&[("Stopped", ENTITY)]);
         let members = &stopped.on(ENTITY)[0].summary.members;
-        assert!(members.iter().any(|member| member.effects.cut));
+        assert!(members.iter().any(|member| member.walked.read().is_err()));
         assert!(!probe(stopped));
         // A config plugin that may edit the class hides what the Mixin says.
         let mut edited = select(&[("Reads", ENTITY)]);

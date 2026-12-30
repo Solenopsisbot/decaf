@@ -46,8 +46,9 @@
 //!   also be complete and empty there: a refmap can supply a target absent from the bytecode.
 //! * `keep-method`, `keep-field`: no selected Mixin may change these game members, which the
 //!   group's code relies on beyond the graph's own classes.
-//! * `array-cache`: a separately pinned initializer stores only into its own arrays. This
-//!   permits those stores alone, never a read or write of the protected field.
+//! * `array-cache`: a separately pinned initializer stores only into its own arrays. Its exact
+//!   bytes were read by hand, so the walk is not asked. None of its classes may name the protected
+//!   field.
 //! * `absent`: classes a pinned class would act on, had they been there. Not there means neither the
 //!   mods nor the parent class path have it; a copy that cannot be read is not absent.
 //! * No library class the pinned code uses, or that such a class may use, is one a mod replaces.
@@ -465,38 +466,38 @@ fn selected(selection: &Selection, target: &str, mixin: &str) -> bool {
 
 /// Whether a selected Mixin leaves a static method of its target, or a static field the target
 /// stores once in `<clinit>`, as vanilla has it. Stricter than `game_mixin_gate`'s gates, which
-/// answer for a field only with its dataflow pinned.
-fn keeps(m: &SelectedMixin, name: &str, field: bool, own_arrays: bool) -> bool {
+/// answer for a field only with its dataflow pinned. `pinned` says that the Mixin's exact code was
+/// read and never names the field.
+fn keeps(m: &SelectedMixin, name: &str, field: bool, pinned: bool) -> bool {
     let s = &m.summary;
     s.opaque.is_none()
         && !(field && s.mutable.iter().any(|(n, _)| n == name))
         && s.members.iter().all(|member| {
             let selects = |wanted: &str| member.selectors.iter().any(|s| s.may_select(wanted));
-            let effects = &member.effects;
             // A field read could be an array read, which is as good as a write.
             let touches = field
-                && (effects.reflective()
-                    || effects
+                && !pinned
+                && member.walked.read().map_or(true, |effects| {
+                    effects
                         .reads
                         .iter()
                         .chain(&effects.writes)
-                        .any(|f| f.name == name));
+                        .any(|f| f.name == name)
+                });
+            let returns = pinned || member.walked.read().is_ok_and(|effects| !effects.stops);
             match &member.role {
                 Role::Shadow => true,
                 Role::Accessor => !(field && selects(name)),
                 Role::Invoker => true,
                 // Code of the Mixin's own merged into `<clinit>`.
-                Role::StaticInitializer => {
-                    !touches && (!field || (effects.complete() && !effects.array_stores))
-                }
+                Role::StaticInitializer => !touches && (!field || returns),
                 Role::Injector(kind) if field && selects("<clinit>") => {
                     // <clinit> has no arguments. Extra parameters can expose a local
                     // alias of the array without a field reference in this handler.
                     plain_inject(member, kind)
-                        && effects.complete()
+                        && returns
                         && member.descriptor
                             == "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
-                        && (!effects.array_stores || own_arrays)
                         && !touches
                         && !member.points.is_empty()
                         && member
@@ -799,9 +800,22 @@ impl Selection {
                                     "the config of {mixin} may change {owner}.{name}"
                                 ));
                             }
-                            let own_arrays =
-                                field && array_caches.iter().any(|(t, c)| t == owner && c == mixin);
-                            if !keeps(m, name, field, own_arrays) {
+                            let pinned = field
+                                && array_caches.iter().any(|(t, c)| t == owner && c == mixin)
+                                && evidence.names.is_some_and(|names| {
+                                    names.groups.iter().any(|g| {
+                                        g.array_cache.as_ref().is_some_and(|(_, c)| c == mixin)
+                                            && g.classes.keys().all(|class| {
+                                                (evidence.bytes)(class).is_some_and(|b| {
+                                                    b.file().is_some_and(|b| {
+                                                        !b.windows(name.len())
+                                                            .any(|text| text == name.as_bytes())
+                                                    })
+                                                })
+                                            })
+                                    })
+                                });
+                            if !keeps(m, name, field, pinned) {
                                 return Err(format!("{mixin} may change {owner}.{name}"));
                             }
                         }
@@ -1161,6 +1175,10 @@ mod tests {
             "package other; public class Cache { private static final int[] table = {1}; public static void init() {} }",
         ),
         (
+            "other/CacheOfBits.java",
+            "package other; public class CacheOfBits { private static final int[] BITS = {1}; public static void init() {} }",
+        ),
+        (
             "other/OnCache.java",
             "package other; @org.spongepowered.asm.mixin.Mixin(targets = \"other.Cache\") public class OnCache {}",
         ),
@@ -1253,14 +1271,19 @@ mod tests {
             "demo/SetsVersion.java",
             "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class SetsVersion { @Unique private static final Log LOG = new LogBuilder().build(); @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void demo$log(CallbackInfo ci) { LOG.info(\"set\"); net.minecraft.SharedConstants.setVersion(new Object()); } }",
         ),
+        // A handler that is read: it asks its callback alone.
+        (
+            "demo/QuietVersion.java",
+            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class QuietVersion { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void demo$log(CallbackInfo ci) { ci.getId(); } }",
+        ),
         // The same again, but one clears a flag and one may leave `<clinit>` before it is set.
         (
             "demo/ClearsFlag.java",
-            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class ClearsFlag { @Unique private static final Log LOG = new LogBuilder().build(); @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void demo$log(CallbackInfo ci) { LOG.info(\"set\"); net.minecraft.SharedConstants.CHECK_DATA_FIXER_SCHEMA = false; } }",
+            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class ClearsFlag { @Inject(method = \"<clinit>\", at = @At(\"TAIL\")) private static void demo$log(CallbackInfo ci) { ci.getId(); net.minecraft.SharedConstants.CHECK_DATA_FIXER_SCHEMA = false; } }",
         ),
         (
             "demo/SkipsFlag.java",
-            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class SkipsFlag { @Unique private static final Log LOG = new LogBuilder().build(); @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true) private static void demo$log(CallbackInfo ci) { LOG.info(\"set\"); } }",
+            "package demo; import org.spongepowered.asm.mixin.*; import org.spongepowered.asm.mixin.injection.*; import org.spongepowered.asm.mixin.injection.callback.CallbackInfo; @Mixin(net.minecraft.SharedConstants.class) public class SkipsFlag { @Inject(method = \"<clinit>\", at = @At(\"HEAD\"), cancellable = true) private static void demo$log(CallbackInfo ci) { ci.getId(); } }",
         ),
         (
             "demo/NamesLog.java",
@@ -1975,6 +1998,14 @@ mod tests {
             hex(&good.files["other/Cache"])
         );
         assert_eq!(good.judge().1, Vec::<String>::new());
+        // Pinned just as well, but the helper's constants name the field.
+        let names = good.with(|l| {
+            let bytes = compiled("other/CacheOfBits");
+            let old = hex(&l.files["other/Cache"]);
+            l.pins = l.pins.replace(&old, &hex(&bytes));
+            l.files.insert("other/Cache".into(), bytes);
+        });
+        assert!(names.refused().contains("BITS"));
         assert!(
             good.with(|l| l.uncertain.push(mixin))
                 .refused()
@@ -2375,14 +2406,11 @@ mod tests {
     /// statics are not exact under it, but this one keeps its value.
     #[test]
     fn a_pinned_version_mixin_keeps_the_schema_flag_unless_it_may_change_it() {
-        let Some(good) = version_launch() else { return };
-        let host = good.version_host();
-        assert!(!host.game_class_statics_exact(SHARED_CONSTANTS));
-        assert!(host.schema_flag_kept());
-
-        // Pinned just as well, so the version answers stay, but the flag may be off.
-        for mixin in ["demo/ClearsFlag", "demo/SkipsFlag"] {
-            let changes = good.with(|l| {
+        let Some(logs) = version_launch() else { return };
+        // The pinned Mixin calls a logger whose class nobody knows: the flag may be off.
+        assert!(!logs.version_host().schema_flag_kept());
+        let pinned = |mixin: &'static str| {
+            logs.with(|l| {
                 let old = hex(&l.files.remove("demo/VersionMixin").unwrap());
                 let bytes = compiled(mixin);
                 l.pins = l
@@ -2391,7 +2419,16 @@ mod tests {
                     .replace(&old, &hex(&bytes));
                 l.files.insert(mixin.into(), bytes);
                 l.selected = vec![(mixin, SHARED_CONSTANTS)];
-            });
+            })
+        };
+        let good = pinned("demo/QuietVersion");
+        let host = good.version_host();
+        assert!(!host.game_class_statics_exact(SHARED_CONSTANTS));
+        assert!(host.schema_flag_kept());
+
+        // Pinned just as well, so the version answers stay, but the flag may be off.
+        for mixin in ["demo/ClearsFlag", "demo/SkipsFlag"] {
+            let changes = pinned(mixin);
             assert_eq!(changes.judge().0.versions_proven(), 1, "{mixin}");
             assert!(!changes.version_host().schema_flag_kept(), "{mixin}");
         }
@@ -2416,7 +2453,7 @@ mod tests {
             ),
             (
                 "an uncertain plugin decision",
-                good.with(|l| l.uncertain.push("demo/VersionMixin")),
+                good.with(|l| l.uncertain.push("demo/QuietVersion")),
             ),
             (
                 "an incomplete selection",

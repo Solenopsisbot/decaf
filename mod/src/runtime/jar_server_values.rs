@@ -407,7 +407,18 @@ impl<H: Host> Runtime<'_, H> {
     pub(crate) fn jar_server_value_text(&mut self, value: &Value) -> Option<String> {
         let key = self.jar_server_value_key(value)??;
         let class = crate::runtime::jar_object::object_class(value)?;
-        if let Some([x, y, z]) = crate::runtime::server_values::block_pos(&key) {
+        let position = crate::runtime::server_values::block_pos(&key);
+        let kept = self.host.as_std_host().is_none_or(|host| {
+            if position.is_some() {
+                crate::runtime::game_text::position_exact(host)
+            } else {
+                crate::runtime::game_text::level_resource_exact(host)
+            }
+        });
+        if !kept {
+            return None;
+        }
+        if let Some([x, y, z]) = position {
             let name = self.class_simple_name(class)?;
             return Some(format!("{name}{{x={x}, y={y}, z={z}}}"));
         }

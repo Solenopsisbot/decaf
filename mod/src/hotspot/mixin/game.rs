@@ -125,9 +125,11 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
         evidence.incomplete = launch.uncertain_targets;
         evidence.versioned = versioned;
         evidence.refmaps = refmaps;
+        // A Java error leaves the selection unread, a loader without the list leaves it unknown.
+        let opened = super::optional_strings(env, "mutableFields")?;
         let classes = Classes::new(env);
         let lookup = |name: &str| classes.get(name);
-        let (selection, _) = build_or_load(
+        let (mut selection, _) = build_or_load(
             &lookup,
             &|name| supplied(&mut classes.env.borrow_mut(), name),
             &evidence,
@@ -145,6 +147,7 @@ pub(crate) fn install(env: &mut JNIEnv, paths: &[String], mixin_rows: &[String])
             paths,
             cache.as_deref(),
         )?;
+        selection.open_fields(opened);
         Ok(selection)
     })();
     let result = selection.and_then(|selection| {
@@ -529,7 +532,10 @@ fn build_or_load<'a>(
     }
 
     let build_started = std::time::Instant::now();
-    let mut selection = Selection::build(runtime, rows, lookup);
+    // A mod class whose Mixins are not all known has no code a handler's walk could read.
+    let mut selection = Selection::build(runtime, rows, &|name: &str| {
+        lookup(name).filter(|_| !evidence.incomplete.contains(name))
+    });
     selection.mark_incomplete(&evidence.incomplete);
     if !selection.unlisted().is_empty() {
         return Err(format!(

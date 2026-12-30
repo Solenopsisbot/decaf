@@ -288,6 +288,9 @@ mod tests {
         let text = Value::Ref(expect_ref(&block).cloned());
         assert_eq!(host.declare_holder_block("demo:plain", &text), None);
         assert_eq!(host.unknown_host_call_count(), 0);
+        // The id is taken: `MappedRegistry.register` throws.
+        let mut host = StdHost::new();
+        let block = build(&mut host, BLOCK_CLASS, "plain", None, &[]);
         assert!(for_holder(&mut host, &block).is_some());
     }
 

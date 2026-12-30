@@ -781,6 +781,14 @@ impl<H: Host> Runtime<'_, H> {
         _class: &str,
         _method: &str,
     ) -> Result<Option<String>, NativeError> {
+        // The registered name is `Item.toString()`'s while no selected Mixin runs in it.
+        if !self
+            .host
+            .as_std_host()
+            .is_none_or(crate::recipe_models::stack_text_exact)
+        {
+            return Ok(None);
+        }
         if is_empty {
             return Ok(Some("minecraft:air".to_owned()));
         }

@@ -721,6 +721,9 @@ mod tests {
         }
         struct NoNested;
         impl crate::host_ref::Nested for NoNested {
+            fn text_kept(&mut self, _: &crate::host_ref::HostRef) -> bool {
+                true
+            }
             fn hash(&mut self, _: &Value) -> Result<Option<i32>, NativeError> {
                 Ok(None)
             }

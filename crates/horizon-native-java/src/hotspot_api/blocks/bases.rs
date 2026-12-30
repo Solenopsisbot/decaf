@@ -394,43 +394,6 @@ pub(super) fn base(class: &str) -> Option<&'static Base> {
     BASES.iter().find(|b| b.class == class)
 }
 
-/// Classes verified against the 26.3 game jar. A scan of all 11,383
-/// classes found 149 callers of registerDefaultState, all constructors, and
-/// no method handles to it. Restrict this evidence to the reviewed vanilla
-/// bases and ancestors, including ones missing from vanilla_host_methods.
-/// The caller rules out jar replacements. Mixins are judged separately.
-pub(super) fn registers_only_in_constructors(class: &str) -> bool {
-    matches!(
-        class,
-        ENTITY_BASE
-            | HORIZONTAL
-            | BED
-            | ABSTRACT_BED
-            | CHEST
-            | STAINED_GLASS
-            | PIPE
-            | cross_collision::CLASS
-            | CHAIN
-            | DOOR
-            | SLAB
-            | STAIR
-            | WALL
-            | SHULKER
-            | BEEHIVE
-            | DOUBLE_PLANT
-            | VEGETATION
-            | LANTERN
-            | MULTIFACE
-            | MULTIFACE_SPREADEABLE
-            | VINE
-            | TURTLE_EGG
-            | FENCE
-            | ROTATED_PILLAR
-            | "net/minecraft/world/level/block/HalfTransparentBlock"
-            | "net/minecraft/world/level/block/TransparentBlock"
-    )
-}
-
 /// Static aliases of BlockStateProperties fields on these bases, each read
 /// from the declaring class's `<clinit>`: (owner, field, descriptor, source
 /// owner it copies, source field). A source on another vanilla block class
@@ -745,8 +708,10 @@ pub(super) fn property_code_kept(
         let own = |f: &crate::mixin_handlers::FieldKey| {
             f.owner != Owner::Target || initializers::unique(file, &f.name, &f.descriptor)
         };
-        member.effects.writes.iter().all(own)
-            && (!member.effects.array_stores || member.effects.reads.iter().all(own))
+        member
+            .walked
+            .read()
+            .is_ok_and(|effects| effects.writes.iter().all(own))
     })
 }
 
@@ -757,15 +722,16 @@ pub(super) fn property_code_kept(
 /// selector may), except a non-cancellable `RETURN`/`TAIL` `@Inject` on
 /// `<init>` that caches pure `Vec3i` getter values into the Mixin's own added
 /// fields (lithium's `fast_blockpos/DirectionMixin`); its own initializers
-/// bounded with only literal stores ([`property_code_kept`]); and no member storing a field of the target
-/// (other than one the Mixin adds) or an array element read from one. A
-/// Lithium-style overwrite of an unrelated method (`getOpposite`) keeps them.
+/// bounded with only literal stores ([`property_code_kept`], given as `code_kept`); and no member
+/// that is unread or stores a field of the target other than one the Mixin adds. An overwrite of
+/// an unrelated method keeps them, if it is read.
 pub(super) fn keeps_property_values(
     summary: &crate::mixin_handlers::MixinSummary,
+    code_kept: bool,
     method_exact: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
     use crate::mixin_handlers::{FieldKey, Owner, Point, Role, Selector};
-    if summary.opaque.is_some() || !summary.mutable.is_empty() {
+    if !code_kept || summary.opaque.is_some() || !summary.mutable.is_empty() {
         return false;
     }
     let target_field = |field: &FieldKey| match &field.owner {
@@ -779,7 +745,6 @@ pub(super) fn keeps_property_values(
         let Role::Injector(kind) = &member.role else {
             return false;
         };
-        let effects = &member.effects;
         crate::game_mixin_gate::plain_inject(member, kind)
             && !member.selectors.is_empty()
             && member
@@ -791,36 +756,29 @@ pub(super) fn keeps_property_values(
                 .points
                 .iter()
                 .all(|p| matches!(p, Point::Return | Point::Tail))
-            && initializers::bounded(effects)
-            && effects
-                .writes
+            // Its code is known to the last instruction ([`initializers::direction_cache`], which
+            // `code_kept` says of every such member): it calls these three getters, bare field
+            // reads in 26.3 (javap), and stores what they answer in fields the Mixin adds.
+            && ["getX", "getY", "getZ"]
                 .iter()
-                .all(|f| matches!(&f.owner, Owner::Target) && !target_field(f))
-            && effects.calls.iter().all(|call| {
-                // javap 26.3: `Vec3i.getX/getY/getZ()I` are pure field reads;
-                // lithium's `math/fast_blockpos/DirectionMixin` caches them in
-                // its own added fields at `Direction.<init>` RETURN.
-                matches!(
-                    (&call.owner, call.name.as_str(), call.descriptor.as_str()),
-                    (Owner::Class(owner), "getX" | "getY" | "getZ", "()I")
-                        if owner == VEC3I && call.opcode == 0xb6
-                            && method_exact(owner, &call.name, &call.descriptor)
-                )
-            })
+                .all(|name| method_exact(VEC3I, name, "()I"))
     };
     summary.members.iter().all(|member| {
-        let effects = &member.effects;
-        if effects.cut
-            || effects.writes.iter().any(target_field)
-            || (effects.array_stores && effects.reads.iter().any(target_field))
-        {
+        if safe_init_cache(member) {
+            return true;
+        }
+        let Ok(effects) = member.walked.read() else {
+            return false;
+        };
+        if effects.writes.iter().any(target_field) {
             return false;
         }
         match member.role {
             Role::Shadow | Role::Invoker => true,
             Role::Accessor => !member.descriptor.ends_with(")V"),
             // Named for where they are merged: judged by their bodies.
-            Role::Initializer | Role::StaticInitializer => initializers::bounded(effects)
+            Role::Initializer | Role::StaticInitializer => initializers::bounded(&member.walked)
+                .is_some()
                 && effects
                     .writes
                     .iter()
@@ -831,14 +789,11 @@ pub(super) fn keeps_property_values(
                         && c.name == "<init>"
                         && matches!(&c.owner, Owner::Class(owner) if owner == "java/lang/Object")
                 }),
-            _ => {
-                safe_init_cache(member)
-                    || !member.selectors.iter().any(|selector| {
-                        PROPERTY_VALUE_METHODS
-                            .iter()
-                            .any(|name| selector.may_select(name))
-                    })
-            }
+            _ => !member.selectors.iter().any(|selector| {
+                PROPERTY_VALUE_METHODS
+                    .iter()
+                    .any(|name| selector.may_select(name))
+            }),
         }
     })
 }
@@ -896,17 +851,16 @@ pub(super) fn fields(host: &StdHost, mixed: Mixed<'_>, base: &Base) -> Option<Ve
 
 #[cfg(test)]
 mod tests {
-    use crate::mixin_handlers::{Effects, MemberSummary, MixinSummary, Point, Role, Selector};
+    use crate::mixin_handlers::{
+        Effects, FieldKey, MemberSummary, MixinSummary, Owner, Point, Role, Selector, Walked,
+    };
 
-    /// A handler whose closure was cut short may store to the target past the
-    /// cap, so the class's values are not kept on the stores it names.
-    #[test]
-    fn a_cut_closure_keeps_no_property_value() {
-        let summary = |cut: bool| MixinSummary {
+    fn summary(selector: &str, point: Point, cancellable: bool, walked: Walked) -> MixinSummary {
+        MixinSummary {
             mixin: "demo/M".into(),
-            targets: vec!["net/minecraft/T".into()],
+            targets: vec!["net/minecraft/core/Direction".into()],
             interfaces: Vec::new(),
-            added_fields: Vec::new(),
+            added_fields: vec![("offsetX".into(), "I".into())],
             mutable: Vec::new(),
             members: vec![MemberSummary {
                 name: "h".into(),
@@ -914,102 +868,60 @@ mod tests {
                 access: 0,
                 role: Role::Injector("Inject".into()),
                 selectors: vec![Selector::Exact {
-                    name: "tick".into(),
+                    name: selector.into(),
                     descriptor: None,
                 }],
-                points: vec![Point::Head],
-                cancellable: false,
-                effects: Effects {
-                    reflection: ["java/lang/Class#getDeclaredField".to_owned()].into(),
-                    cut,
-                    ..Effects::default()
-                },
+                points: vec![point],
+                cancellable,
+                walked,
             }],
             opaque: None,
-        };
-        assert!(super::keeps_property_values(&summary(false), &|_, _, _| {
-            true
-        }));
-        assert!(!super::keeps_property_values(&summary(true), &|_, _, _| {
-            true
-        }));
+        }
     }
 
+    /// A handler that was not read may store to the target, so the class's values are not kept
+    /// on the stores it names.
     #[test]
-    fn init_return_cache_keeps_property_values_only_when_pure() {
-        use crate::mixin_handlers::{CallKey, FieldKey, Owner};
-        let mk =
-            |point: Point, cancellable: bool, call_name: &str, writes_own: bool| MixinSummary {
-                mixin: "demo/DirectionMixin".into(),
-                targets: vec!["net/minecraft/core/Direction".into()],
-                interfaces: Vec::new(),
-                added_fields: vec![("offsetX".into(), "I".into())],
-                mutable: Vec::new(),
-                members: vec![MemberSummary {
-                    name: "reinit".into(),
-                    descriptor: "()V".into(),
-                    access: 0,
-                    role: Role::Injector("Inject".into()),
-                    selectors: vec![Selector::Exact {
-                        name: "<init>".into(),
-                        descriptor: None,
-                    }],
-                    points: vec![point],
-                    cancellable,
-                    effects: Effects {
-                        writes: [FieldKey {
-                            owner: Owner::Target,
-                            name: if writes_own { "offsetX" } else { "name" }.into(),
-                            descriptor: "I".into(),
-                        }]
-                        .into(),
-                        calls: [CallKey {
-                            opcode: 0xb6,
-                            owner: Owner::Class("net/minecraft/core/Vec3i".into()),
-                            name: call_name.into(),
-                            descriptor: "()I".into(),
-                        }]
-                        .into(),
-                        ..Effects::default()
-                    },
-                }],
-                opaque: None,
-            };
-        assert!(super::keeps_property_values(
-            &mk(Point::Return, false, "getX", true),
-            &|_, _, _| true
-        ));
-        assert!(!super::keeps_property_values(
-            &mk(Point::Return, false, "getX", true),
-            &|_, _, _| false
-        ));
-        assert!(!super::keeps_property_values(
-            &mk(Point::Head, false, "getX", true),
-            &|_, _, _| true
-        ));
-        assert!(!super::keeps_property_values(
-            &mk(Point::Return, true, "getX", true),
-            &|_, _, _| true
-        ));
-        assert!(!super::keeps_property_values(
-            &mk(Point::Return, false, "mutate", true),
-            &|_, _, _| true
-        ));
-        assert!(!super::keeps_property_values(
-            &mk(Point::Return, false, "getX", false),
-            &|_, _, _| true
-        ));
-        let mut with_opaque = mk(Point::Return, false, "getX", true);
-        with_opaque.members[0]
-            .effects
-            .opaque
-            .insert("unresolved class demo/Helper".into());
-        assert!(!super::keeps_property_values(&with_opaque, &|_, _, _| true));
-        let mut with_init = mk(Point::Return, false, "getX", true);
-        with_init.members[0]
-            .effects
-            .initializes
-            .insert("demo/Helper".into());
-        assert!(!super::keeps_property_values(&with_init, &|_, _, _| true));
+    fn an_unread_handler_keeps_no_property_value() {
+        let kept = |walked: Walked| {
+            let summary = summary("tick", Point::Head, false, walked);
+            super::keeps_property_values(&summary, true, &|_, _, _| true)
+        };
+        assert!(kept(Walked::no_code()));
+        assert!(!kept(Walked::unread("the walk ends")));
+        let stores = |name: &str| {
+            kept(Walked::of(Effects {
+                writes: [FieldKey {
+                    owner: Owner::Target,
+                    name: name.into(),
+                    descriptor: "I".into(),
+                }]
+                .into(),
+                ..Effects::default()
+            }))
+        };
+        assert!(stores("offsetX"));
+        assert!(!stores("name"));
+    }
+
+    /// A handler in the constructor calls game getters, so the walk never reads one. Only the
+    /// proof of its exact bytecode (`code_kept`) keeps the values, where it cannot skip a store.
+    #[test]
+    fn init_return_cache_keeps_property_values_only_when_its_code_is_known() {
+        let kept = |point: Point, cancellable: bool, code_kept: bool, getters: bool| {
+            let walked = Walked::unread("Vec3i#getX()I");
+            let summary = summary("<init>", point, cancellable, walked);
+            super::keeps_property_values(&summary, code_kept, &|_, _, _| getters)
+        };
+        assert!(kept(Point::Return, false, true, true));
+        assert!(!kept(Point::Return, false, false, true));
+        assert!(!kept(Point::Return, false, true, false));
+        assert!(!kept(Point::Head, false, true, true));
+        assert!(!kept(Point::Return, true, true, true));
+        let mut opaque = summary("<init>", Point::Return, false, Walked::no_code());
+        opaque.opaque = Some("an unread config".into());
+        assert!(!super::keeps_property_values(&opaque, true, &|_, _, _| {
+            true
+        }));
     }
 }

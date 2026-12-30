@@ -471,6 +471,9 @@ QUARTZ_BRICKS";
         const BLOCKS: &str = "net/minecraft/world/level/block/Blocks";
         // The body is in `lambda$demo$listener$0`, a method `Blocks` does not have.
         const LISTENER: &str = "private static Runnable demo$listener() { return () -> {}; }";
+        // The same body, run in place.
+        const OWN_LAMBDA: &str =
+            "private static void demo$own() { Runnable r = () -> {}; r.run(); }";
         const FACTORY: &str = "private static Object lambda$static$0(Object made) { return made; }";
         // Name, target, body, and whether STONE's and DEEPSLATE's families stay answered.
         let cases = [
@@ -484,7 +487,9 @@ QUARTZ_BRICKS";
             ("PillarEquals", PILLAR, EQUALS, true, false),
             ("BlockOther", BLOCK_CLASS, OTHER, true, true),
             ("BehaviourOther", BEHAVIOUR, OTHER, true, true),
-            ("BlocksListener", BLOCKS, LISTENER, true, true),
+            // It hands the lambda out, and nobody read who runs it.
+            ("BlocksListener", BLOCKS, LISTENER, false, false),
+            ("BlocksOwnLambda", BLOCKS, OWN_LAMBDA, true, true),
             ("BlocksFactory", BLOCKS, FACTORY, false, false),
         ];
         let sources: Vec<(String, String)> = cases

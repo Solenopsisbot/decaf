@@ -2183,6 +2183,7 @@ pub(crate) fn instance_call(
         && r.name == "asItem"
         && r.descriptor == "()Lnet/minecraft/world/item/Item;"
         && crate::game_object::handle_key(receiver).is_some_and(|key| key.starts_with("game/item/"))
+        && host.game_item_method_exact(&r.name, &r.descriptor)
     {
         return Some(Ok(receiver.clone()));
     }
@@ -2246,13 +2247,16 @@ fn custom_data_instance_call(
     }
 }
 
-type Body = (&'static str, &'static str, &'static str);
+pub(crate) type Body = (&'static str, &'static str, &'static str);
 
 /// `Item.toString()` asks the item registry for the holder's name: what it runs besides itself,
 /// read from the class files of 26.3.
 const ITEM_NAME: &[Body] = &[
     (ITEM, "toString", "()Ljava/lang/String;"),
     (AIR_ITEM, "toString", "()Ljava/lang/String;"),
+];
+/// The name of a registry entry's holder: what `wrapAsHolder(entry).getRegisteredName()` runs.
+const ENTRY_NAME: &[Body] = &[
     (MAPPED_REGISTRY, "wrapAsHolder", WRAP),
     (DEFAULTED_REGISTRY, "wrapAsHolder", WRAP),
     (HOLDER, "getRegisteredName", "()Ljava/lang/String;"),
@@ -2411,6 +2415,7 @@ pub(crate) fn empty_stack_member_exact(host: &StdHost, r: &MethodRef) -> bool {
         && empty_stack_runs(&r.name)
             .iter()
             .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+        && (r.name != "toString" || entry_name_exact(host))
 }
 
 /// Whether no selected Mixin may change what the `Item` member `name(descriptor)` answers for an
@@ -2429,6 +2434,34 @@ pub(crate) fn item_member_exact(host: &StdHost, name: &str, descriptor: &str) ->
         && runs
             .iter()
             .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+        && (name != "toString" || entry_name_exact(host))
+}
+
+/// Whether `ItemStack.toString()` still gives the count and the registered name of the item.
+pub(crate) fn stack_text_exact(host: &StdHost) -> bool {
+    let to_string = MethodRef {
+        owner: ITEM_STACK.into(),
+        name: "toString".into(),
+        descriptor: "()Ljava/lang/String;".into(),
+    };
+    empty_stack_member_exact(host, &to_string)
+        && item_member_exact(host, &to_string.name, &to_string.descriptor)
+}
+
+/// Whether the name a registry entry's holder gives is still the id the registry has for it.
+pub(crate) fn entry_name_exact(host: &StdHost) -> bool {
+    ENTRY_NAME
+        .iter()
+        .all(|(owner, name, descriptor)| host.game_method_exact(owner, name, descriptor))
+        && crate::game_text::holder_key_kept(host)
+}
+
+/// Whether the game may not have loaded data yet, so that no item's components or tags may be bound.
+/// A launch says when the registries are open and when they are frozen
+/// ([`StdHost::set_root_registry_open`]) and never that data was loaded, which comes later than both.
+/// A host nobody told has no such rule.
+fn data_load_unproved(host: &StdHost) -> bool {
+    host.root_registry_open.is_some()
 }
 
 /// Whether an item's holder surely has no tags yet, so that asking for one throws. The game binds
@@ -2495,6 +2528,9 @@ fn stack_instance_call_empty(
             if item_tags_unbound(host) {
                 return Some(Err(tags_not_bound()));
             }
+            if data_load_unproved(host) {
+                return Some(host.unknown_host_call(r));
+            }
             let (registry, id) = tag_key_parts(args.first()?)?;
             let tagged = registry == "minecraft:item"
                 && match resolve_item_tag_checked(host, &id) {
@@ -2542,11 +2578,10 @@ fn live_stack_instance_call(
     if r.owner == ITEM_STACK && r.name == "<init>" {
         // Every constructor that takes an item reads `holder.components()`, which is
         // `Objects.requireNonNull(components, "Components not bound yet")` (javap, 26.3), and the
-        // game binds them when it loads data, after the registries froze. While the root is still
-        // open the real game throws a `NullPointerException` here; the walk of that throw is not
-        // modelled, so the call is counted (the `<init>` fallback) and no row is made.
-        if host.root_registry_open == Some(true) && !matches!(args.first(), Some(Value::Ref(None)))
-        {
+        // game binds them when it loads data, long after the registries froze. Before that the real
+        // game throws a `NullPointerException` here; the walk of that throw is not modelled, so
+        // the call is counted (the `<init>` fallback) and no row is made.
+        if data_load_unproved(host) && !matches!(args.first(), Some(Value::Ref(None))) {
             host.recipes.stacks.remove(&key);
             return None;
         }
@@ -2736,6 +2771,9 @@ fn live_stack_instance_call(
         ("is", "(Lnet/minecraft/tags/TagKey;)Z") => {
             if item_tags_unbound(host) {
                 return Some(Err(tags_not_bound()));
+            }
+            if data_load_unproved(host) {
+                return Some(host.unknown_host_call(r));
             }
             if live.is_empty() {
                 return Some(Ok(Value::Int(0)));
@@ -3266,7 +3304,10 @@ pub(crate) fn object_to_string(host: &StdHost, handle: &HostRef) -> Option<Strin
             let Value::Host(id_handle) = &holder.id else {
                 return None;
             };
-            id_handle.to_string(&mut crate::MarkerText).ok().flatten()
+            // `RecipeHolder.toString()` is its id's (26.3).
+            crate::game_text::exact(host, id_handle)
+                .then(|| id_handle.to_string(&mut crate::MarkerText).ok().flatten())
+                .flatten()
         }
         _ => None,
     }
@@ -5020,11 +5061,11 @@ mod tests {
     }
 
     /// `new ItemStack(item)` reads `holder.components()`, which throws `NullPointerException:
-    /// Components not bound yet` until the game loads data. While the root registry is open the
-    /// construction is counted and no stack is made (review D8b).
+    /// Components not bound yet` until the game loads data. A frozen registry does not prove that it
+    /// did, so the construction is counted before and after the freeze and no stack is made.
     #[test]
     fn a_stack_is_not_made_while_components_cannot_be_bound() {
-        for (open, counted) in [(Some(true), true), (Some(false), false), (None, false)] {
+        for (open, counted) in [(Some(true), true), (Some(false), true), (None, false)] {
             let mut host = StdHost::new();
             if let Some(open) = open {
                 host.set_root_registry_open(open);
@@ -5116,29 +5157,36 @@ mod tests {
             Some("minecraft:planks".into()),
         );
         let thrown = "java/lang/IllegalStateException: Tags not bound";
-        for (open, answer) in [
-            (true, thrown.to_owned()),
-            (false, format!("{:?}", Value::Int(0))),
+        for (open, answer, counted) in [
+            (Some(true), thrown, false),
+            // Frozen, and nothing says whether data was loaded.
+            (Some(false), "", true),
+            (None, "Int(0)", false),
         ] {
             let mut host = StdHost::new();
-            host.set_root_registry_open(open);
+            if let Some(open) = open {
+                host.set_root_registry_open(open);
+            }
             let args = std::slice::from_ref(&tag);
-            assert_eq!(empty_asks(&mut host, &r, args), (answer, false), "{open}");
+            let (text, was_counted) = empty_asks(&mut host, &r, args);
+            assert_eq!(was_counted, counted, "{open:?}");
+            assert!(counted || text == answer, "{open:?}: {text}");
             // A live stack asks the same of its own item.
             let planks = host.recipes.alloc_stack(LiveStack::from_item_id(
                 "minecraft:oak_planks".into(),
                 1,
                 ComponentPatch::default(),
             ));
-            match host.invoke_instance(&r, &planks, args) {
-                Ok(value) => assert_eq!((value, open), (Value::Int(1), false)),
-                Err(NativeError::UncaughtException { class, .. }) => {
-                    assert_eq!(
-                        (class.as_str(), open),
-                        ("java/lang/IllegalStateException", true)
-                    );
+            let before = host.unknown_host_call_count();
+            let live = host.invoke_instance(&r, &planks, args);
+            assert_eq!(host.unknown_host_call_count() > before, counted, "{open:?}");
+            match (open, live) {
+                (Some(true), Err(NativeError::UncaughtException { class, .. })) => {
+                    assert_eq!(class, "java/lang/IllegalStateException");
                 }
-                Err(error) => panic!("{error}"),
+                (None, Ok(value)) => assert_eq!(value, Value::Int(1)),
+                (Some(false), _) => {}
+                (_, live) => panic!("{open:?}: {live:?}"),
             }
         }
         // A Mixin may bind them earlier.

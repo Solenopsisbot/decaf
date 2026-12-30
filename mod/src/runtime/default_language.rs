@@ -717,16 +717,15 @@ mod tests {
                 ),
             )
         };
-        let inject = |method: &str, at: &str, more: &str| {
+        let runs = |method: &str, at: &str, more: &str, body: &str| {
             format!(
                 "@Inject(method = \"{method}\", at = @At(\"{at}\"){more})\n\
-                 private static void hook({RETURNS} ci) {{\n\
-                 Runnable r = demo.Event.LOADED; r.run(); }}"
+                 private static void hook({RETURNS} ci) {{ {body} }}"
             )
         };
+        let inject = |method: &str, at: &str, more: &str| runs(method, at, more, "ci.getId();");
         let load = "loadDefault()Lnet/minecraft/locale/Language;";
         let kept = [
-            // Collective's shape: an event it does not own, fired at the end.
             mixin("Tail", LANGUAGE, "class", &inject(load, "TAIL", "")),
             mixin(
                 "Return",
@@ -742,6 +741,13 @@ mod tests {
             ),
         ];
         let changed = [
+            // Collective's shape: an event it does not own, fired at the end. Nobody read who listens.
+            mixin(
+                "TailEvent",
+                LANGUAGE,
+                "class",
+                &runs(load, "TAIL", "", "Runnable r = demo.Event.LOADED; r.run();"),
+            ),
             mixin("Head", LANGUAGE, "class", &inject(load, "HEAD", "")),
             mixin(
                 "Cancels",

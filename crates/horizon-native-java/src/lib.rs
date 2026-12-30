@@ -179,6 +179,7 @@ mod game_mixin_gate;
 mod game_mixin_hooks;
 mod game_object;
 mod game_rules;
+mod game_text;
 mod graph_mixins;
 mod gson_fromjson;
 mod gson_model;
@@ -314,6 +315,7 @@ mod client_item_parts;
 pub use client_item_parts::{
     ClientItemOutcome, ItemModelHolder, TooltipComponentSize, TooltipImage,
 };
+mod handler_walk;
 mod inert_initializers;
 mod item_attributes;
 pub mod item_constructors;
@@ -478,6 +480,7 @@ mod vanilla_items;
 mod vanilla_map_colors;
 mod vanilla_poi_types;
 mod vanilla_registries;
+mod vanilla_registry_ids;
 mod vanilla_registry_keys;
 mod vanilla_static;
 mod vanilla_values;
@@ -6403,8 +6406,15 @@ impl StdHost {
     pub(crate) fn block_item_for_block_key(&self, key: &str) -> Option<&Value> {
         // The row was made by a constructor; a counted access of one of the links (a write of
         // `block`, a call of `registerBlocks`) may have replaced it (`derived_answers.rs`).
+        // `asItem()` itself gives the row while no selected Mixin runs in it or stores the field
+        // it keeps the item in.
         self.block_items.get(key).filter(|_| {
-            !self.block_item_map_replaced()
+            const AS_ITEM: &str = "()Lnet/minecraft/world/item/Item;";
+            const PACKAGE: &str = "net/minecraft/world/level/block/";
+            const ITEM: &str = "Lnet/minecraft/world/item/Item;";
+            self.game_family_method_exact(BLOCK_CLASS, PACKAGE, "asItem", AS_ITEM)
+                && self.game_field_never_stored(BLOCK_CLASS, "item", ITEM)
+                && !self.block_item_map_replaced()
                 && self.derived_kept(derived_answers::Derived::BlockItems)
         })
     }
@@ -7579,7 +7589,9 @@ impl StdHost {
         if self.constructed_items.contains(&marker)
             || marker.starts_with("net/minecraft/world/item/Item#net/minecraft/world/item/Items.")
         {
-            return Some(receiver.clone());
+            return self
+                .game_item_method_exact(&r.name, &r.descriptor)
+                .then(|| receiver.clone());
         }
         if self.constructed_blocks.contains(&marker) {
             // A jar-owned block with no observed BlockItem registration has
@@ -8920,6 +8932,32 @@ impl StdHost {
         Holding::NotSeen
     }
 
+    /// Whether registering `value` as `id` meets an entry of vanilla's or of a mod's.
+    /// `MappedRegistry.register` throws for an occupied key and for a value that is already
+    /// registered (`IllegalStateException: Adding duplicate value`) before it records anything. A
+    /// registry this host has no model of that throw for is counted at either, and an object it
+    /// cannot tell from a registered one counts as registered.
+    pub(crate) fn registration_conflict(&self, registry: &str, id: &str, value: &Value) -> bool {
+        // The two entity registries compare the rows of mods by the allocation
+        // (`entity_type_conflict`, `block_entity_conflict`), before this is asked.
+        let rows_judged = registry == vanilla_entity_types::REGISTRY
+            || registry == host_registry_holder::BLOCK_ENTITY;
+        vanilla_registry_ids::conflict(registry, id, value)
+            || !rows_judged
+                && self.registrations.iter().any(|entry| {
+                    entry.registry == registry
+                        && (entry.id == id
+                            || match same_java_object(&entry.value, value) {
+                                Some(same) => same,
+                                // Unknown identity: only two values of one shape could be one object.
+                                None => {
+                                    std::mem::discriminant(&entry.value)
+                                        == std::mem::discriminant(value)
+                                }
+                            })
+                })
+    }
+
     /// Record a registry entry whose id and value were observed by a bounded
     /// `Registry.registerForHolder` call.  The row is deliberately kept in
     /// the same table as `Registry.register` so later holder lookups can only
@@ -9890,21 +9928,7 @@ impl StdHost {
         if registry == vanilla_entity_types::REGISTRY && self.entity_type_conflict(&id, &value) {
             return None;
         }
-        // `MappedRegistry.register` throws for an occupied key and for a value that is already
-        // registered (`IllegalStateException: Adding duplicate value`) before it records
-        // anything. A registry this host has no model of that throw for is counted at either,
-        // and an object it cannot tell from a registered one counts as registered.
-        if self.registrations.iter().any(|entry| {
-            entry.registry == registry
-                && (entry.id == id
-                    || match same_java_object(&entry.value, &value) {
-                        Some(same) => same,
-                        // Unknown identity: only two values of one shape could be one object.
-                        None => {
-                            std::mem::discriminant(&entry.value) == std::mem::discriminant(&value)
-                        }
-                    })
-        }) {
+        if self.registration_conflict(registry, &id, &value) {
             return None;
         }
         // Every `register` overload ends in `MappedRegistry.register(key, value, info)`, whose
@@ -13105,7 +13129,21 @@ impl Host for StdHost {
     }
 
     fn registry_text(&self, value: &Value) -> Option<String> {
+        const TEXT: &str = "()Ljava/lang/String;";
+        let printed = [
+            "net/minecraft/core/MappedRegistry",
+            "net/minecraft/core/DefaultedMappedRegistry",
+            "net/minecraft/resources/ResourceKey",
+            "net/minecraft/resources/Identifier",
+        ];
         match crate::host_registry::registry_text(self, value) {
+            Some(_)
+                if !printed
+                    .iter()
+                    .all(|class| self.game_method_exact(class, "toString", TEXT)) =>
+            {
+                None
+            }
             Some(Value::Ref(Some(text))) => Some(text),
             _ => None,
         }
@@ -22786,6 +22824,11 @@ fn host_text(value: &Value) -> String {
 pub(crate) struct MarkerText;
 
 impl host_ref::Nested for MarkerText {
+    /// Not an answer: a diagnostic, or a name the host looks up.
+    fn text_kept(&mut self, _handle: &HostRef) -> bool {
+        true
+    }
+
     fn hash(&mut self, _value: &Value) -> Result<Option<i32>, NativeError> {
         Ok(None)
     }
@@ -22822,6 +22865,13 @@ impl host_ref::Nested for MarkerText {
 struct HostNested<'a>(Option<&'a mut StdHost>);
 
 impl host_ref::Nested for HostNested<'_> {
+    fn text_kept(&mut self, handle: &HostRef) -> bool {
+        match self.0.as_deref() {
+            Some(host) => game_text::exact(host, handle),
+            None => game_text::outside_the_game(handle),
+        }
+    }
+
     fn hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
         refuse_unknown_value(value)?;
         let _level = host_recursion::enter()?;
@@ -22944,7 +22994,7 @@ impl StdHost {
             return Ok(Value::Int(1));
         }
         if handle.kind() == HostKind::ItemStack && r.name == "toString" {
-            let answer = (!self.in_client_frame())
+            let answer = (!self.in_client_frame() && recipe_models::stack_text_exact(self))
                 .then(|| {
                     let (item, count, is_empty) =
                         self.read_item_stack_impl(&Value::Host(handle.clone()))?;

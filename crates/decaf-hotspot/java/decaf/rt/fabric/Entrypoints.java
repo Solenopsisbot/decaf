@@ -1028,6 +1028,14 @@ public final class Entrypoints {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.fieldOpened(field);
     }
 
+    /**
+     * The game fields, as {@code owner#name:descriptor}, whose {@code final} an access widener or
+     * class tweaker of the launch takes off; {@code null} when the loader does not read them.
+     */
+    private static String[] mutableFields() {
+        return Driver.loader instanceof FabricClassLoader fabric ? fabric.mutableFields() : null;
+    }
+
     private static boolean entityEnumExtension(String mixin) {
         return Driver.loader instanceof FabricClassLoader fabric && fabric.weaving != null
                 && fabric.weaving.appliesEnumExtension(mixin);

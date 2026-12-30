@@ -832,10 +832,16 @@ fn fold_name_guards(
 impl SelectedMixin {
     /// A copy every gate treats as "may do anything", for `why`.
     pub(crate) fn opaque(&self, why: String) -> SelectedMixin {
+        let mut copy = self.opaque_beside(why.clone());
+        Arc::make_mut(&mut copy.summary).refuse(why);
+        copy
+    }
+
+    /// [`Self::opaque`] for a Mixin whose own members are what they were read to be, and that is
+    /// opaque for what it inherits alone.
+    pub(crate) fn opaque_beside(&self, why: String) -> SelectedMixin {
         let mut copy = self.clone();
-        let mut summary = (*copy.summary).clone();
-        summary.opaque.get_or_insert(why);
-        copy.summary = Arc::new(summary);
+        Arc::make_mut(&mut copy.summary).opaque.get_or_insert(why);
         copy.forget_statics();
         copy.empty_mixin_chain = false;
         copy.appends_pose = false;

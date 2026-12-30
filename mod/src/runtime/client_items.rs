@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{MethodRef, StdHost, Value, component_value};
+use crate::runtime::{HostKind, HostRef, MethodRef, StdHost, Value, component_value};
 
 use super::{ClientSnapshot, flag, int_arg, marker};
 
@@ -663,12 +663,23 @@ fn item_member(
     let facts = frame.items.get(id);
     let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
     let item = marker(format!("{ITEM}{id}"));
+    let text_kept = || {
+        let of = if block { "block" } else { "item" };
+        let named = HostRef::new(HostKind::GameRegistryObject, format!("game/{of}/{id}"));
+        crate::runtime::game_text::exact(host, &named)
+    };
     Some(match (name, returns) {
         // Item.toString: its registered name.
+        ("toString", _) if !text_kept() => return None,
         ("toString", _) => marker(id.to_owned()),
         ("asItem", _) if block => {
             let item_id = host.vanilla_block_item_id(id)?;
             marker(format!("{ITEM}{item_id}"))
+        }
+        ("asItem", _)
+            if !host.game_item_method_exact(name, "()Lnet/minecraft/world/item/Item;") =>
+        {
+            return None;
         }
         ("asItem", _) => item,
         ("getDescriptionId", _) => marker(format!(

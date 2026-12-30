@@ -1979,6 +1979,13 @@ impl<'a, 'r, H: Host> RuntimeNested<'a, 'r, 'static, H> {
 }
 
 impl<H: Host> host_ref::Nested for RuntimeNested<'_, '_, '_, H> {
+    fn text_kept(&mut self, handle: &host_ref::HostRef) -> bool {
+        self.runtime
+            .host
+            .as_std_host()
+            .is_none_or(|host| crate::runtime::game_text::exact(host, handle))
+    }
+
     fn hash(&mut self, value: &Value) -> Result<Option<i32>, NativeError> {
         self.runtime.java_hash(value)
     }

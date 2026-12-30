@@ -675,6 +675,12 @@ final class FabricClassLoader extends ModClassLoader {
         return (gameFileTweaks.fields().getOrDefault(field, 0) & 4) != 0;
     }
 
+    /** Every field {@link #fieldMutable} says yes for. */
+    String[] mutableFields() {
+        return gameFileTweaks.fields().entrySet().stream().filter(e -> (e.getValue() & 4) != 0)
+                .map(java.util.Map.Entry::getKey).toArray(String[]::new);
+    }
+
     private String[] changes(String[] hooks) {
         if (!emptyServerArguments) return new String[]{"?"};
         var changed = new java.util.TreeSet<>(gameFileTweaks.classes().keySet());

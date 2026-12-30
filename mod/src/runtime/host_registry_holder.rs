@@ -305,7 +305,7 @@ fn owner_supported(owner: &Value) -> bool {
     }
 }
 
-const BLOCK_ENTITY: &str = "minecraft:block_entity_type";
+pub(crate) const BLOCK_ENTITY: &str = "minecraft:block_entity_type";
 
 /// One intrusive reference per verified vanilla or Fabric product. The registry retains
 /// the pair before registration in its identity map, then in byValue. Keep
@@ -594,6 +594,14 @@ pub(crate) fn static_call(
     if crate::runtime::host_registry::registry_id(registry) == Some(crate::runtime::vanilla_entity_types::REGISTRY)
         && let Some(id) = id_argument(crate::runtime::vanilla_entity_types::REGISTRY, id_or_key)
         && host.entity_type_conflict(&id, value)
+    {
+        return Some(host.unknown_host_call(r));
+    }
+    if let Some(name) = crate::runtime::host_registry::registry_id(registry)
+        && let Some(id) = host_ids::identifier_key(id_or_key)
+            .map(str::to_owned)
+            .or_else(|| host_ids::resource_key_parts(id_or_key).map(|(_, id)| id))
+        && host.registration_conflict(name, &id, value)
     {
         return Some(host.unknown_host_call(r));
     }
@@ -3474,6 +3482,9 @@ mod tests {
 
         struct DummyNested;
         impl Nested for DummyNested {
+            fn text_kept(&mut self, _: &crate::runtime::host_ref::HostRef) -> bool {
+                true
+            }
             fn hash(&mut self, _: &Value) -> Result<Option<i32>, NativeError> {
                 Ok(None)
             }

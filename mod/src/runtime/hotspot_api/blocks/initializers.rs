@@ -1,7 +1,7 @@
 //! Code woven into constructors and class initializers. An effect summary alone
 //! cannot exclude an exception (even `throw null` has an empty summary).
 use super::*;
-use crate::runtime::mixin_handlers::Effects;
+use crate::runtime::mixin_handlers::{Effects, Walked};
 
 impl HostContext<'_, '_> {
     /// JVMS 5.5: initializing a class initializes every superinterface
@@ -86,14 +86,12 @@ pub(super) fn unique(file: &ClassFile, name: &str, desc: &str) -> bool {
             .any(|a| a.descriptor == "Lorg/spongepowered/asm/mixin/Shadow;")
 }
 
-pub(super) fn bounded(e: &Effects) -> bool {
-    e.complete()
-        && !e.cut
-        && !e.reflective()
-        && !e.array_stores
-        && e.initializes.is_empty()
-        && e.instances.is_empty()
-        && e.reads.is_empty()
+/// The effects of a member that was read, returns normally, and reads, creates and initializes
+/// nothing.
+pub(super) fn bounded(walked: &Walked) -> Option<&Effects> {
+    walked.read().ok().filter(|e| {
+        !e.stops && e.initializes.is_empty() && e.instances.is_empty() && e.reads.is_empty()
+    })
 }
 
 /// Only a delegating super call (not copied by Mixin), then zero or more
@@ -164,6 +162,18 @@ pub(super) fn constant(file: &ClassFile, m: &Method) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Whether `m` is a constructor of a Mixin that Mixin merges nothing of ([`never_merged`]).
+pub(super) fn merges_nothing(file: &ClassFile, m: &Method) -> bool {
+    const LENGTH: usize = 8;
+    m.name == "<init>"
+        && constant(file, m).is_some()
+        && m.code.as_deref().is_some_and(|code| {
+            code.len()
+                .checked_sub(LENGTH)
+                .is_some_and(|at| never_merged(file, &code[at..]))
+        })
 }
 
 /// `throw new UnsupportedOperationException();` as everything after the super

@@ -400,6 +400,14 @@ pub(crate) fn summary_value(env: &mut JNIEnv) -> Result<Option<Value>, String> {
 }
 
 pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, String> {
+    optional_strings(env, method)?.ok_or_else(|| format!("{method} answered null"))
+}
+
+/// As [`strings`], and `None` for a null array.
+pub(crate) fn optional_strings(
+    env: &mut JNIEnv,
+    method: &str,
+) -> Result<Option<Vec<String>>, String> {
     let array = env
         .call_static_method(
             "decaf/rt/fabric/Entrypoints",
@@ -409,7 +417,10 @@ pub(crate) fn strings(env: &mut JNIEnv, method: &str) -> Result<Vec<String>, Str
         )
         .and_then(|v| v.l())
         .map_err(|_| crate::hotspot::java_error(env))?;
-    string_array(env, &JObjectArray::from(array))
+    if array.is_null() {
+        return Ok(None);
+    }
+    string_array(env, &JObjectArray::from(array)).map(Some)
 }
 
 /// The elements of a Java `String[]`; a null element is an error.
