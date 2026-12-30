@@ -1363,6 +1363,23 @@ impl HostContext<'_, '_> {
         self.runtime.io_taint_session_files(paths);
     }
 
+    /// Canonicalize raw Java paths and taint affected declared session files and folders.
+    pub fn taint_session_file_paths(&mut self, paths: &[String]) {
+        if self.has_session_files() {
+            let canonical: Vec<_> = paths
+                .iter()
+                .map(|p| crate::runtime::host_path::sandbox_canonical(p))
+                .collect();
+            self.runtime.io_taint_session_files(&canonical);
+        }
+    }
+
+    /// Whether this launch declared any session config files or session folders.
+    pub fn has_session_files(&self) -> bool {
+        self.runtime.host.session_config_paths().is_some()
+            || self.runtime.host.session_folder_paths().is_some()
+    }
+
     /// Called only when a file effect was counted, never a successful write.
     pub fn session_mutation(&self, call: &MethodRef) -> bool {
         self.runtime.io_session_mutation(call)

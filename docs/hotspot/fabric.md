@@ -136,8 +136,11 @@ unknown marks on the file or a parent, stream conflicts and the usual strict
 path rules still apply. The config directory, a nested file's own directories,
 siblings and descendants get no exception. While only text readers hold the file,
 `Files.exists` and further text readers can use the same known session bytes,
-including after a global comparison failure ([sandbox.md](sandbox.md), rule 4). A counted file mutation invalidates
-the affected session files.
+including after a global comparison failure ([sandbox.md](sandbox.md), rule 4). A counted file mutation invalidates the affected session files (via
+`Runtime::io_session_mutation`, covering JDK file/channel/stream/zip/Properties/reflection/process
+mutators and file-writing library families such as Guava `com.google.common.io`, Commons IO,
+NightConfig, Jackson, Gson writers, fastutil `io`, and Log4j core, plus `LibraryPolicy`'s
+per-family file-mutation flag and refused file-writing constructors).
 When the destination is unknown, every session file becomes uncertain.
 Merely creating their parent directory cannot replace the files inside it.
 Session changes expire on exit and never update host files.

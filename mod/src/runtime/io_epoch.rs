@@ -1311,24 +1311,153 @@ pub mod ladder {
     }
 }
 
+/// Whether a counted (or refused) call to `r` may write, create, delete, move, truncate,
+/// rename, or alter metadata of a file in the real JVM, so declared session config files
+/// and session folders that it could have touched must be marked unknown.
+///
+/// Covers whole file-writing owner families (package prefixes / class hierarchies) rather
+/// than individual method names so newly modelled or counted mutators in those families
+/// cannot silently leave declared session files untainted.
+pub fn is_session_mutation_call(r: &MethodRef) -> bool {
+    if Runtime::<StdHost>::io_changes_files(r) {
+        return true;
+    }
+    let owner = r.owner.as_str();
+    let name = r.name.as_str();
+    // Reflection, MethodHandles, and external processes can invoke any file writer.
+    if matches!(
+        (owner, name),
+        ("java/lang/reflect/Method", "invoke")
+            | ("java/lang/reflect/Constructor", "newInstance")
+            | ("java/lang/Class", "newInstance")
+            | (
+                "java/lang/invoke/MethodHandle",
+                "invoke" | "invokeExact" | "invokeWithArguments"
+            )
+            | ("java/lang/ProcessBuilder", "start" | "startPipeline")
+            | ("java/lang/Runtime", "exec")
+    ) {
+        return true;
+    }
+    // JDK NIO file systems, providers, zipfs, attribute views, and channels.
+    if owner == "java/nio/file/spi/FileSystemProvider"
+        || owner == "java/nio/file/FileSystems"
+        || (owner == "java/nio/file/FileSystem" && name == "close")
+        || owner.starts_with("jdk/nio/zipfs/")
+        || owner.starts_with("sun/nio/fs/")
+        || (owner.starts_with("java/nio/file/attribute/") && owner.ends_with("AttributeView"))
+    {
+        return true;
+    }
+    if owner.starts_with("java/nio/channels/") {
+        return matches!(
+            (owner, name),
+            (
+                "java/nio/channels/FileChannel" | "java/nio/channels/AsynchronousFileChannel",
+                "open"
+            ) | (
+                "java/nio/channels/Channels",
+                "newOutputStream" | "newWriter"
+            )
+        ) || matches!(
+            name,
+            "write" | "truncate" | "transferFrom" | "map" | "force"
+        );
+    }
+    // JDK java.io output streams, writers, RandomAccessFile, transferTo, Formatter,
+    // Properties.store/save, Zip/JarOutputStream, logging FileHandler, Preferences, ImageIO, XML.
+    if matches!(
+        owner,
+        "java/io/FileOutputStream"
+            | "java/io/FileWriter"
+            | "java/io/OutputStream"
+            | "java/io/FilterOutputStream"
+            | "java/io/BufferedOutputStream"
+            | "java/io/DataOutputStream"
+            | "java/io/DataOutput"
+            | "java/io/ObjectOutputStream"
+            | "java/io/ObjectOutput"
+            | "java/io/Writer"
+            | "java/io/OutputStreamWriter"
+            | "java/io/BufferedWriter"
+            | "java/io/FilterWriter"
+            | "java/io/PrintWriter"
+            | "java/io/PrintStream"
+            | "java/io/RandomAccessFile"
+    ) {
+        if name == "<init>" {
+            return (matches!(owner, "java/io/FileOutputStream" | "java/io/FileWriter")
+                && r.descriptor.starts_with("(Ljava/io/FileDescriptor;"))
+                || owner == "java/io/ObjectOutputStream";
+        }
+        return name.starts_with("write")
+            || matches!(
+                name,
+                "append" | "print" | "println" | "printf" | "format" | "flush" | "setLength"
+            );
+    }
+    if matches!(
+        (owner, name),
+        (
+            "java/io/InputStream"
+                | "java/io/FileInputStream"
+                | "java/io/Reader"
+                | "java/io/FileReader",
+            "transferTo"
+        ) | ("java/util/Formatter", "format")
+            | ("java/util/Properties", "store" | "save" | "storeToXML")
+            | (
+                "java/util/zip/ZipOutputStream" | "java/util/jar/JarOutputStream",
+                _
+            )
+            | ("java/util/logging/FileHandler", _)
+            | (
+                "java/util/prefs/Preferences",
+                "exportNode" | "exportSubtree" | "flush" | "sync"
+            )
+            | ("javax/imageio/ImageIO", "write")
+            | (
+                "javax/imageio/stream/FileImageOutputStream"
+                    | "javax/imageio/stream/FileCacheImageOutputStream",
+                _
+            )
+            | ("javax/xml/transform/Transformer", "transform")
+    ) {
+        return true;
+    }
+    if owner == "java/util/Formatter"
+        && name == "<init>"
+        && r.descriptor.starts_with("(Ljava/io/OutputStream;")
+    {
+        return true;
+    }
+    // Third-party file-writing library families (whole I/O packages rather than single classes).
+    if owner.starts_with("com/google/common/io/")
+        || owner.starts_with("org/apache/commons/io/")
+        || owner.starts_with("com/electronwill/nightconfig/")
+        || owner.starts_with("com/fasterxml/")
+        || owner.starts_with("it/unimi/dsi/fastutil/io/")
+        || owner.starts_with("org/apache/logging/log4j/core/")
+    {
+        return true;
+    }
+    // Gson writers (when counted by unverified-hidden or inline-task guards) and Mixin dumpers.
+    matches!(
+        (owner, name),
+        ("com/google/gson/Gson", "toJson")
+            | ("com/google/gson/stream/JsonWriter", _)
+            | ("com/google/gson/TypeAdapter", "write")
+            | ("org/spongepowered/asm/mixin/MixinEnvironment", "setOption")
+    ) || (owner == "org/spongepowered/asm/util/Bytecode" && name.starts_with("dump"))
+}
+
 impl<H: Host> Runtime<'_, H> {
     // Session files deliberately survive a global epoch, never a failed or
     // ambiguous direct write. A directory creation cannot replace an existing
     // file below that directory. Creating the exact declared name still matters.
     pub(crate) fn io_session_mutation(&self, r: &MethodRef) -> bool {
         (self.host.session_config_paths().is_some() || self.host.session_folder_paths().is_some())
-            && (Self::io_changes_files(r)
-                || matches!(
-                    (r.owner.as_str(), r.name.as_str()),
-                    ("java/lang/reflect/Method", "invoke")
-                        | ("java/lang/reflect/Constructor", "newInstance")
-                        | (
-                            "java/nio/channels/FileChannel"
-                                | "java/nio/channels/AsynchronousFileChannel",
-                            "open"
-                        )
-                        | ("java/nio/file/spi/FileSystemProvider", _)
-                ))
+            && is_session_mutation_call(r)
     }
 
     pub(crate) fn io_taint_counted_paths(&mut self, r: &MethodRef, paths: &[String]) {
@@ -2050,6 +2179,380 @@ mod tests {
                     rt.io_file_unknown("/"),
                     "a counted deleteIfExists set no epoch"
                 );
+                Ok(Value::Void)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn session_mutation_covers_all_file_writing_models_and_keeps_reads_clean() {
+        let mutating = [
+            // Guava com/google/common/io/*
+            (
+                "com/google/common/io/CharSink",
+                "write",
+                "(Ljava/lang/CharSequence;)V",
+            ),
+            (
+                "com/google/common/io/CharSink",
+                "writeLines",
+                "(Ljava/lang/Iterable;)V",
+            ),
+            ("com/google/common/io/ByteSink", "write", "([B)V"),
+            ("com/google/common/io/Files", "write", "([BLjava/io/File;)V"),
+            (
+                "com/google/common/io/Files",
+                "append",
+                "(Ljava/lang/CharSequence;Ljava/io/File;Ljava/nio/charset/Charset;)V",
+            ),
+            (
+                "com/google/common/io/Files",
+                "move",
+                "(Ljava/io/File;Ljava/io/File;)V",
+            ),
+            ("com/google/common/io/Files", "touch", "(Ljava/io/File;)V"),
+            (
+                "com/google/common/io/MoreFiles",
+                "deleteRecursively",
+                "(Ljava/nio/file/Path;[Lcom/google/common/io/RecursiveDeleteOption;)V",
+            ),
+            (
+                "com/google/common/io/MoreFiles",
+                "touch",
+                "(Ljava/nio/file/Path;)V",
+            ),
+            // Commons IO org/apache/commons/io/*
+            (
+                "org/apache/commons/io/FileUtils",
+                "writeStringToFile",
+                "(Ljava/io/File;Ljava/lang/String;Ljava/nio/charset/Charset;)V",
+            ),
+            (
+                "org/apache/commons/io/IOUtils",
+                "write",
+                "(Ljava/lang/String;Ljava/io/OutputStream;Ljava/nio/charset/Charset;)V",
+            ),
+            (
+                "org/apache/commons/io/IOUtils",
+                "copy",
+                "(Ljava/io/InputStream;Ljava/io/OutputStream;)I",
+            ),
+            (
+                "org/apache/commons/io/file/PathUtils",
+                "delete",
+                "(Ljava/nio/file/Path;)Lorg/apache/commons/io/file/Counters$PathCounters;",
+            ),
+            (
+                "org/apache/commons/io/output/FileWriterWithEncoding",
+                "<init>",
+                "(Ljava/io/File;Ljava/nio/charset/Charset;)V",
+            ),
+            // NightConfig, Jackson, Gson writers, fastutil io, Log4j core, Mixin dumpers
+            (
+                "com/electronwill/nightconfig/core/file/FileConfig",
+                "save",
+                "()V",
+            ),
+            (
+                "com/electronwill/nightconfig/core/io/ConfigWriter",
+                "write",
+                "(Lcom/electronwill/nightconfig/core/UnmodifiableConfig;Ljava/nio/file/Path;Lcom/electronwill/nightconfig/core/io/WritingMode;)V",
+            ),
+            (
+                "com/electronwill/nightconfig/toml/TomlWriter",
+                "write",
+                "(Lcom/electronwill/nightconfig/core/UnmodifiableConfig;Ljava/nio/file/Path;Lcom/electronwill/nightconfig/core/io/WritingMode;)V",
+            ),
+            (
+                "com/fasterxml/jackson/databind/ObjectMapper",
+                "writeValue",
+                "(Ljava/io/File;Ljava/lang/Object;)V",
+            ),
+            (
+                "com/fasterxml/jackson/databind/ObjectWriter",
+                "writeValue",
+                "(Ljava/io/File;Ljava/lang/Object;)V",
+            ),
+            (
+                "com/google/gson/Gson",
+                "toJson",
+                "(Ljava/lang/Object;Ljava/lang/Appendable;)V",
+            ),
+            (
+                "com/google/gson/stream/JsonWriter",
+                "value",
+                "(Ljava/lang/String;)Lcom/google/gson/stream/JsonWriter;",
+            ),
+            (
+                "com/google/gson/TypeAdapter",
+                "write",
+                "(Lcom/google/gson/stream/JsonWriter;Ljava/lang/Object;)V",
+            ),
+            (
+                "it/unimi/dsi/fastutil/io/BinIO",
+                "storeBytes",
+                "([BLjava/io/File;)V",
+            ),
+            (
+                "it/unimi/dsi/fastutil/io/TextIO",
+                "storeInts",
+                "([ILjava/io/File;)V",
+            ),
+            (
+                "org/apache/logging/log4j/core/appender/FileAppender",
+                "append",
+                "(Lorg/apache/logging/log4j/core/LogEvent;)V",
+            ),
+            (
+                "org/spongepowered/asm/util/Bytecode",
+                "dumpClass",
+                "(Lorg/objectweb/asm/tree/ClassNode;)V",
+            ),
+            (
+                "org/spongepowered/asm/mixin/MixinEnvironment",
+                "setOption",
+                "(Lorg/spongepowered/asm/mixin/MixinEnvironment$Option;Z)V",
+            ),
+            // JDK NIO channels, filesystems, zipfs, attribute views
+            (
+                "java/nio/channels/FileChannel",
+                "open",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;",
+            ),
+            (
+                "java/nio/channels/FileChannel",
+                "write",
+                "(Ljava/nio/ByteBuffer;J)I",
+            ),
+            (
+                "java/nio/channels/FileChannel",
+                "truncate",
+                "(J)Ljava/nio/channels/FileChannel;",
+            ),
+            (
+                "java/nio/channels/FileChannel",
+                "transferFrom",
+                "(Ljava/nio/channels/ReadableByteChannel;JJ)J",
+            ),
+            (
+                "java/nio/channels/FileChannel",
+                "map",
+                "(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;",
+            ),
+            (
+                "java/nio/channels/AsynchronousFileChannel",
+                "write",
+                "(Ljava/nio/ByteBuffer;JLjava/lang/Object;Ljava/nio/channels/CompletionHandler;)V",
+            ),
+            (
+                "java/nio/channels/AsynchronousFileChannel",
+                "truncate",
+                "(J)Ljava/nio/channels/AsynchronousFileChannel;",
+            ),
+            (
+                "java/nio/channels/SeekableByteChannel",
+                "truncate",
+                "(J)Ljava/nio/channels/SeekableByteChannel;",
+            ),
+            (
+                "java/nio/channels/WritableByteChannel",
+                "write",
+                "(Ljava/nio/ByteBuffer;)I",
+            ),
+            (
+                "java/nio/channels/Channels",
+                "newWriter",
+                "(Ljava/nio/channels/WritableByteChannel;Ljava/nio/charset/Charset;)Ljava/io/Writer;",
+            ),
+            (
+                "java/nio/file/FileSystems",
+                "newFileSystem",
+                "(Ljava/net/URI;Ljava/util/Map;)Ljava/nio/file/FileSystem;",
+            ),
+            ("java/nio/file/FileSystem", "close", "()V"),
+            (
+                "jdk/nio/zipfs/ZipFileSystem",
+                "newByteChannel",
+                "(Ljava/nio/file/Path;Ljava/util/Set;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/channels/SeekableByteChannel;",
+            ),
+            (
+                "java/nio/file/attribute/BasicFileAttributeView",
+                "setTimes",
+                "(Ljava/nio/file/attribute/FileTime;Ljava/nio/file/attribute/FileTime;Ljava/nio/file/attribute/FileTime;)V",
+            ),
+            // JDK java.io, Properties, Zip, Formatter, RandomAccessFile, ImageIO, Process, Reflection/MH
+            (
+                "java/io/File",
+                "createTempFile",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;",
+            ),
+            ("java/io/FileOutputStream", "write", "([B)V"),
+            ("java/io/FileWriter", "write", "(Ljava/lang/String;)V"),
+            ("java/io/PrintWriter", "<init>", "(Ljava/io/File;)V"),
+            ("java/io/PrintStream", "<init>", "(Ljava/io/File;)V"),
+            (
+                "java/io/RandomAccessFile",
+                "<init>",
+                "(Ljava/io/File;Ljava/lang/String;)V",
+            ),
+            ("java/io/RandomAccessFile", "write", "([B)V"),
+            ("java/io/RandomAccessFile", "setLength", "(J)V"),
+            ("java/util/Formatter", "<init>", "(Ljava/io/File;)V"),
+            ("java/util/Formatter", "<init>", "(Ljava/io/OutputStream;)V"),
+            (
+                "java/util/Formatter",
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;",
+            ),
+            (
+                "java/io/FileInputStream",
+                "transferTo",
+                "(Ljava/io/OutputStream;)J",
+            ),
+            ("java/io/FileReader", "transferTo", "(Ljava/io/Writer;)J"),
+            (
+                "java/io/ObjectOutputStream",
+                "<init>",
+                "(Ljava/io/OutputStream;)V",
+            ),
+            (
+                "java/util/Properties",
+                "store",
+                "(Ljava/io/Writer;Ljava/lang/String;)V",
+            ),
+            (
+                "java/util/Properties",
+                "save",
+                "(Ljava/io/OutputStream;Ljava/lang/String;)V",
+            ),
+            (
+                "java/util/zip/ZipOutputStream",
+                "putNextEntry",
+                "(Ljava/util/zip/ZipEntry;)V",
+            ),
+            (
+                "java/util/jar/JarOutputStream",
+                "putNextEntry",
+                "(Ljava/util/zip/ZipEntry;)V",
+            ),
+            (
+                "java/util/logging/FileHandler",
+                "<init>",
+                "(Ljava/lang/String;)V",
+            ),
+            (
+                "java/util/prefs/Preferences",
+                "exportNode",
+                "(Ljava/io/OutputStream;)V",
+            ),
+            (
+                "javax/imageio/ImageIO",
+                "write",
+                "(Ljava/awt/image/RenderedImage;Ljava/lang/String;Ljava/io/File;)Z",
+            ),
+            (
+                "javax/xml/transform/Transformer",
+                "transform",
+                "(Ljavax/xml/transform/Source;Ljavax/xml/transform/Result;)V",
+            ),
+            ("java/lang/ProcessBuilder", "start", "()Ljava/lang/Process;"),
+            (
+                "java/lang/Runtime",
+                "exec",
+                "(Ljava/lang/String;)Ljava/lang/Process;",
+            ),
+            ("java/lang/Class", "newInstance", "()Ljava/lang/Object;"),
+            ("java/lang/invoke/MethodHandle", "invokeExact", "()V"),
+        ];
+        let non_mutating = [
+            ("java/lang/System", "gc", "()V"),
+            ("demo/Plugin", "skipped", "()V"),
+            (
+                "java/nio/file/Files",
+                "readString",
+                "(Ljava/nio/file/Path;)Ljava/lang/String;",
+            ),
+            (
+                "java/nio/file/Files",
+                "exists",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            ),
+            ("java/io/File", "exists", "()Z"),
+            ("java/io/FileInputStream", "<init>", "(Ljava/io/File;)V"),
+            ("java/io/FileReader", "<init>", "(Ljava/io/File;)V"),
+            ("java/io/FileOutputStream", "close", "()V"),
+            (
+                "java/nio/file/Path",
+                "toRealPath",
+                "([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;",
+            ),
+            (
+                "java/nio/channels/FileChannel",
+                "read",
+                "(Ljava/nio/ByteBuffer;)I",
+            ),
+            ("java/nio/channels/FileChannel", "size", "()J"),
+            ("java/nio/channels/AsynchronousFileChannel", "size", "()J"),
+            (
+                "com/google/gson/Gson",
+                "fromJson",
+                "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;",
+            ),
+            ("it/unimi/dsi/fastutil/ints/IntArrayList", "add", "(I)Z"),
+            (
+                "org/apache/logging/log4j/LogManager",
+                "getLogger",
+                "()Lorg/apache/logging/log4j/Logger;",
+            ),
+        ];
+
+        // Interpreter path: every mutating route is flagged by io_session_mutation, non-mutators
+        // stay clean, and a counted Guava CharSink.write taints declared session config files and
+        // declared session folders.
+        let mut host = StdHost::new();
+        host.seed_fabric_files(
+            &BTreeMap::from([("foo.json".into(), "old".into())]),
+            &BTreeSet::from(["foo.json".into()]),
+        )
+        .unwrap();
+        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        NativeJar::default()
+            .with_persistent_runtime(&mut host, &[], |rt| {
+                let mut missing = Vec::new();
+                for (owner, name, desc) in mutating {
+                    if !rt.io_session_mutation(&member(owner, name, desc)) {
+                        missing.push(format!("{owner}#{name}{desc}"));
+                    }
+                }
+                assert!(
+                    missing.is_empty(),
+                    "missing session mutation for {} route(s): {missing:?}",
+                    missing.len()
+                );
+                let mut unexpected = Vec::new();
+                for (owner, name, desc) in non_mutating {
+                    if rt.io_session_mutation(&member(owner, name, desc)) {
+                        unexpected.push(format!("{owner}#{name}{desc}"));
+                    }
+                }
+                assert!(
+                    unexpected.is_empty(),
+                    "unexpected session mutation for: {unexpected:?}"
+                );
+                assert!(!rt.io_file_unknown("/horizon/game/config/foo.json"));
+                assert!(!rt.io_file_unknown("/horizon/game/packs"));
+                rt.io_counted_call(
+                    &member(
+                        "com/google/common/io/CharSink",
+                        "write",
+                        "(Ljava/lang/CharSequence;)V",
+                    ),
+                    None,
+                    &[],
+                );
+                assert!(rt.io_file_unknown("/horizon/game/config/foo.json"));
+                assert!(rt.io_file_unknown("/horizon/game/packs"));
                 Ok(Value::Void)
             })
             .unwrap();

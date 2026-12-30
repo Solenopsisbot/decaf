@@ -6869,6 +6869,515 @@ public class Main {
     }
 }
 
+/// B1 (review-salvage-790s-2): on an undeclared client launch, a relative Guava `CharSink.write`
+/// is counted and must taint declared session config files so a subsequent absolute read is
+/// counted instead of returning stale bytes. On a declared launch (`--fabric-client-game-cwd`),
+/// the same write is exact and the absolute read returns the new bytes.
+#[test]
+fn relative_guava_char_sink_write_taints_session_config_unless_declared() {
+    let work = work("session-guava-charsink");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let extra: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("guava-") || n.starts_with("failureaccess-"))
+        })
+        .collect();
+    if !extra.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("guava-"))
+    }) {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing guava jar in {:?}",
+            rt.libs
+        );
+        return;
+    }
+    rt.compile_with(
+        &[(
+            "demo/GuavaSession.java",
+            r#"package demo;
+import com.google.common.io.Files;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+public class GuavaSession {
+    public static void writeRel() throws Exception {
+        Files.asCharSink(new File("config/foo.json"), StandardCharsets.UTF_8).write("new");
+    }
+    public static void readAbs() throws Exception {
+        String text = java.nio.file.Files.readString(Path.of("/horizon/game/config/foo.json"));
+        throw new AssertionError("OBSERVED " + text);
+    }
+    public static void verifyNew() throws Exception {
+        String text = java.nio.file.Files.readString(Path.of("/horizon/game/config/foo.json"));
+        if (!"new".equals(text)) throw new AssertionError("expected new, got " + text);
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(extra.iter().map(PathBuf::as_path));
+    let opts = "-Ddecaf.rewrite.cache=off";
+
+    // Negative: undeclared client. Relative CharSink.write is counted and taints foo.json.
+    let neg_jar = rt.jar(
+        "guava-session-neg.jar",
+        json!({"schemaVersion":1,"id":"guavasess","version":"1","environment":"client",
+        "entrypoints":{"main":["demo.GuavaSession::writeRel","demo.GuavaSession::readAbs"]}}),
+        &["demo/GuavaSession"],
+        vec![],
+    );
+    let (neg, _, _) = rt.run_output(
+        &work.0,
+        &[&neg_jar],
+        "fabric-client",
+        &parent,
+        opts,
+        &[
+            "--fabric-production-client",
+            "--fabric-session-config",
+            "foo.json=old",
+        ],
+    );
+    assert_eq!(neg["entrypoint_results"][1]["returned"], false, "{neg}");
+    assert_eq!(observed(&neg), "", "must not return stale bytes: {neg}");
+    let calls = neg["unknown_host_calls"].to_string();
+    assert!(
+        calls.contains("com/google/common/io/CharSink#write"),
+        "{neg}"
+    );
+    assert!(calls.contains("java/nio/file/Files#readString"), "{neg}");
+    let neg_file = &neg["fabric_boot"]["after_entrypoints"]["session_files"][0];
+    assert!(
+        neg_file["sha256"].is_null() && neg_file["bytes"].is_null(),
+        "{neg_file}"
+    );
+
+    // Positive: declared client. Relative CharSink.write is exact and absolute read returns "new".
+    let pos_jar = rt.jar(
+        "guava-session-pos.jar",
+        json!({"schemaVersion":1,"id":"guavasess","version":"1","environment":"client",
+        "entrypoints":{"main":["demo.GuavaSession::writeRel","demo.GuavaSession::verifyNew"]}}),
+        &["demo/GuavaSession"],
+        vec![],
+    );
+    let (pos, _, _) = rt.run_output(
+        &work.0,
+        &[&pos_jar],
+        "fabric-client",
+        &parent,
+        opts,
+        &[
+            "--fabric-production-client",
+            "--fabric-client-game-cwd",
+            "--fabric-session-config",
+            "foo.json=old",
+        ],
+    );
+    assert_eq!(pos["entrypoint_results"][0]["returned"], true, "{pos}");
+    assert_eq!(pos["entrypoint_results"][1]["returned"], true, "{pos}");
+    let pos_calls = pos["unknown_host_calls"].to_string();
+    assert!(!pos_calls.contains("com/google/common/io/"), "{pos}");
+    assert!(!pos_calls.contains("java/"), "{pos}");
+    let pos_file = &pos["fabric_boot"]["after_entrypoints"]["session_files"][0];
+    assert_eq!(pos_file["bytes"], 3, "{pos_file}");
+    assert_eq!(
+        pos_file["sha256"], "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437",
+        "{pos_file}"
+    );
+}
+
+/// Counted Guava `ByteSink`, `com.google.common.io.Files.write`, and `MoreFiles.touch` must all
+/// taint declared session config files.
+#[test]
+fn counted_guava_byte_sink_and_files_writes_taint_session_config() {
+    let work = work("session-guava-class");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let extra: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("guava-") || n.starts_with("failureaccess-"))
+        })
+        .collect();
+    if !extra.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("guava-"))
+    }) {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing guava jar in {:?}",
+            rt.libs
+        );
+        return;
+    }
+    rt.compile_with(
+        &[(
+            "demo/GuavaClass.java",
+            r#"package demo;
+import com.google.common.io.Files;
+import com.google.common.io.MoreFiles;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+public class GuavaClass {
+    public static void byteSink() throws Exception {
+        try {
+            Files.asByteSink(new File("config/foo.json")).write("new".getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+    }
+    public static void guavaFilesWrite() throws Exception {
+        Files.write("new".getBytes(StandardCharsets.UTF_8), new File("config/foo.json"));
+    }
+    public static void moreFilesTouch() throws Exception {
+        MoreFiles.touch(Path.of("/horizon/game/config/foo.json"));
+    }
+    public static void readAbs() throws Exception {
+        String text = java.nio.file.Files.readString(Path.of("/horizon/game/config/foo.json"));
+        throw new AssertionError("OBSERVED " + text);
+    }
+}"#,
+        )],
+        &extra,
+    );
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(extra.iter().map(PathBuf::as_path));
+    let opts = "-Ddecaf.rewrite.cache=off";
+
+    let mut failures = Vec::new();
+    for (method, expected_call) in [
+        ("byteSink", "com/google/common/io/Files#asByteSink"),
+        ("guavaFilesWrite", "com/google/common/io/Files#write"),
+        ("moreFilesTouch", "com/google/common/io/MoreFiles#touch"),
+    ] {
+        let jar = rt.jar(
+            &format!("guava-class-{method}.jar"),
+            json!({"schemaVersion":1,"id":"guavaclass","version":"1","environment":"client",
+            "entrypoints":{"main":[format!("demo.GuavaClass::{method}"),"demo.GuavaClass::readAbs"]}}),
+            &["demo/GuavaClass"],
+            vec![],
+        );
+        let (rep, _, _) = rt.run_output(
+            &work.0,
+            &[&jar],
+            "fabric-client",
+            &parent,
+            opts,
+            &[
+                "--fabric-production-client",
+                "--fabric-session-config",
+                "foo.json=old",
+            ],
+        );
+        let obs = observed(&rep);
+        let calls = rep["unknown_host_calls"].to_string();
+        let file = &rep["fabric_boot"]["after_entrypoints"]["session_files"][0];
+        if rep["entrypoint_results"][1]["returned"] != false
+            || !obs.is_empty()
+            || !calls.contains(expected_call)
+            || !calls.contains("java/nio/file/Files#readString")
+            || !file["sha256"].is_null()
+            || !file["bytes"].is_null()
+        {
+            failures.push(format!(
+                "{method}: returned={}, observed={obs:?}, snapshot={file}",
+                rep["entrypoint_results"][1]["returned"]
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Guava session-taint failures: {failures:#?}"
+    );
+}
+
+/// Every other file-writing model and counted/refused file-writing route added to close the B1
+/// class must taint declared session config files so a later read cannot return stale bytes.
+#[test]
+fn counted_file_writers_across_models_taint_session_config() {
+    let work = work("session-all-writers");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let mut extra: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("commons-io-") || n.starts_with("fastutil-") || n.starts_with("gson-")
+            })
+        })
+        .collect();
+    let has_commons = extra.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("commons-io-"))
+    });
+    let has_fastutil = extra.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("fastutil-"))
+    });
+    if !has_commons || !has_fastutil {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing commons-io or fastutil jars in {:?}",
+            rt.libs
+        );
+        return;
+    }
+    let nightconfig_jars: Vec<PathBuf> = std::env::var_os("DECAF_NIGHTCONFIG_JAR")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let has_nightconfig = !nightconfig_jars.is_empty();
+    extra.extend(nightconfig_jars);
+
+    rt.compile_with(
+        &[(
+            "demo/AllWriters.java",
+            r#"package demo;
+import it.unimi.dsi.fastutil.io.BinIO;
+import java.awt.image.BufferedImage;
+import java.io.*;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.zip.*;
+import javax.imageio.ImageIO;
+import org.apache.commons.io.IOUtils;
+import org.apache.commons.io.file.PathUtils;
+public class AllWriters {
+    static final Path FOO = Path.of("/horizon/game/config/foo.json");
+    static final File FOO_FILE = new File("/horizon/game/config/foo.json");
+
+    public static void commonsIoUtilsWrite() throws Exception {
+        IOUtils.write("new", new ByteArrayOutputStream(), StandardCharsets.UTF_8);
+    }
+    public static void commonsPathUtilsTouch() throws Exception {
+        PathUtils.touch(FOO);
+    }
+    public static void propertiesStoreWriter() throws Exception {
+        try (Writer w = new FileWriter(FOO_FILE)) {
+            Properties p = new Properties();
+            p.setProperty("k", "v");
+            p.store(w, "c");
+        }
+    }
+    public static void asyncChannelWrite() throws Exception {
+        try (AsynchronousFileChannel ch = AsynchronousFileChannel.open(
+                FOO, StandardOpenOption.WRITE, StandardOpenOption.CREATE)) {
+            ch.write(ByteBuffer.wrap("new".getBytes(StandardCharsets.UTF_8)), 0L, null,
+                new CompletionHandler<Integer, Object>() {
+                    public void completed(Integer r, Object a) {}
+                    public void failed(Throwable e, Object a) {}
+                });
+        }
+    }
+    public static void fileChannelPosWrite() throws Exception {
+        try (FileChannel ch = FileChannel.open(
+                FOO, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ch.write(ByteBuffer.wrap("new".getBytes(StandardCharsets.UTF_8)), 0L);
+        }
+    }
+    public static void zipPutNextEntry() throws Exception {
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(FOO_FILE))) {
+            zos.putNextEntry(new ZipEntry("a"));
+        }
+    }
+    public static void fileCreateTempFile() throws Exception {
+        try {
+            File.createTempFile("pre", ".tmp", new File("/horizon/game/config"));
+        } catch (Throwable ignored) {}
+    }
+    public static void fileSystemsNew() throws Exception {
+        try {
+            FileSystems.newFileSystem(URI.create("jar:file:/horizon/game/config/foo.json"),
+                Map.of("create", "true"));
+        } catch (Throwable ignored) {}
+    }
+    public static void newOutputStreamDotDot() throws Exception {
+        try {
+            Files.newOutputStream(Path.of("/horizon/game/config/../config/foo.json")).close();
+        } catch (Throwable ignored) {}
+    }
+    public static void fastutilBinIo() throws Exception {
+        BinIO.storeBytes("new".getBytes(StandardCharsets.UTF_8), FOO_FILE);
+    }
+    public static void printWriterFile() throws Exception {
+        new PrintWriter(FOO_FILE).close();
+    }
+    public static void printStreamFile() throws Exception {
+        new PrintStream(FOO_FILE).close();
+    }
+    public static void formatterFile() throws Exception {
+        new Formatter(FOO_FILE).close();
+    }
+    public static void randomAccessFile() throws Exception {
+        new RandomAccessFile(FOO_FILE, "rw").close();
+    }
+    public static void fileInputStreamTransferTo() throws Exception {
+        try (InputStream in = new FileInputStream("/horizon/game/config/src.json");
+             OutputStream out = new FileOutputStream(FOO_FILE)) {
+            in.transferTo(out);
+        }
+    }
+    public static void imageIoWrite() throws Exception {
+        ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB), "png", FOO_FILE);
+    }
+    public static void processBuilderStart() throws Exception {
+        try {
+            new ProcessBuilder("true").start();
+        } catch (Throwable ignored) {}
+    }
+    public static void readAbs() throws Exception {
+        String text = Files.readString(FOO);
+        throw new AssertionError("OBSERVED " + text);
+    }
+}"#,
+        )],
+        &extra,
+    );
+    if has_nightconfig {
+        rt.compile_with(
+            &[(
+                "demo/NightConfigWriter.java",
+                r#"package demo;
+import com.electronwill.nightconfig.core.Config;
+import com.electronwill.nightconfig.core.io.WritingMode;
+import com.electronwill.nightconfig.toml.TomlWriter;
+import java.nio.file.Path;
+public class NightConfigWriter {
+    public static void writeToml() {
+        new TomlWriter().write(
+            Config.inMemory(),
+            Path.of("/horizon/game/config/foo.json"),
+            WritingMode.REPLACE);
+    }
+}"#,
+            )],
+            &extra,
+        );
+    }
+
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(extra.iter().map(PathBuf::as_path));
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let opts = "-Ddecaf.rewrite.cache=off";
+
+    let mut cases: Vec<(&str, &str)> = vec![
+        (
+            "commonsIoUtilsWrite",
+            "demo.AllWriters::commonsIoUtilsWrite",
+        ),
+        (
+            "commonsPathUtilsTouch",
+            "demo.AllWriters::commonsPathUtilsTouch",
+        ),
+        (
+            "propertiesStoreWriter",
+            "demo.AllWriters::propertiesStoreWriter",
+        ),
+        ("asyncChannelWrite", "demo.AllWriters::asyncChannelWrite"),
+        (
+            "fileChannelPosWrite",
+            "demo.AllWriters::fileChannelPosWrite",
+        ),
+        ("zipPutNextEntry", "demo.AllWriters::zipPutNextEntry"),
+        ("fileCreateTempFile", "demo.AllWriters::fileCreateTempFile"),
+        ("fileSystemsNew", "demo.AllWriters::fileSystemsNew"),
+        (
+            "newOutputStreamDotDot",
+            "demo.AllWriters::newOutputStreamDotDot",
+        ),
+        ("fastutilBinIo", "demo.AllWriters::fastutilBinIo"),
+        ("printWriterFile", "demo.AllWriters::printWriterFile"),
+        ("printStreamFile", "demo.AllWriters::printStreamFile"),
+        ("formatterFile", "demo.AllWriters::formatterFile"),
+        ("randomAccessFile", "demo.AllWriters::randomAccessFile"),
+        (
+            "fileInputStreamTransferTo",
+            "demo.AllWriters::fileInputStreamTransferTo",
+        ),
+        ("imageIoWrite", "demo.AllWriters::imageIoWrite"),
+        (
+            "processBuilderStart",
+            "demo.AllWriters::processBuilderStart",
+        ),
+    ];
+    let mut classes = vec!["demo/AllWriters", "demo/AllWriters$1"];
+    if has_nightconfig {
+        cases.push(("nightConfigTomlWriter", "demo.NightConfigWriter::writeToml"));
+        classes.push("demo/NightConfigWriter");
+    }
+
+    let mut failures = Vec::new();
+    for (label, entry) in cases {
+        let jar = rt.jar(
+            &format!("all-writers-{label}.jar"),
+            json!({"schemaVersion":1,"id":"allwriters","version":"1",
+            "entrypoints":{"main":[entry, "demo.AllWriters::readAbs"]}}),
+            &classes,
+            vec![],
+        );
+        let (rep, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &[
+                "--fabric-session-config",
+                "foo.json=old",
+                "--fabric-session-config",
+                "src.json=hello",
+            ],
+        );
+        let obs = observed(&rep);
+        let calls = rep["unknown_host_calls"].to_string();
+        let foo_entry = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/horizon/game/config/foo.json")
+            .unwrap();
+        if rep["entrypoint_results"][1]["returned"] != false
+            || !obs.is_empty()
+            || !calls.contains("java/nio/file/Files#readString")
+            || !foo_entry["sha256"].is_null()
+            || !foo_entry["bytes"].is_null()
+        {
+            failures.push(format!(
+                "{label}: returned={}, observed={obs:?}, snapshot={foo_entry}",
+                rep["entrypoint_results"][1]["returned"]
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "session-taint failures ({}): {failures:#?}",
+        failures.len()
+    );
+    assert!(!cwd.join("config").exists());
+}
+
 /// Refused before a JVM starts, so this needs no libraries.
 #[test]
 fn client_game_cwd_refuses_duplicates_and_other_launches() {

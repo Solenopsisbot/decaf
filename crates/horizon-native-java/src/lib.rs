@@ -98,8 +98,8 @@ mod commons_lang;
 mod commons_pair;
 mod concurrent_sync;
 pub mod content;
-mod declarations_content;
 mod data_fix_references;
+mod declarations_content;
 mod default_language;
 pub mod dependencies;
 mod description_id;
@@ -41022,7 +41022,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     /// moves or deletes what it names (round 4, rule 3): every `Files` member but the
     /// read-only ones, `File`'s changing members, and a stream constructor that opens a file
     /// for writing.
-    fn io_changes_files(r: &MethodRef) -> bool {
+    pub(crate) fn io_changes_files(r: &MethodRef) -> bool {
         match r.owner.as_str() {
             "java/nio/file/Files" => !io_epoch::read_only_file_member(&r.owner, &r.name),
             "java/io/File" => matches!(
@@ -41031,6 +41031,7 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     | "deleteOnExit"
                     | "renameTo"
                     | "createNewFile"
+                    | "createTempFile"
                     | "mkdir"
                     | "mkdirs"
                     | "setLastModified"

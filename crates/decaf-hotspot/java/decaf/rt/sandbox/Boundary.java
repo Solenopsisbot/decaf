@@ -94,7 +94,7 @@ public final class Boundary {
     private static int count(String owner, String name, String desc, int tier, String[] paths) {
         // M1: the weaver attributes a count during Mixin selection to its plugin (PluginCalls).
         PluginCalls.counted(owner + "#" + name + desc);
-        int shape = countNative(owner, name, desc, tier, paths);
+        int shape = countNative(owner, name, desc, tier, paths, LibraryPolicy.mutatesFiles(owner));
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
     }
@@ -102,7 +102,7 @@ public final class Boundary {
     // Only a supervision operation with no host result can ignore a late
     // shape. Every other caller must refuse instead of fabricating an answer.
     private static final int LATE_COUNT = -2;
-    static native int countNative(String owner, String name, String desc, int tier, String[] paths);
+    static native int countNative(String owner, String name, String desc, int tier, String[] paths, boolean mutatesFiles);
 
     /**
      * {@link #count} for a widened write of an entity builder's {@code dimensions} or

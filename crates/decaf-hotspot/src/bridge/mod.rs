@@ -1904,6 +1904,26 @@ struct Refusal {
     counted: bool,
 }
 
+fn parse_refused_member(text: &str) -> Option<MethodRef> {
+    let (owner, rest) = text.split_once('#')?;
+    let paren = rest.find('(')?;
+    let name = &rest[..paren];
+    let descriptor = &rest[paren..];
+    if owner.is_empty()
+        || name.is_empty()
+        || owner.contains(' ')
+        || name.contains(' ')
+        || descriptor.contains(' ')
+    {
+        return None;
+    }
+    Some(MethodRef {
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        descriptor: descriptor.to_owned(),
+    })
+}
+
 impl Refusal {
     fn record(self, state: &mut State) {
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
@@ -1912,6 +1932,14 @@ impl Refusal {
             && session.host().is_some()
         {
             session.host_mut().note_unwoven_interface(&self.text);
+            if !self.counted
+                && let Some(call) = parse_refused_member(&self.text)
+            {
+                let mut ctx = session.enter();
+                if ctx.session_mutation(&call) {
+                    ctx.counted_file_paths(&call, &[]);
+                }
+            }
         }
         state.raised.push(self.text.clone());
         if !self.counted {

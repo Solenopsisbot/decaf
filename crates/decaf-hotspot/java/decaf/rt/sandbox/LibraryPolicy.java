@@ -36,65 +36,74 @@ final class LibraryPolicy {
     enum Family { MIXIN, TAINT, COUNT, REFUSE, PASS }
 
     /**
+     * One registered library prefix: its policy family and whether a counted call under it may
+     * write, create, delete, move, truncate, or rename a file ({@link #mutatesFiles}). Requiring
+     * the flag on every row keeps newly added file-writing libraries from leaving declared session
+     * config files or folders untainted when counted.
+     */
+    private record FamilyRow(String prefix, Family family, boolean mutatesFiles) {}
+
+    /**
      * Families by internal-name prefix, most specific first. {@code LibraryGen --coverage}
      * fails for a package of a parent jar or a parent-first prefix that no row covers.
      */
-    private static final Object[][] FAMILIES = {
-        {"org/spongepowered/", Family.MIXIN},
-        {"com/llamalad7/mixinextras/", Family.MIXIN},
-        {"org/objectweb/asm/", Family.MIXIN},
+    private static final FamilyRow[] FAMILIES = {
+        new FamilyRow("org/spongepowered/", Family.MIXIN, false),
+        new FamilyRow("com/llamalad7/mixinextras/", Family.MIXIN, false),
+        new FamilyRow("org/objectweb/asm/", Family.MIXIN, false),
         // Raw memory and native code: no count can describe what they did.
-        {"org/lwjgl/system/", Family.REFUSE},
-        {"oshi/util/tuples/", Family.PASS},
-        {"oshi/", Family.REFUSE},
-        {"com/sun/jna/", Family.REFUSE},
+        new FamilyRow("org/lwjgl/system/", Family.REFUSE, false),
+        new FamilyRow("oshi/util/tuples/", Family.PASS, false),
+        new FamilyRow("oshi/", Family.REFUSE, false),
+        new FamilyRow("com/sun/jna/", Family.REFUSE, false),
         // Libraries for the host: files, executors, sockets, log appenders, HTTP, natives.
-        {"com/google/common/io/", Family.COUNT},
-        {"com/google/common/util/concurrent/", Family.COUNT},
-        {"org/apache/commons/io/", Family.COUNT},
-        {"io/netty/buffer/", Family.TAINT},
-        {"io/netty/", Family.COUNT},
-        {"org/apache/logging/log4j/core/", Family.COUNT},
-        {"org/apache/logging/log4j/", Family.TAINT},
+        new FamilyRow("com/google/common/io/", Family.COUNT, true),
+        new FamilyRow("com/google/common/util/concurrent/", Family.COUNT, false),
+        new FamilyRow("org/apache/commons/io/", Family.COUNT, true),
+        new FamilyRow("io/netty/buffer/", Family.TAINT, false),
+        new FamilyRow("io/netty/", Family.COUNT, false),
+        new FamilyRow("org/apache/logging/log4j/core/", Family.COUNT, true),
+        new FamilyRow("org/apache/logging/log4j/", Family.TAINT, false),
         // log4j-slf4j2-impl, the game's slf4j binding (decaf.rt.logging.GameLogging).
-        {"org/apache/logging/slf4j/", Family.TAINT},
-        {"org/apache/commons/lang3/", Family.TAINT},
-        {"org/apache/", Family.COUNT},
-        {"org/lwjgl/", Family.COUNT},
+        new FamilyRow("org/apache/logging/slf4j/", Family.TAINT, false),
+        new FamilyRow("org/apache/commons/lang3/", Family.TAINT, false),
+        new FamilyRow("org/apache/", Family.COUNT, true),
+        new FamilyRow("org/lwjgl/", Family.COUNT, true),
         // In-memory libraries, analysed member by member.
-        {"com/google/common/", Family.TAINT},
-        {"com/google/thirdparty/", Family.TAINT},
-        {"com/google/gson/", Family.TAINT},
-        {"com/google/errorprone/", Family.PASS},
-        {"com/google/j2objc/", Family.PASS},
-        {"it/unimi/dsi/fastutil/", Family.TAINT},
-        {"org/joml/", Family.TAINT},
-        {"org/slf4j/", Family.TAINT},
-        {"com/mojang/brigadier/", Family.TAINT},
-        {"com/mojang/datafixers/", Family.TAINT},
-        {"com/mojang/serialization/", Family.TAINT},
-        {"com/electronwill/nightconfig/", Family.TAINT},
+        new FamilyRow("com/google/common/", Family.TAINT, false),
+        new FamilyRow("com/google/thirdparty/", Family.TAINT, false),
+        new FamilyRow("com/google/gson/", Family.TAINT, false),
+        new FamilyRow("com/google/errorprone/", Family.PASS, false),
+        new FamilyRow("com/google/j2objc/", Family.PASS, false),
+        new FamilyRow("it/unimi/dsi/fastutil/io/", Family.TAINT, true),
+        new FamilyRow("it/unimi/dsi/fastutil/", Family.TAINT, false),
+        new FamilyRow("org/joml/", Family.TAINT, false),
+        new FamilyRow("org/slf4j/", Family.TAINT, false),
+        new FamilyRow("com/mojang/brigadier/", Family.TAINT, false),
+        new FamilyRow("com/mojang/datafixers/", Family.TAINT, false),
+        new FamilyRow("com/mojang/serialization/", Family.TAINT, false),
+        new FamilyRow("com/electronwill/nightconfig/", Family.TAINT, true),
         // The game's other libraries (the real launcher's class path). Not analysed: they
         // count until LibraryGen reads their jars. Game classes under com/mojang (blaze3d,
         // math, realmsclient) are the host's, as are its shims of these names.
-        {"com/mojang/authlib/", Family.COUNT},
-        {"com/mojang/util/", Family.COUNT},
-        {"com/mojang/logging/", Family.COUNT},
-        {"com/mojang/blocklist/", Family.COUNT},
-        {"com/mojang/patchy/", Family.COUNT},
-        {"com/mojang/text2speech/", Family.COUNT},
-        {"com/mojang/jtracy/", Family.COUNT},
-        {"com/fasterxml/", Family.COUNT},
-        {"com/ibm/icu/", Family.COUNT},
-        {"com/jcraft/", Family.COUNT},
-        {"com/microsoft/", Family.COUNT},
-        {"com/nimbusds/", Family.COUNT},
-        {"joptsimple/", Family.COUNT},
-        {"net/jpountz/", Family.COUNT},
-        {"net/minidev/", Family.COUNT},
-        {"net/jcip/annotations/", Family.PASS},
-        {"org/checkerframework/", Family.PASS},
-        {"org/jspecify/", Family.PASS},
+        new FamilyRow("com/mojang/authlib/", Family.COUNT, false),
+        new FamilyRow("com/mojang/util/", Family.COUNT, false),
+        new FamilyRow("com/mojang/logging/", Family.COUNT, false),
+        new FamilyRow("com/mojang/blocklist/", Family.COUNT, false),
+        new FamilyRow("com/mojang/patchy/", Family.COUNT, false),
+        new FamilyRow("com/mojang/text2speech/", Family.COUNT, false),
+        new FamilyRow("com/mojang/jtracy/", Family.COUNT, false),
+        new FamilyRow("com/fasterxml/", Family.COUNT, true),
+        new FamilyRow("com/ibm/icu/", Family.COUNT, false),
+        new FamilyRow("com/jcraft/", Family.COUNT, false),
+        new FamilyRow("com/microsoft/", Family.COUNT, false),
+        new FamilyRow("com/nimbusds/", Family.COUNT, false),
+        new FamilyRow("joptsimple/", Family.COUNT, false),
+        new FamilyRow("net/jpountz/", Family.COUNT, false),
+        new FamilyRow("net/minidev/", Family.COUNT, false),
+        new FamilyRow("net/jcip/annotations/", Family.PASS, false),
+        new FamilyRow("org/checkerframework/", Family.PASS, false),
+        new FamilyRow("org/jspecify/", Family.PASS, false),
     };
 
     /** Internal names a mod loader defines from its own jars; see {@link #modCopies}. */
@@ -110,10 +119,19 @@ final class LibraryPolicy {
 
     /** The family of {@code owner} by name alone, or null when no library has the name. */
     static Family family(String owner) {
-        for (Object[] row : FAMILIES) {
-            if (owner.startsWith((String) row[0])) return (Family) row[1];
+        for (FamilyRow row : FAMILIES) {
+            if (owner.startsWith(row.prefix)) return row.family;
         }
         return null;
+    }
+
+    /** Whether a counted call to a parent library under {@code owner} may mutate files. */
+    static boolean mutatesFiles(String owner) {
+        if (!library(owner)) return false;
+        for (FamilyRow row : FAMILIES) {
+            if (owner.startsWith(row.prefix)) return row.mutatesFiles;
+        }
+        return false;
     }
 
     /** Whether {@code owner} (internal name) is a parent library class. */

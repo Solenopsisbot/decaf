@@ -134,7 +134,8 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "countNative".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;)I".into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;Z)I"
+                    .into(),
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
@@ -825,6 +826,7 @@ extern "system" fn write_console<'l>(mut env: JNIEnv<'l>, _: JClass<'l>, text: J
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 extern "system" fn count<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -833,6 +835,7 @@ extern "system" fn count<'l>(
     desc: JString<'l>,
     tier: i32,
     paths: JObjectArray<'l>,
+    mutates_files: jni::sys::jboolean,
 ) -> i32 {
     counted(
         env,
@@ -841,7 +844,9 @@ extern "system" fn count<'l>(
         desc,
         FileEffect::Classify(OperandTier::from_wire(tier)),
         |s, env, call| {
-            if s.model_context().session_mutation(call) {
+            let mut ctx = s.model_context();
+            let known_mutation = ctx.session_mutation(call);
+            if known_mutation || (mutates_files != 0 && ctx.has_session_files()) {
                 // No path or even one undecodable operand leaves every session
                 // file uncertain. Do this under the same borrow as the count.
                 let names = (|| -> Option<Vec<String>> {
@@ -856,7 +861,11 @@ extern "system" fn count<'l>(
                         .collect()
                 })()
                 .unwrap_or_default();
-                s.model_context().counted_file_paths(call, &names);
+                if known_mutation {
+                    ctx.counted_file_paths(call, &names);
+                } else {
+                    ctx.taint_session_file_paths(&names);
+                }
             }
             Ok(())
         },
@@ -1502,8 +1511,11 @@ extern "system" fn io<'l>(
                             let (_, ret) = split_method(&call.descriptor);
                             // Review round 5: a stream this session cannot see is no JDK
                             // data, so the counted call sets the epoch.
-                            s.model_context()
-                                .note_counted_call(&call, OperandTier::Other);
+                            let mut ctx = s.model_context();
+                            if ctx.session_mutation(&call) {
+                                ctx.counted_file_paths(&call, &[]);
+                            }
+                            ctx.note_counted_call(&call, OperandTier::Other);
                             return s.host().unknown_operand_call(&call).map(|_| {
                                 let answer = if ret == "V" {
                                     IoAnswer::Null
@@ -1908,6 +1920,9 @@ fn stream_call(
             horizon_native_java::epoch_ladder::note_file_read(call, name.as_deref());
         }
         ctx.count_stream_call(call, writes.as_deref())?;
+        if writes.is_none() && ctx.session_mutation(call) {
+            ctx.counted_file_paths(call, &[]);
+        }
         // Review round 5: a counted stream call sets the epoch unless it is file-inert (a
         // read on a stream the model built), by the interpreter's classification of the
         // model's own values.
