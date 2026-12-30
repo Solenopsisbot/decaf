@@ -165,7 +165,7 @@ public final class Rewrite {
     }
 
     /** The operands of a call that may be the mod loader, and the class its member is declared in. */
-    private record Watch(String owner, boolean[] operands) {}
+    private record Watch(String owner, boolean[] operands, boolean counted) {}
 
     private Watch watched(InvokeInstruction i) {
         String owner = i.owner().asInternalName();
@@ -182,9 +182,9 @@ public final class Rewrite {
         }
         boolean[] operands = LoaderWatch.operands(declared, name, type, i.opcode() == Opcode.INVOKESTATIC);
         if (operands == null) return null;
-        // A counted or refused call never reaches the member.
+        // A counted or refused call never reaches the member here. In the real launch it does.
         Action action = site(i).action;
-        return action == Action.COUNT || action == Action.REFUSE ? null : new Watch(declared, operands);
+        return new Watch(declared, operands, action == Action.COUNT || action == Action.REFUSE);
     }
 
     /** The member a method reference names, when {@link #watched} looks at its operands. */
@@ -362,7 +362,7 @@ public final class Rewrite {
             if (site == null && enumTargets != null)
                 site = new Site("java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", Action.PASS, 0);
             // A serializable lambda's implementation is named in its stream, so it keeps its own.
-            InvokeInstruction watched = casts == null && !serializable(i) ? watchedReference(i) : null;
+            InvokeInstruction watched = serializable(i) ? null : watchedReference(i);
             boolean only = watched != null && site == null;
             if (only) {
                 site = new Site(watched.owner().asInternalName(), watched.name().stringValue(),
@@ -492,12 +492,12 @@ public final class Rewrite {
             for (Forwarder f : forwarders) {
                 builder.withMethodBody(f.name, f.type,
                         access | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC, code -> {
+                    // A linked site with its instruction runs through `rewrite`, which looks itself.
+                    if (f.watched != null && (f.casts != null || f.site.stringCall == null)) watchForwarder(code, f);
                     if (f.casts != null) {
                         castArguments(code, f);
                         return;
                     }
-                    // A linked site with its instruction runs through `rewrite`, which looks itself.
-                    if (f.watched != null && f.site.stringCall == null) watchForwarder(code, f);
                     if (f.watchedOnly) {
                         forwardAsWritten(code, f);
                         return;
@@ -577,9 +577,11 @@ public final class Rewrite {
         Watch watch = watched(f.watched);
         if (watch == null) return;
         boolean ctor = f.watched.name().equalsString("<init>");
+        Opcode opcode = f.watched.opcode();
         LoaderWatch.checkParameters(code, f.type, watch.owner,
                 watch.owner + "#" + f.watched.name().stringValue() + f.watched.type().stringValue(),
-                ctor || f.watched.opcode() == Opcode.INVOKESTATIC, watch.operands);
+                ctor || opcode == Opcode.INVOKESTATIC,
+                opcode == Opcode.INVOKEVIRTUAL || opcode == Opcode.INVOKEINTERFACE, watch.operands, watch.counted);
     }
 
     /** A forwarder that only looks: the reference's own call follows. */
@@ -812,7 +814,7 @@ public final class Rewrite {
         switch (element) {
             case InvokeInstruction i -> {
                 Watch watch = watched(i);
-                if (watch != null) LoaderWatch.check(code, i, watch.owner, watch.operands);
+                if (watch != null) LoaderWatch.check(code, i, watch.owner, watch.operands, watch.counted);
                 Site site = site(i);
                 // Both PASS and the selected/conditional library paths must guard the real
                 // message before any argument can see a partially formatted builder.

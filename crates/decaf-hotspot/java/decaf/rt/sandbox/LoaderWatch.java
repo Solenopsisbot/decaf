@@ -1,6 +1,7 @@
 package decaf.rt.sandbox;
 
 import java.lang.classfile.CodeBuilder;
+import java.lang.classfile.Opcode;
 import java.lang.classfile.TypeKind;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
@@ -23,6 +24,7 @@ final class LoaderWatch {
 
     private static final ClassDesc REAL_LOADS = ClassDesc.of("decaf.rt.sandbox.RealLoads");
     private static final MethodTypeDesc SEEN = MethodTypeDesc.of(CD_void, CD_Object, CD_String);
+    private static final MethodTypeDesc SEEN_BY = MethodTypeDesc.of(CD_void, CD_Object, CD_Object, CD_String);
     private static final MethodTypeDesc INVOKED = MethodTypeDesc.of(CD_void,
             ClassDesc.of("java.lang.reflect.Method"), CD_Object, CD_Object.arrayType());
 
@@ -140,13 +142,22 @@ final class LoaderWatch {
                 || owner.equals("java/lang/reflect/GenericDeclaration");
     }
 
-    /** Look at {@code value}, on the stack, for the call {@code key}; the stack is unchanged. */
-    private static void look(CodeBuilder code, String owner, String key) {
-        code.dup().ldc(key).invokestatic(REAL_LOADS, readsFields(owner) ? "seenInside" : "seen", SEEN);
+    /**
+     * Look at {@code value}, on the stack, for the call {@code key}; the stack is unchanged.
+     * {@code receiver} is the local that holds what a virtual or interface call dispatches on, or
+     * -1: where that runs a mod's own code, nothing is handed out ({@link RealLoads#seenBy}).
+     * {@code counted}: the call is counted or refused and does not run here, so only what follows
+     * it is marked ({@link RealLoads#seenCounted}).
+     */
+    private static void look(CodeBuilder code, String owner, String key, int receiver, boolean counted) {
+        String look = (counted ? "seenCounted" : "seen") + (readsFields(owner) ? "Inside" : "");
+        code.dup();
+        if (receiver < 0 || counted) code.ldc(key).invokestatic(REAL_LOADS, look, SEEN);
+        else code.aload(receiver).ldc(key).invokestatic(REAL_LOADS, look + "By", SEEN_BY);
     }
 
     /** With the operands of {@code call} on the stack, look at those {@code watch} names. */
-    static void check(CodeBuilder code, InvokeInstruction call, String owner, boolean[] watch) {
+    static void check(CodeBuilder code, InvokeInstruction call, String owner, boolean[] watch, boolean counted) {
         String key = owner + "#" + call.name().stringValue() + call.type().stringValue();
         MethodTypeDesc type = call.typeSymbol();
         if (reflective(owner, call.name().stringValue())) {
@@ -157,25 +168,32 @@ final class LoaderWatch {
             return;
         }
         int count = type.parameterCount();
-        // The deepest operand looked at; what lies above it waits in locals.
+        boolean dispatched = call.opcode() == Opcode.INVOKEVIRTUAL || call.opcode() == Opcode.INVOKEINTERFACE;
+        // The deepest operand looked at; what lies above it waits in locals. A dispatched call's
+        // receiver is read for its parameters too.
         int first = 0;
-        while (!watch[first]) first++;
+        while (!dispatched && !watch[first]) first++;
         int[] slots = new int[count];
         for (int p = count - 1; p >= first; p--) {
             TypeKind kind = TypeKind.from(type.parameterType(p));
             slots[p] = code.allocateLocal(kind);
             code.storeLocal(kind, slots[p]);
         }
-        look(code, owner, key);
+        int receiver = -1;
+        if (dispatched) {
+            receiver = code.allocateLocal(TypeKind.REFERENCE);
+            code.dup().astore(receiver);
+        }
+        if (watch[first]) look(code, owner, key, -1, counted);
         for (int p = first; p < count; p++) {
             code.loadLocal(TypeKind.from(type.parameterType(p)), slots[p]);
-            if (watch[p + 1]) look(code, owner, key);
+            if (watch[p + 1]) look(code, owner, key, receiver, counted);
         }
     }
 
     /** A forwarder's parameters are the call's operands: look at those {@code watch} names. */
     static void checkParameters(CodeBuilder code, MethodTypeDesc forwarder, String owner, String key,
-            boolean isStatic, boolean[] watch) {
+            boolean isStatic, boolean dispatched, boolean[] watch, boolean counted) {
         if (reflective(owner, key.substring(owner.length() + 1, key.indexOf('(')))) {
             for (int p = 0; p < 3; p++) code.aload(code.parameterSlot(p));
             code.invokestatic(REAL_LOADS, "invoked", INVOKED);
@@ -186,7 +204,7 @@ final class LoaderWatch {
             int operand = base + p;
             if (operand >= watch.length || !watch[operand]) continue;
             code.loadLocal(TypeKind.from(forwarder.parameterType(p)), code.parameterSlot(p));
-            look(code, owner, key);
+            look(code, owner, key, dispatched && operand != 0 ? code.parameterSlot(0) : -1, counted);
             code.pop();
         }
     }

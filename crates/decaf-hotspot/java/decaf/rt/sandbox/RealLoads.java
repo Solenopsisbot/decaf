@@ -171,6 +171,67 @@ public final class RealLoads {
         if (value != null && isLoader(value, 0)) handed(call);
     }
 
+    /** {@link #seen} before a counted or refused call: the count records it, and the real call runs. */
+    public static void seenCounted(Object value, String call) {
+        if (value != null && isLoader(value, 0)) reached(call);
+    }
+
+    /** {@link #seenCounted} for code that reads the fields of what it is given. */
+    public static void seenCountedInside(Object value, String call) {
+        if (value != null && holdsLoader(value, new java.util.IdentityHashMap<>(), 0)) reached(call);
+    }
+
+    private static void reached(String call) {
+        sign(REACHED, call.substring(0, call.indexOf('(')) + " on the mod loader");
+    }
+
+    /**
+     * {@link #seen} for a parameter of a virtual or interface call. Where the call runs a mod's own
+     * code on {@code receiver}, the value stays with the mod, whose code is looked at itself.
+     */
+    public static void seenBy(Object value, Object receiver, String call) {
+        if (value != null && isLoader(value, 0) && !runsModCode(receiver, call)) handed(call);
+    }
+
+    /** {@link #seenBy} for code that reads the fields of what it is given. */
+    public static void seenInsideBy(Object value, Object receiver, String call) {
+        if (value != null && !runsModCode(receiver, call)
+                && holdsLoader(value, new java.util.IdentityHashMap<>(), 0)) handed(call);
+    }
+
+    /**
+     * Whether the method {@code call} names runs, on {@code receiver}, a body that a mod's class
+     * declares, a lambda's among them: its body is the mod's, or a forwarder that looks.
+     */
+    private static boolean runsModCode(Object receiver, String call) {
+        if (receiver == null) return false;
+        Class<?> type = receiver.getClass();
+        if (!modDefined(type) || java.lang.reflect.Proxy.isProxyClass(type)) return false;
+        // A serializable lambda keeps the member as written; another hidden class may only hold a handle.
+        if (type.isHidden() && (receiver instanceof java.io.Serializable || !type.getName().contains("$$Lambda"))) {
+            return false;
+        }
+        int name = call.indexOf('#'), at = call.indexOf('(', name);
+        String member = call.substring(name + 1, at), descriptor = call.substring(at);
+        try {
+            for (Class<?> declaring = type; modDefined(declaring); declaring = declaring.getSuperclass()) {
+                for (java.lang.reflect.Method method : declaring.getDeclaredMethods()) {
+                    int modifiers = method.getModifiers();
+                    if (method.getName().equals(member) && !java.lang.reflect.Modifier.isStatic(modifiers)
+                            && !java.lang.reflect.Modifier.isAbstract(modifiers)
+                            && Boundary.descriptor(method).equals(descriptor)) return true;
+                }
+            }
+        } catch (LinkageError | TypeNotPresentException unread) {
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean modDefined(Class<?> type) {
+        return type.getClassLoader() instanceof decaf.rt.ModClassLoader;
+    }
+
     /**
      * {@link #seen} for {@code method.invoke(target, arguments)}. A member of {@code Class} is the
      * boundary's to answer, and an exact member is as exact through reflection.
@@ -180,6 +241,9 @@ public final class RealLoads {
         Class<?> declaring = method.getDeclaringClass();
         String owner = declaring.getName().replace('.', '/');
         if (declaring == Class.class || LoaderWatch.exact(owner, method.getName())) return;
+        // A mod's own class, whose code is looked at itself.
+        if (modDefined(declaring) && !declaring.isInterface()
+                && !java.lang.reflect.Proxy.isProxyClass(declaring)) return;
         boolean handed = LoaderWatch.readsFields(owner)
                 ? holdsLoader(new Object[] {target, arguments}, new java.util.IdentityHashMap<>(), 0)
                 : target != null && isLoader(target, 0) || arguments != null && isLoader(arguments, 0);

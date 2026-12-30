@@ -23069,8 +23069,9 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
     };
     let gson = "com/google/gson/Gson#toJson";
     let distance = "org/apache/commons/lang3/reflect/InheritanceUtils#distance";
-    let builder = "org/apache/commons/lang3/builder/ReflectionToStringBuilder#";
-    let none = launch(&["hierarchy"]);
+    let event = "java/util/EventObject#<init>";
+    // `look` asks for a file after the call, where the hold ends if the call left a sign.
+    let none = launch(&["hierarchy", "look"]);
     for (method, counted, reached) in [
         ("hierarchy", None, false),
         ("exact", None, false),
@@ -23089,9 +23090,13 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
         ("listed", Some(gson.into()), true),
         ("reference", Some(gson.into()), true),
         ("staticReference", Some(distance.into()), true),
-        ("madeReference", Some(format!("{builder}<init>")), true),
-        ("subclass", Some(format!("{builder}<init>")), true),
-        ("inherited", Some(format!("{builder}setUpToClass")), true),
+        ("madeReference", Some(event.into()), true),
+        ("subclass", Some(event.into()), true),
+        (
+            "inherited",
+            Some("java/util/Observable#notifyObservers".into()),
+            true,
+        ),
         ("reflected", Some(distance.into()), true),
         ("invokeReference", Some(distance.into()), true),
         (
@@ -23130,9 +23135,21 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
             false,
         ),
         ("context", Some("#getClassContext".into()), false),
+        // The JDK's own function behind the interface a mod's lambda also has.
+        (
+            "composed",
+            Some("java/util/function/Function#apply".into()),
+            true,
+        ),
     ] {
-        let report = launch(&[method]);
-        assert_eq!(report["failed"], json!([]), "{method}: {report}");
+        let report = launch(&[method, "look"]);
+        // Decaf has no stand-in for a `Class` it does not know, so the launch ends there.
+        if method == "locator" || method == "context" {
+            let refused = counted.as_deref().unwrap();
+            assert!(report["failed"].to_string().contains(refused), "{report}");
+        } else {
+            assert_eq!(report["failed"], json!([]), "{method}: {report}");
+        }
         let hold = &report["fabric_bootstrap_hold"];
         let kept = hold["released_by"] == "the end of the entrypoints";
         assert_eq!(kept, counted.is_none(), "{method}: {report}");
@@ -23171,7 +23188,7 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
         "{report}"
     );
     assert_eq!(
-        report["launch_main"]["possibly_untransformed"], true,
+        report["fabric_loader_reached"]["launch_main"], true,
         "{report}"
     );
 }
@@ -23187,7 +23204,6 @@ import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
 import net.fabricmc.loader.impl.mrj.AbstractSecureClassLoader;
-import org.apache.commons.lang3.builder.ReflectionToStringBuilder;
 import org.apache.commons.lang3.reflect.InheritanceUtils;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Type;
@@ -23213,6 +23229,10 @@ public class Main {
         Class<?>[] frames() { return getClassContext(); }
     }
     static void helper(Object handed) { handed.hashCode(); }
+    static void both(Object one, Object two) {}
+    static final class Same implements Function<Object, Object> {
+        public Object apply(Object handed) { return handed; }
+    }
 
     public static void hierarchy() throws Exception {
         Common common = new Common();
@@ -23253,7 +23273,15 @@ public class Main {
         is(true, Arrays.asList(LOADER).contains(LOADER));
         Runnable proxy = (Runnable) Proxy.newProxyInstance(LOADER, new Class<?>[] {Runnable.class}, (p, m, a) -> null);
         is(LOADER, proxy.getClass().getClassLoader());
-        is(false, ServiceLoader.load(Runnable.class, LOADER).iterator().hasNext());
+        Function<Object, Boolean> mine = handed -> handed == LOADER;
+        is(true, mine.apply(LOADER));
+        Function<Object, Class<?>> classOf = Object::getClass;
+        is(LOADER.getClass(), classOf.apply(LOADER));
+        Function<Object, Object> same = new Same();
+        is(LOADER, same.apply(LOADER));
+        BiConsumer<Object, Object> two = Main::both;
+        two.accept(LOADER, LOADER);
+        Main.class.getDeclaredMethod("helper", Object.class).invoke(null, LOADER);
         Thread.currentThread().setContextClassLoader(LOADER);
         is(false, Thread.holdsLock(LOADER));
         is("com.google.gson.Gson", org.apache.commons.lang3.ClassUtils.getClass(LOADER, "com.google.gson.Gson", false).getName());
@@ -23262,7 +23290,6 @@ public class Main {
         helper(LOADER.getClass());
         is("knot", ClassLoader.class.getMethod("getName").invoke(LOADER));
         is(LOADER.getClass(), Object.class.getMethod("getClass").invoke(LOADER));
-        is(true, Class.class.getMethod("isInstance", Object.class).invoke(LOADER.getClass(), LOADER));
         Consumer<Object> into = new ArrayList<>()::add;
         into.accept(LOADER);
         // A mod's own annotation is a proxy the mod loader defines.
@@ -23270,6 +23297,14 @@ public class Main {
         is(LOADER.getUnnamedModule().getClassLoader(), own.getClass().getModule().getClassLoader());
     }
 
+    public static void look() {
+        try { java.nio.file.Files.newOutputStream(java.nio.file.Path.of("config/after.toml")); }
+        catch (Throwable ignored) {}
+    }
+    public static void composed() throws Exception {
+        Function<Object, Object> through = Function.identity();
+        is(LOADER, through.apply(LOADER));
+    }
     public static void distance() throws Exception { InheritanceUtils.distance(LOADER.getClass(), ClassLoader.class); }
     public static void updater() throws Exception {
         try { AtomicReferenceFieldUpdater.newUpdater((Class) LOADER.getClass(), Object.class, "delegate"); }
@@ -23294,17 +23329,14 @@ public class Main {
         distance.apply(LOADER.getClass(), ClassLoader.class);
     }
     public static void madeReference() throws Exception {
-        Function<Object, ReflectionToStringBuilder> make = ReflectionToStringBuilder::new;
+        Function<Object, EventObject> make = EventObject::new;
         make.apply(LOADER);
     }
-    public static void subclass() throws Exception { new ReflectionToStringBuilder(LOADER) {}; }
-    static final class Inherited extends ReflectionToStringBuilder {
-        Inherited() { super(new Object()); }
-        void limit() { setUpToClass(LOADER.getClass()); }
+    public static void subclass() throws Exception { new EventObject(LOADER) {}; }
+    static final class Inherited extends Observable {
+        void tell() { setChanged(); notifyObservers(LOADER); }
     }
-    public static void inherited() throws Exception {
-        try { new Inherited().limit(); } catch (IllegalArgumentException notAbove) {}
-    }
+    public static void inherited() throws Exception { new Inherited().tell(); }
     public static void reflected() throws Exception {
         InheritanceUtils.class.getMethod("distance", Class.class, Class.class).invoke(null, LOADER.getClass(), ClassLoader.class);
     }

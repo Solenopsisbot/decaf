@@ -1108,13 +1108,17 @@ pub(crate) fn run<'vm>(
                 report["fabric_loader_reached"] = json!({
                     "by": by,
                     "entrypoints_from": reached.entrypoint,
+                    "launch_main": reached.launch_main,
+                    "bootstrap_tail": reached.bootstrap_tail,
                 });
-                for (row, ran) in [
+                for (hooks, ran) in [
                     ("launch_main", reached.launch_main),
                     ("bootstrap_tail", reached.bootstrap_tail),
                 ] {
-                    if ran && report[row].is_object() {
-                        report[row]["possibly_untransformed"] = true.into();
+                    for hook in report[hooks].as_array_mut().into_iter().flatten() {
+                        if ran {
+                            hook["possibly_untransformed"] = true.into();
+                        }
                     }
                 }
             }
