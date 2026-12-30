@@ -600,7 +600,8 @@ public final class DfuCodecs {
     }
 
     private record CodecField(long epoch, boolean mappingSource, boolean authlib,
-            boolean blockState, boolean placement, boolean exactName, boolean enumDefault) {}
+            boolean blockState, boolean placement, boolean exactName, boolean enumDefault,
+            boolean storedExact) {}
 
     /**
      * A field with an unknown DFU name cannot be safely materialized as a Codec$2.
@@ -610,12 +611,12 @@ public final class DfuCodecs {
      */
     private static void admitCodecField(Object receiver, long epoch, boolean mappingSource,
             boolean authlib, boolean blockState, boolean placement, boolean exactName,
-            boolean enumDefault) {
+            boolean enumDefault, boolean storedExact) {
         if (Driver.loader == null || !(receiver instanceof Placeholder)) return;
         var fields = session().countedCodecFields;
         synchronized (fields) {
             fields.put(receiver, new CodecField(epoch, mappingSource, authlib, blockState, placement,
-                    exactName, enumDefault));
+                    exactName, enumDefault, storedExact));
         }
     }
 
@@ -703,6 +704,30 @@ public final class DfuCodecs {
             field = fields.get(receiver);
         }
         return field != null && field.epoch() == Carriers.factsEpoch() ? field : null;
+    }
+
+    /**
+     * Whether {@code checkcast target} of this counted field read succeeds in the game too. The
+     * field was admitted while no selected Mixin could change the store in {@code <clinit>},
+     * so it holds the codec the game built: not null, and a {@code Codec}. Only DFU's three
+     * interfaces of that declared type qualify. A cast to anything else depends on the
+     * codec's own class, which stays unknown.
+     */
+    static boolean admittedCodecCast(Object receiver, String target) {
+        CodecField field = liveCodecField(receiver);
+        if (field == null || !field.storedExact()) return false;
+        String name = switch (target) {
+            case "com/mojang/serialization/Codec" -> "com.mojang.serialization.Codec";
+            case "com/mojang/serialization/Encoder" -> "com.mojang.serialization.Encoder";
+            case "com/mojang/serialization/Decoder" -> "com.mojang.serialization.Decoder";
+            default -> null;
+        };
+        if (name == null) return false;
+        try {
+            return Class.forName(name, false, DfuCodecs.class.getClassLoader()).isInstance(receiver);
+        } catch (ClassNotFoundException absent) {
+            return false;
+        }
     }
 
     static boolean admittedCodecField(Object receiver, boolean mappingOnly) {

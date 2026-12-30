@@ -7684,7 +7684,7 @@ impl State {
         env.call_static_method(
             "decaf/rt/DfuCodecs",
             "admitCodecField",
-            "(Ljava/lang/Object;JZZZZZZ)V",
+            "(Ljava/lang/Object;JZZZZZZZ)V",
             &[
                 JValue::Object(obj),
                 JValue::Long(FACTS_EPOCH.load(Ordering::Acquire) as i64),
@@ -7700,6 +7700,9 @@ impl State {
                 // gate. Only the exact name depends on it.
                 JValue::Bool(exact_name.into()),
                 JValue::Bool(enum_default.into()),
+                // The field's own store was checked against the launch's Mixins, so the
+                // value is the game's `Codec` (`DfuCodecs.admittedCodecCast`).
+                JValue::Bool(unchanged.into()),
             ],
         )?;
         Ok(())

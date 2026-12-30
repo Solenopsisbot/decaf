@@ -1807,6 +1807,9 @@ public final class Carriers {
     /** Called by rewritten {@code checkcast}: guards both placeholders and unknown-class carriers. */
     public static Object checkCast(Object operand, String targetInternal) {
         if (Placeholders.isPlaceholder(operand)) {
+            // A lambda proxy casts each argument, so a mod's Map.of(.., Structure.CODEC)
+            // .forEach(..) casts the field read. The cast reads nothing from the value.
+            if (DfuCodecs.admittedCodecCast(operand, targetInternal)) return operand;
             throw Placeholders.used(operand, "checkcast " + targetInternal);
         }
         GameMixins.receiver(operand, targetInternal);

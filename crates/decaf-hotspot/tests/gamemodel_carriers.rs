@@ -21254,6 +21254,19 @@ fn modifier_codec_constants_admit_only_their_declarations() {
                 ("map", "codec.xmap(x -> x, x -> x);", facts),
                 ("default", "codec.optionalFieldOf(\"m\", 1);", facts),
                 ("unpinned", "codec.listOf();", changed.as_path()),
+                // A cast to DFU's own interfaces passes (the records above, through
+                // `Map.of`). Any other type depends on the codec's class, which is
+                // unknown, and nothing passes without the pinned surface.
+                (
+                    "cast_other",
+                    "Object value = codec; ((Runnable) value).run();",
+                    facts,
+                ),
+                (
+                    "cast_unpinned",
+                    "Object value = codec; Codec<?> again = (Codec<?>) value;",
+                    changed.as_path(),
+                ),
             ] {
                 let name = format!("modifier_{id}_{name}");
                 let report = launch(
@@ -21266,6 +21279,13 @@ fn modifier_codec_constants_admit_only_their_declarations() {
         }
         // The two stored codecs keep every refusal, the lazy defaults included.
         for (name, field, code, member) in [
+            // A read that is not admitted as a declaration keeps its casts refused.
+            (
+                "alias_cast",
+                ALIAS,
+                "Object value = codec; Codec<?> again = (Codec<?>) value;",
+                alias,
+            ),
             ("alias_field", ALIAS, "codec.fieldOf(\"m\");", alias),
             ("alias_list", ALIAS, "codec.listOf();", alias),
             (
