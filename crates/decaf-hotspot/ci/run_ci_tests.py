@@ -58,6 +58,10 @@ USERNS_TESTS = [
 # so the AlreadyStarted failures on base are deterministic rather than thread-schedule dependent.
 SINGLE_THREAD_BINARIES = {"game_interface_lambdas"}
 
+# Every pipe the runner reads is decoded this way. Strict decoding would raise inside a reader
+# thread on the first byte that is not UTF-8 and silently drop the rest of that stream.
+TEXT_PIPES = {"encoding": "utf-8", "errors": "replace"}
+
 RUNNING_TESTS_RE = re.compile(r"^running (\d+) tests?$")
 DOCTEST_RE = re.compile(r"^\s*Doc-tests (\S+)")
 TEST_LINE_RE = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)\b")
@@ -90,6 +94,9 @@ class BinaryRunResult:
     expected_skips: list[str] = dataclasses.field(default_factory=list)
     is_doctest: bool = False
     elapsed_secs: float = 0.0
+    # Set when the runner could not read the whole of stdout or stderr. The captured text is then
+    # incomplete, so nothing parsed from it can be trusted and the suite fails.
+    capture_errors: list[str] = dataclasses.field(default_factory=list)
 
 
 def cargo_base_cmd(toolchain: str | None) -> list[str]:
@@ -128,20 +135,40 @@ def parse_metadata_targets(meta: dict, package_name: str = "decaf-hotspot") -> t
 
     binaries: dict[str, dict] = {}
     doctests: list[str] = []
+
+    def add_binary(suite: str, kind: str, name: str) -> None:
+        # Two targets must never share one suite id: the second would replace the first and one
+        # binary would then never run (an integration test file named `lib.rs` against the `[lib]`
+        # target is the known case).
+        if suite in binaries:
+            prev = binaries[suite]
+            errors.append(
+                f"two targets map to suite id `{suite}`: {prev['kind']} target `{prev['name']}` "
+                f"and {kind} target `{name}`; rename one of them"
+            )
+            return
+        binaries[suite] = {"kind": kind, "name": name}
+
     for t in pkg.get("targets", []):
         kinds = t.get("kind", [])
         name = t.get("name", "")
         if "lib" in kinds:
             if t.get("test", True):
-                binaries["lib"] = {"kind": "lib", "name": name}
+                add_binary("lib", "lib", name)
             if t.get("doctest", True):
-                doctests.append(f"doctests:{name.replace('-', '_')}")
+                doctest_suite = f"doctests:{name.replace('-', '_')}"
+                if doctest_suite in doctests:
+                    errors.append(f"two targets map to suite id `{doctest_suite}`")
+                else:
+                    doctests.append(doctest_suite)
         elif "bin" in kinds:
             if t.get("test", True):
-                binaries[f"bin:{name}"] = {"kind": "bin", "name": name}
+                add_binary(f"bin:{name}", "bin", name)
         elif "test" in kinds:
-            binaries[name] = {"kind": "test", "name": name}
+            add_binary(name, "test", name)
 
+    if errors:
+        return None, errors
     if not binaries:
         errors.append(f"package `{package_name}` has no test binaries in cargo metadata")
         return None, errors
@@ -198,6 +225,11 @@ def parse_build_json(
             exe = msg.get("executable")
             if not isinstance(exe, str) or not exe:
                 errors.append(f"compiled artifact for suite `{suite}` had no executable path")
+                continue
+            if suite in built and built[suite] != exe:
+                errors.append(
+                    f"two compiled test binaries map to suite id `{suite}`: {built[suite]} and {exe}"
+                )
                 continue
             built[suite] = exe
         elif reason == "build-finished":
@@ -272,6 +304,9 @@ def parse_suite_run(run: BinaryRunResult) -> dict:
     suite = run.suite
     errors: list[str] = []
     unexpected_skips: list[str] = []
+
+    for capture_error in run.capture_errors:
+        errors.append(f"suite `{suite}` output was not captured in full: {capture_error}")
 
     if run.timed_out:
         errors.append(f"suite `{suite}` timed out after {run.timeout_secs}s")
@@ -587,8 +622,13 @@ def _run_process_captured(
     timeout_secs: int,
     log_fp,
     echo_prefix: str,
-) -> tuple[int | None, str, str, bool, float]:
-    """Run a subprocess in its own process group, capturing stdout and stderr separately."""
+) -> tuple[int | None, str, str, bool, float, list[str]]:
+    """Run a subprocess in its own process group, capturing stdout and stderr separately.
+
+    The last element of the result lists every way the capture itself went wrong (a reader thread
+    that raised, or one that had not reached end of stream when the process was done). Output is
+    decoded as UTF-8 with replacement: a byte that is not UTF-8 must not end the read.
+    """
     t0 = time.monotonic()
     log_lock = threading.Lock()
     with log_lock:
@@ -601,13 +641,14 @@ def _run_process_captured(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        **TEXT_PIPES,
         start_new_session=True,
     )
     assert proc.stdout is not None and proc.stderr is not None
 
     out_lines: list[str] = []
     err_lines: list[str] = []
+    capture_errors: list[str] = []
 
     def pump(stream, bucket: list[str], tag: str) -> None:
         try:
@@ -621,6 +662,9 @@ def _run_process_captured(
                     or SKIPPED_LINE_RE.search(line)
                 ):
                     print(f"  [{echo_prefix} {tag}] {line.rstrip()}", flush=True)
+        except Exception as exc:  # noqa: BLE001 - any failure here means lost output
+            with log_lock:
+                capture_errors.append(f"reading std{tag} failed: {type(exc).__name__}: {exc}")
         finally:
             stream.close()
 
@@ -646,11 +690,28 @@ def _run_process_captured(
 
     t_out.join(timeout=10)
     t_err.join(timeout=10)
+    if t_out.is_alive() or t_err.is_alive():
+        # The process is gone but something it started still holds a pipe. Everything the process
+        # itself wrote has been read; end its process group so the readers reach end of stream.
+        with log_lock:
+            log_fp.write("=== NOTE: a pipe stayed open after the process ended; ending its process group ===\n")
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        t_out.join(timeout=10)
+        t_err.join(timeout=10)
     elapsed = time.monotonic() - t0
     with log_lock:
+        for thread, tag in ((t_out, "out"), (t_err, "err")):
+            if thread.is_alive():
+                capture_errors.append(f"std{tag} never reached end of stream")
         log_fp.write(f"=== END CMD (rc={rc}, timed_out={timed_out}, elapsed={elapsed:.2f}s) ===\n")
+        for capture_error in capture_errors:
+            log_fp.write(f"=== CAPTURE ERROR: {capture_error} ===\n")
         log_fp.flush()
-    return rc, "".join(out_lines), "".join(err_lines), timed_out, elapsed
+        out_text, err_text, capture_errors_now = "".join(out_lines), "".join(err_lines), list(capture_errors)
+    return rc, out_text, err_text, timed_out, elapsed, capture_errors_now
 
 
 def discover_and_build(
@@ -661,7 +722,7 @@ def discover_and_build(
 ) -> tuple[ExpectedTargets | None, dict[str, str], list[str]]:
     meta_cmd = [*cargo_cmd, "metadata", "--manifest-path", str(manifest), "--locked", "--no-deps", "--format-version", "1"]
     print(f"+ {' '.join(meta_cmd)}", flush=True)
-    meta_res = subprocess.run(meta_cmd, env=env, capture_output=True, text=True, timeout=120)
+    meta_res = subprocess.run(meta_cmd, env=env, capture_output=True, timeout=120, **TEXT_PIPES)
     log_fp.write(f"\n=== CMD: {' '.join(meta_cmd)} (rc={meta_res.returncode}) ===\n")
     if meta_res.stderr:
         log_fp.write(meta_res.stderr)
@@ -695,12 +756,13 @@ def discover_and_build(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        **TEXT_PIPES,
         start_new_session=True,
     )
     assert proc.stdout is not None and proc.stderr is not None
     out_lines: list[str] = []
     err_lines: list[str] = []
+    capture_errors: list[str] = []
 
     def pump_build_err() -> None:
         try:
@@ -710,6 +772,8 @@ def discover_and_build(
                 s = line.strip()
                 if s.startswith(("Compiling ", "Finished ", "error")):
                     print(f"  {s}", flush=True)
+        except Exception as exc:  # noqa: BLE001 - any failure here means lost output
+            capture_errors.append(f"reading the build's stderr failed: {type(exc).__name__}: {exc}")
         finally:
             proc.stderr.close()
 
@@ -720,10 +784,13 @@ def discover_and_build(
     proc.stdout.close()
     rc = proc.wait()
     t_err.join(timeout=10)
+    if t_err.is_alive():
+        capture_errors.append("the build's stderr was still open 10s after cargo ended")
     log_fp.write(f"=== END BUILD (rc={rc}) ===\n")
     log_fp.flush()
 
-    built, build_errors = parse_build_json("".join(out_lines), "".join(err_lines), rc, expected, check_fs=True)
+    built, build_errors = parse_build_json("".join(out_lines), "".join(list(err_lines)), rc, expected, check_fs=True)
+    build_errors.extend(f"cargo test --no-run output was not captured in full: {e}" for e in capture_errors)
     return expected, built, build_errors
 
 
@@ -746,8 +813,8 @@ def run_test_binary(
             cwd=str(cwd),
             env=env,
             capture_output=True,
-            text=True,
             timeout=30,
+            **TEXT_PIPES,
         )
         listed_tests, list_errors = parse_list_output(suite, list_res.stdout, list_res.returncode)
     except subprocess.TimeoutExpired:
@@ -767,7 +834,7 @@ def run_test_binary(
     bin_env["CARGO_MANIFEST_DIR"] = str(cwd)
     bin_env["DECAF_CI_PARENT_RUN_ID"] = str(uuid.uuid4())
     print(f"+ [{suite}] {' '.join(cmd)}", flush=True)
-    rc, out, err, timed_out, elapsed = _run_process_captured(
+    rc, out, err, timed_out, elapsed, capture_errors = _run_process_captured(
         cmd,
         cwd=cwd,
         env=bin_env,
@@ -787,6 +854,7 @@ def run_test_binary(
             expected_skips=list(expected_skips),
             is_doctest=False,
             elapsed_secs=elapsed,
+            capture_errors=capture_errors,
         ),
         pre_errors,
     )
@@ -804,7 +872,7 @@ def run_doctests(
 ) -> BinaryRunResult:
     cmd = [*cargo_cmd, "test", "--manifest-path", str(manifest), "--locked", "--doc"]
     print(f"+ [{suite}] {' '.join(cmd)}", flush=True)
-    rc, out, err, timed_out, elapsed = _run_process_captured(
+    rc, out, err, timed_out, elapsed, capture_errors = _run_process_captured(
         cmd,
         cwd=cwd,
         env=env,
@@ -823,6 +891,7 @@ def run_doctests(
         expected_skips=[],
         is_doctest=True,
         elapsed_secs=elapsed,
+        capture_errors=capture_errors,
     )
 
 
@@ -1076,6 +1145,53 @@ def self_test() -> int:
     ok, errs, _, _ = evaluate_runs(["facts_mutation"], [interleaved_skip], [], [])
     check("nb2_interleaved_skipped_line_caught", not ok and any("unexpected silent skip" in e and "facts_mutation" in e for e in errs), str(errs))
 
+    # 1p. Two targets with one suite id (an integration test file named `lib.rs`) must be an error
+    dup_meta = {
+        "packages": [{
+            "id": "decaf-hotspot 0.0.0",
+            "name": "decaf-hotspot",
+            "targets": [
+                {"name": "decaf_hotspot", "kind": ["lib"], "test": True, "doctest": True},
+                {"name": "lib", "kind": ["test"], "test": True},
+            ],
+        }]
+    }
+    dup_expected, dup_errors = parse_metadata_targets(dup_meta)
+    check(
+        "duplicate_suite_id_in_metadata_is_an_error",
+        dup_expected is None and any("two targets map to suite id `lib`" in e for e in dup_errors),
+        str(dup_errors),
+    )
+    dup_build_json = "\n".join([
+        json.dumps({"reason": "compiler-artifact", "package_id": "decaf-hotspot 0.0.0", "profile": {"test": True},
+                    "target": {"kind": ["lib"], "name": "decaf_hotspot"}, "executable": "/x/lib-1"}),
+        json.dumps({"reason": "compiler-artifact", "package_id": "decaf-hotspot 0.0.0", "profile": {"test": True},
+                    "target": {"kind": ["lib"], "name": "other"}, "executable": "/x/lib-2"}),
+        json.dumps({"reason": "build-finished", "success": True}),
+    ])
+    _, dup_build_errors = parse_build_json(dup_build_json, "", 0, expected, check_fs=False)
+    check(
+        "duplicate_suite_id_in_build_json_is_an_error",
+        any("two compiled test binaries map to suite id `lib`" in e for e in dup_build_errors),
+        str(dup_build_errors),
+    )
+
+    # 1q. A run whose output was not captured in full fails even when what was captured looks green
+    lost_output_run = BinaryRunResult(
+        "facts_mutation",
+        0,
+        "\nrunning 1 test\ntest t1 ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+        "",
+        listed_tests={"t1"},
+        capture_errors=["reading stderr failed: UnicodeDecodeError: test"],
+    )
+    ok, errs, _, _ = evaluate_runs(["facts_mutation"], [lost_output_run], [], [])
+    check(
+        "lost_output_fails_a_green_looking_run",
+        not ok and any("output was not captured in full" in e and "facts_mutation" in e for e in errs),
+        str(errs),
+    )
+
     # 1o. Subprocess end-to-end tests with fake cargo & fake test binaries (NO cargo)
     with tempfile.TemporaryDirectory(prefix="decaf-ci-selftest-") as td:
         td_path = Path(td)
@@ -1197,8 +1313,8 @@ os.kill(os.getpid(), signal.SIGSEGV)
         r = run_cli_scenario("e2e_crash_after_child_ok", crash_after_child_body)
         check(
             "e2e_cli_crash_after_child_ok_exits_nonzero",
-            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr),
-            f"rc={r.returncode}\n{r.stderr}",
+            r.returncode == 1 and "suite `fake_suite` terminated abnormally by" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stdout}\n{r.stderr}",
         )
 
         timeout_body = """
@@ -1227,9 +1343,44 @@ print("test result: UNKNOWN FORMAT 999")
         r = run_cli_scenario("e2e_unknown_fmt", unknown_fmt_body)
         check(
             "e2e_cli_unknown_format_exits_nonzero",
-            r.returncode != 0 and "fake_suite" in (r.stdout + r.stderr),
-            f"rc={r.returncode}\n{r.stderr}",
+            r.returncode == 1 and "suite `fake_suite`" in (r.stdout + r.stderr) and "Traceback" not in r.stderr,
+            f"rc={r.returncode}\n{r.stdout}\n{r.stderr}",
         )
+
+        # A byte that is not UTF-8 must not end the read of a stream: the `skipped:` line after it
+        # has to be seen (this input exited 0 before the pipes were decoded with replacement).
+        bad_bytes_then_skip_body = """
+import sys
+if "--list" in sys.argv:
+    print("only_test: test")
+    sys.exit(0)
+sys.stderr.buffer.write(b"\\xff\\nskipped: only_test: missing input\\n")
+sys.stderr.flush()
+print("\\nrunning 1 test\\ntest only_test ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+"""
+        r = run_cli_scenario("e2e_bad_bytes_then_skip", bad_bytes_then_skip_body)
+        check(
+            "e2e_cli_non_utf8_before_skipped_line_exits_nonzero",
+            r.returncode == 1 and "unexpected silent skip" in (r.stdout + r.stderr),
+            f"rc={r.returncode}\n{r.stdout}\n{r.stderr}",
+        )
+
+        # ... and a passing binary that prints such bytes on both streams stays green.
+        bad_bytes_passing_body = """
+import sys
+if "--list" in sys.argv:
+    print("only_test: test")
+    sys.exit(0)
+sys.stderr.buffer.write(b"note \\xff\\xfe\\n")
+sys.stderr.flush()
+sys.stdout.buffer.write(b"\\nrunning 1 test\\nbytes \\xc3\\x28 \\xff\\ntest only_test ... ok\\n")
+sys.stdout.flush()
+sys.stderr.buffer.write(b"more \\xff\\n")
+sys.stderr.flush()
+print("\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+"""
+        r = run_cli_scenario("e2e_bad_bytes_passing", bad_bytes_passing_body)
+        check("e2e_cli_non_utf8_in_passing_output_exits_0", r.returncode == 0, f"rc={r.returncode}\n{r.stdout}\n{r.stderr}")
 
     print(f"run_ci_tests.py: all {len(cases_passed)} self-tests PASSED", flush=True)
     return 0
