@@ -50,6 +50,7 @@
 //! `DECAF_REQUIRE_MODMETA=1`): `DECAF_FABRIC_LOADER_JAR`, `DECAF_MODMETA_SHIMS`,
 //! `DECAF_FABRIC_CP`. Run under `unshare -rn` (the gate does): the oracle starts loader code.
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
@@ -1461,6 +1462,239 @@ public class TwoLaunches {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "one two closed closed\n"
+    );
+}
+
+/// `--fabric-server-game-jar`'s root over a hand-made zip, by the gate the sandbox applies
+/// (`tests/roots/GameJarRootsCheck.java`): data files' contents, names, kinds, sizes and the zip
+/// file system's order are the JDK's own; class bytes and every other entry's are counted, however
+/// the path is spelled; writes throw as the read-only file system does.
+#[test]
+fn a_game_jar_root_reads_data_and_no_class() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let text = |name: &str| (name.to_owned(), format!("text of {name}").into_bytes());
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        text("version.json"),
+        ("data/".to_owned(), Vec::new()),
+        ("data/a/".to_owned(), Vec::new()),
+        ("data/a/b.json".to_owned(), br#"{"b":1}"#.to_vec()),
+        ("data/a/c.json".to_owned(), b"c".to_vec()),
+        ("data/a/d.class".to_owned(), b"class".to_vec()),
+        text("assets/x.txt"),
+        ("data/big.bin".to_owned(), vec![7; 70_000]),
+        ("net/M.class".to_owned(), b"class".to_vec()),
+        text("META-INF/MANIFEST.MF"),
+        text("META-INF/X.SF"),
+        text("pack.mcmeta"),
+        text("other.txt"),
+    ];
+    let entries: Vec<(&str, Vec<u8>)> = entries
+        .iter_mut()
+        .map(|(name, bytes)| (name.as_str(), std::mem::take(bytes)))
+        .collect();
+    let game = work.path().join("game.jar");
+    fs::write(&game, jar(&entries)).unwrap();
+    let classes = work.path().join("classes");
+    javac(
+        &["-cp", &inputs.cp],
+        &[Path::new(ROOTS).join("GameJarRootsCheck.java")],
+        &classes,
+    );
+    let out = Command::new("java")
+        .arg("-cp")
+        .arg(format!("{}:{}", classes.display(), inputs.cp))
+        .arg("decaf.rt.sandbox.GameJarRootsCheck")
+        .arg(&game)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
+/// One probe mod of one `main` entrypoint whose body is `body`, in `dir`.
+fn probe_mod(inputs: &Inputs, dir: &Path, body: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let source = dir.join("Probe.java");
+    fs::write(
+        &source,
+        format!(
+            r#"package probe;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.loader.api.FabricLoader;
+public class Probe implements net.fabricmc.api.ModInitializer {{
+    public void onInitialize() {{
+        try {{ run(); }} catch (Exception e) {{ throw new IllegalStateException(e); }}
+    }}
+    static String hash(byte[] bytes) throws Exception {{
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+    }}
+    static void run() throws Exception {{
+{body}
+    }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let classes = dir.join("classes");
+    javac(
+        &["-cp", inputs.loader.to_str().unwrap()],
+        &[source],
+        &classes,
+    );
+    let probe = dir.join("probe.jar");
+    fs::write(
+        &probe,
+        jar(&[
+            (
+                "fabric.mod.json",
+                br#"{"schemaVersion":1,"id":"jar_probe","version":"1.0.0","entrypoints":{"main":["probe.Probe"]}}"#
+                    .to_vec(),
+            ),
+            (
+                "probe/Probe.class",
+                fs::read(classes.join("probe/Probe.class")).unwrap(),
+            ),
+            ("a.txt", b"abc".to_vec()),
+        ]),
+    )
+    .unwrap();
+    probe
+}
+
+/// `Files.newByteChannel` over a jar root, in the sandbox: the channel's members are the JDK's own
+/// and nothing is counted. A channel over a file of the default file system stays counted.
+#[test]
+fn a_jar_roots_byte_channel_is_the_jdks_own() {
+    let Some(inputs) = inputs() else { return };
+    let work = tempfile::tempdir().unwrap();
+    let own = probe_mod(
+        &inputs,
+        &work.path().join("own"),
+        r#"        Path file = FabricLoader.getInstance().getModContainer("jar_probe").get().findPath("a.txt").get();
+        try (SeekableByteChannel channel = Files.newByteChannel(file)) {
+            ByteBuffer read = ByteBuffer.allocate((int) channel.size());
+            while (read.hasRemaining() && channel.read(read) >= 0) {}
+            if (!channel.isOpen() || channel.position() != 3 || channel.position(1) != channel
+                    || channel.position() != 1 || !new String(read.array()).equals("abc")) {
+                throw new AssertionError(new String(read.array()));
+            }
+        }"#,
+    );
+    let report = launch(&inputs, "main", std::slice::from_ref(&own));
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+
+    let outside = probe_mod(
+        &inputs,
+        &work.path().join("outside"),
+        r#"        Files.newByteChannel(Path.of("options.txt"));"#,
+    );
+    let report = launch(&inputs, "main", std::slice::from_ref(&outside));
+    assert!(
+        counted(&report)
+            .keys()
+            .any(|key| key.contains("java/nio/file/Files#newByteChannel")),
+        "{report}"
+    );
+}
+
+/// `--fabric-server-game-jar` with the pinned 26.3 server's own jar (`DECAF_FABRIC_SERVER_JAR`,
+/// the `server.jar` or the game jar; skipped without it, and never committed): a mod reads data
+/// files through the `minecraft` container and gets the jar's bytes, nothing counted. Without the
+/// option, and with another jar, the same reads are counted; a class file's bytes stay counted
+/// with it. The expected digests are taken from the jar at run time.
+#[test]
+fn a_server_reads_its_game_jar_data_and_no_class() {
+    let Some(server) = std::env::var_os("DECAF_FABRIC_SERVER_JAR").map(PathBuf::from) else {
+        eprintln!("skipped: needs DECAF_FABRIC_SERVER_JAR");
+        return;
+    };
+    let Some(inputs) = inputs() else { return };
+    let mut outer = zip::ZipArchive::new(fs::File::open(&server).unwrap()).unwrap();
+    let mut game = Vec::new();
+    match outer.by_name("META-INF/versions/26.3/server-26.3.jar") {
+        Ok(mut entry) => {
+            std::io::Read::read_to_end(&mut entry, &mut game).unwrap();
+        }
+        Err(_) => game = fs::read(&server).unwrap(),
+    }
+    let mut game = zip::ZipArchive::new(Cursor::new(game)).unwrap();
+    let mut expected = String::new();
+    for name in [
+        "data/minecraft/worldgen/structure_set/villages.json",
+        "version.json",
+    ] {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut game.by_name(name).unwrap(), &mut bytes).unwrap();
+        let sha256: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        expected += &format!(
+            r#"        {{
+            Path file = game.findPath("{name}").get();
+            if (!hash(Files.readAllBytes(file)).equals("{sha256}")
+                    || !hash(Files.readString(file).getBytes("UTF-8")).equals("{sha256}")
+                    || Files.size(file) != {size}) throw new AssertionError("{name}");
+            try (var in = Files.newInputStream(file)) {{
+                if (!hash(in.readAllBytes()).equals("{sha256}")) throw new AssertionError("{name}");
+            }}
+        }}
+"#,
+            size = bytes.len()
+        );
+    }
+    let work = tempfile::tempdir().unwrap();
+    let game_of = r#"        var game = FabricLoader.getInstance().getModContainer("minecraft").get();
+"#;
+    let data = probe_mod(
+        &inputs,
+        &work.path().join("data"),
+        &(game_of.to_owned() + &expected),
+    );
+    let class = probe_mod(
+        &inputs,
+        &work.path().join("class"),
+        &(game_of.to_owned()
+            + r#"        Files.readAllBytes(game.findPath("net/minecraft/server/Main.class").get());"#),
+    );
+    let with = |probe: &Path, jar: &Path| {
+        let args = [
+            "--fabric-server-game-jar".into(),
+            jar.to_owned(),
+            probe.to_owned(),
+        ];
+        launch(&inputs, "main", &args)
+    };
+    let report = with(&data, &server);
+    assert_eq!(report["fabric_server_game_jar"]["used"], true, "{report}");
+    assert_eq!(report["verdict"], "ran-clean", "{report}");
+    assert!(counted(&report).is_empty(), "{report}");
+
+    let report = launch(&inputs, "main", std::slice::from_ref(&data));
+    assert!(report.get("fabric_server_game_jar").is_none(), "{report}");
+    assert!(!counted(&report).is_empty(), "{report}");
+
+    let report = with(&data, &class);
+    assert_eq!(report["fabric_server_game_jar"]["used"], false, "{report}");
+    assert!(!counted(&report).is_empty(), "{report}");
+
+    let report = with(&class, &server);
+    assert_eq!(report["fabric_server_game_jar"]["used"], true, "{report}");
+    assert!(
+        counted(&report)
+            .keys()
+            .any(|key| key.contains("java/nio/file/Files#readAllBytes")),
+        "{report}"
     );
 }
 
