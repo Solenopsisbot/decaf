@@ -102,13 +102,16 @@ public final class LoaderProbe {
         String digest = ClassInputs.digest(text.getBytes(StandardCharsets.UTF_8));
         String context = ClassInputs.digest(("tweaks\n\n" + digest).getBytes(StandardCharsets.UTF_8));
         for (boolean warm : new boolean[] {false, true}) {
-            try (var first = fabric(args[0])) {
+            var first = fabric(args[0]);
+            try (java.io.Closeable closing = first::close) {
                 site(first, "first", "OtherSub", true, warm);
                 first.releaseStartupCaches();
                 Driver.open(new String[] {args[0]}, FACTS);
-                try (var plain = Driver.loader) {
+                var plain = Driver.loader;
+                try (java.io.Closeable closingPlain = plain::close) {
                     site(plain, "plain after tweaked", "Mod", false, warm);
-                    try (var last = fabric(args[1])) {
+                    var last = fabric(args[1]);
+                    try (java.io.Closeable closingLast = last::close) {
                         site(last, "untweaked Fabric", "Mod", false, warm);
                         site(first, "retained tweaked", "Mod", true, warm);
                         site(plain, "retained plain", "OtherSub", false, warm);

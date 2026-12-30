@@ -790,13 +790,18 @@ public class Stages {
             queried = FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class).getFirst();
             if (queried != FabricLoader.getInstance().getEntrypoints("server", DedicatedServerModInitializer.class).getFirst())
                 throw new AssertionError("second query constructed another receiver");
-            // H6 answers a mod's resource lookups from its host model, so which loader
-            // defined a class is checked by identity, never by the URL of its resource.
-            for (Class<?> parent : new Class<?>[]{com.google.gson.Shadow.class, net.fabricmc.fabric.impl.Shadow.class})
-                if (parent.getClassLoader() != FabricLoader.class.getClassLoader())
+            // Only the mod's copies are final, which tells whose class this is: a mod is told that Knot
+            // defined them all, as in Fabric, and H6 answers resource lookups from its host model.
+            for (Class<?> parent : new Class<?>[]{com.google.gson.Shadow.class, net.fabricmc.fabric.impl.Shadow.class}) {
+                if (java.lang.reflect.Modifier.isFinal(parent.getModifiers()))
                     throw new AssertionError("mod shadowed host " + parent);
+                if (parent.getClassLoader() != Library.class.getClassLoader())
+                    throw new AssertionError("not Knot's " + parent);
+            }
             // Night-config is no game library: a copy the mod bundles wins over the parent's.
-            if (com.electronwill.nightconfig.core.Shadow.class.getClassLoader() != Library.class.getClassLoader())
+            Class<?> bundled = com.electronwill.nightconfig.core.Shadow.class;
+            if (!java.lang.reflect.Modifier.isFinal(bundled.getModifiers())
+                    || bundled.getClassLoader() != Library.class.getClassLoader())
                 throw new AssertionError("parent shadowed a bundled library");
             if (++step != 1) throw new AssertionError();
         }
@@ -817,6 +822,20 @@ public class Stages {
 }"#,
     );
     javac(&["-cp", classes.to_str().unwrap()], &[stages], fixture);
+    let copies = work.0.join("bundled");
+    fs::create_dir(&copies).unwrap();
+    let mut finals = Vec::new();
+    for package in [
+        "com.google.gson",
+        "net.fabricmc.fabric.impl",
+        "com.electronwill.nightconfig.core",
+    ] {
+        finals.push(write(
+            &copies.join(format!("{}/Shadow.java", package.replace('.', "/"))),
+            &format!("package {package}; public final class Shadow {{}}"),
+        ));
+    }
+    javac(&["--release", "25"], &finals, &copies);
     // A regular selected mod wins over its parent shadow. Game libraries and Fabric API use the parent.
     fs::copy(
         fixture.join("Stages$Library.class"),
@@ -873,15 +892,15 @@ public class TargetMixin {
             ("Stages.class", class(fixture, "Stages.class")),
             (
                 "com/google/gson/Shadow.class",
-                class(classes, "com/google/gson/Shadow.class"),
+                class(&copies, "com/google/gson/Shadow.class"),
             ),
             (
                 "net/fabricmc/fabric/impl/Shadow.class",
-                class(classes, "net/fabricmc/fabric/impl/Shadow.class"),
+                class(&copies, "net/fabricmc/fabric/impl/Shadow.class"),
             ),
             (
                 "com/electronwill/nightconfig/core/Shadow.class",
-                class(classes, "com/electronwill/nightconfig/core/Shadow.class"),
+                class(&copies, "com/electronwill/nightconfig/core/Shadow.class"),
             ),
             ("Stages$Main.class", class(fixture, "Stages$Main.class")),
             ("Stages$Base.class", class(fixture, "Stages$Base.class")),

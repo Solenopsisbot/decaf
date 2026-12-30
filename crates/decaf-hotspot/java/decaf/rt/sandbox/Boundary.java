@@ -829,8 +829,11 @@ public final class Boundary {
         return !RealLoads.handsLoader(argument);
     }
 
-    private static boolean handsLoader(Object[] args) {
-        for (Object arg : args) if (RealLoads.handsLoader(arg)) return true;
+    /** A class lookup only loads through a loader it is handed: it reads no more than {@code loadClass}. */
+    private static boolean handsLoader(Object[] args, boolean lookup) {
+        for (Object arg : args) {
+            if (RealLoads.handsLoader(arg) && !(lookup && arg instanceof ClassLoader)) return true;
+        }
         return false;
     }
 
@@ -2085,7 +2088,7 @@ public final class Boundary {
                             if (argsContainUnverifiedHidden(args, 1, 1)) {
                                 return counted(owner, name, desc, result);
                             }
-                            if (handsLoader(args)) {
+                            if (handsLoader(args, false)) {
                                 RealLoads.loaderHanded(internal(member.getDeclaringClass()), member.getName());
                                 countInert(internal(member.getDeclaringClass()), member.getName(), descriptor(member));
                             }
@@ -2752,7 +2755,7 @@ public final class Boundary {
                 if (PluginCalls.inWindow() && argsContainShimmedGameClass(args, 0, isStatic ? -1 : 0)) {
                     countInert(owner, name, desc);
                 }
-                if (handsLoader(args)) {
+                if (handsLoader(args, LibraryPolicy.classLookup(owner, name, desc))) {
                     RealLoads.loaderHanded(owner, name);
                     countInert(owner, name, desc);
                 }
