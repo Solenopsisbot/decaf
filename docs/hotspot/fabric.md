@@ -629,21 +629,46 @@ class tweakers (`inject-interface`, `extend-enum`) put code of mods into the gam
 between the two stages. Decaf counts all of it and does not run it (mixin.md, "Mods' code inside the
 game's bootstrap"; this applies to `run --facts-json` as well). If there is any, every row of a
 later stage has `after_counted_bootstrap: true` and `hypothetical: true`: the real launch had run
-code by then that this one had not. The marks start earlier — at entrypoint 0 if a Mixin or class
-tweaker targets a parent library class, or at the first `preLaunch` entrypoint that uses the game
-(or merely loads a shim while Mixin application code exists) — and when only outside-the-window
-members exist, at the first `main`/`server`/`client` entrypoint that uses the game. The top level
-has `after_counted_bootstrap` as well.
+code by then that this one had not.
 
-`exact_returns` is how many entrypoints returned before the first failure and before the first
-counted bootstrap/library/application-code/tweaker break in launch order (note: entrypoints before
-that point may still have made ordinary counted calls that did not break startup; it counts returns
-before the first known break). `ended_by` is what ended it, or null: `stage` (`bootstrap` for
-counted code), `class` (the Mixin, plugin/extension, injected interface, or extended enum),
-`member`, `target` and `reason`, or the failure's `stage`, `class` and `reason`. With
-`game_used_in_pre_launch` it says why the marks start in `preLaunch` (or at entrypoint 0 for a
-library target or selection-time shim load); with `game_used_at` it says why outside-the-window
-members ended the number at a later entrypoint.
+`exact_returns` uses a **fail-closed inverted rule** (`game_init_trace::classify_class`,
+`bridge/bootstrap_hold.rs`, `loader/run.rs`): an entrypoint is exact only when Decaf can positively
+show that no failure, no counted bootstrap/tweaker/application-code break, no late Mixin
+configuration, no unquiet mod thread, and no unclassified class load or initialization happened up
+to that point. Every class loaded or initialized during the launch (observed via JVMTI `ClassLoad`
+events and `GetLoadedClasses` / `GetClassLoader` / `GetClassStatus`) must classify as one of:
+
+1. **JDK** (defined by the bootstrap or platform class loader);
+2. **A mod's own class** (defined by `Driver.loader`);
+3. **Proven-inert** (defined by the parent class loader and on the short proven-inert list in
+   `game_init_trace::is_proven_inert`: Decaf's own runtime `decaf/rt/*` and `MixinServiceKnot`,
+   JDK-generated dynamic proxies `jdk/proxy<N>/$Proxy*` / `jdk/MHProxy<N>/*`, Knot-excluded
+   infrastructure `org/objectweb/asm/*`, `org/spongepowered/*`, `com/llamalad7/mixinextras/*`,
+   `org/apache/logging/log4j/*`, and Fabric Loader entrypoint/environment markers or modelled
+   Fabric Loader shims in `facts.txt`).
+
+Anything else — including game shims, Fabric API, real parent libraries such as `com.mojang.*` and
+non-shim `net.fabricmc.*` not in `facts.txt`, and classes from unknown jars on the parent class
+path — ends `exact_returns` at the entrypoint in progress (or at entrypoint 0 if it occurs during
+`open`), even when the launch has zero Mixin configs. The marks also start at entrypoint 0 if a
+selected Mixin or class tweaker targets a parent library class, or at the entrypoint that calls
+`Mixins.addConfiguration` / `addConfigurations`.
+
+After `bridge::finish_window`, the driver polls once more so classes loaded or initialized by a
+background mod thread while draining are still seen and counted before the report is written.
+`mod_threads_quiet` records whether all supervised mod threads and pools were proven quiet; when
+`false`, `mod_threads_unquiet` gives the reason and `first_thread_entrypoint`, and `exact_returns`
+is capped at the last entrypoint proven before the thread started.
+
+`exact_returns` reports `count` (how many entrypoints returned before the first failure or break)
+and `ended_by` (or null): `stage` (`bootstrap` for counted bootstrap/tweaker/application-code
+members, `unclassified` for an unclassified class load/init or late config with no bootstrap row,
+`threads` when unquiet mod threads capped the run, or the failure's entrypoint stage), plus
+`class`, `member`, `target`, and `reason`. When a break is triggered before the bootstrap boundary
+(`from < started_at`, or `started_at` is null), `ended_by` carries `game_used_in_pre_launch`; when
+`started_at` is present and `from >= started_at` (including launches with zero `preLaunch`
+entrypoints such as `client-without`), it carries `game_used_at`. The top level has
+`after_counted_bootstrap` when counted bootstrap members exist and ended the exact run.
 
 `first_failure` has the failures alone. It is the first thing in launch order that failed, or null:
 `stage` (`open` or an entrypoint's stage), `class`, `reason`, and `returned_before`, how many

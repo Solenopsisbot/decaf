@@ -13033,10 +13033,15 @@ public class GameTargetMixin {}"#,
     };
 
     // 1. Entrypoint registration + game-target mixin (left_to_h5a > 0): counted once, never ran-clean.
+    // Late post-main selection also counts the `application code` bootstrap row on KeyMapping.
     let paired_ep = rt.launch(&[&canceller_ep_jar, &game_mixin_jar], "main", true, "");
     assert_ne!(paired_ep["verdict"], "ran-clean", "{paired_ep}");
     assert_eq!(paired_ep["verdict"], "ran-hollow", "{paired_ep}");
-    assert_eq!(paired_ep["unknown_host_call_count"], 1, "{paired_ep}");
+    assert_eq!(
+        counted_outside_the_bootstrap(&paired_ep).len(),
+        1,
+        "{paired_ep}"
+    );
     assert!(
         has_b1(&paired_ep),
         "expected B1 H5a extension count {expected_key} in {paired_ep}"
@@ -23145,9 +23150,16 @@ fn a_pre_launch_that_uses_the_game_is_not_exact_where_code_is_merged() {
         let why = &report["exact_returns"]["ended_by"]["game_used_in_pre_launch"];
         assert_eq!(why.is_string(), exact == 0, "{early}: {report}");
         assert!(!observed(&report).contains("quiet"), "{early}: {report}");
-        // With nothing merged, using the game there is no reason.
+        // Under the fail-closed inverted class classification, initializing a game shim ends
+        // `exact_returns` even with zero Mixins (stage "unclassified"), while quiet `demo.Run::early`
+        // still stays exact (`count == 2`).
         let plain = launch(json!([]), early);
-        assert_eq!(plain["exact_returns"]["count"], 2, "{early}: {plain}");
+        let expected_plain = if exact == 0 { 0 } else { 2 };
+        assert_eq!(
+            plain["exact_returns"]["count"], expected_plain,
+            "{early}: {plain}"
+        );
+        assert_eq!(plain["after_counted_bootstrap"], false, "{early}: {plain}");
     }
 }
 
@@ -23434,10 +23446,16 @@ public class LibMixin {
         why.contains("com/google/gson/JsonPrimitive"),
         "expected library reason, got: {with_mixin}"
     );
-    // Negative twin: same preLaunch entrypoints calling JsonPrimitive without the Mixin stay exact.
+    // Negative twin: without the Mixin, no bootstrap callback row is counted, while under the
+    // fail-closed inverted classification loading the non-inert parent library `JsonPrimitive`
+    // still ends `exact_returns` at 0 (stage "unclassified", not "bootstrap").
     let plain = launch(json!([]));
     assert_eq!(callbacks(&plain).0, vec![], "F1 negative: {plain}");
-    assert_eq!(plain["exact_returns"]["count"], 3, "F1 negative: {plain}");
+    assert_eq!(plain["exact_returns"]["count"], 0, "F1 negative: {plain}");
+    assert_eq!(
+        plain["exact_returns"]["ended_by"]["stage"], "unclassified",
+        "F1 negative: {plain}"
+    );
     assert_eq!(
         plain["after_counted_bootstrap"], false,
         "F1 negative: {plain}"
@@ -23550,14 +23568,30 @@ public class BootExt implements IExtension {
         "expected load reason, got: {loaded}"
     );
 
-    // Negative twin: empty Mixin with empty plugin hooks stays exact, even after loading Items.
+    // Negative twins: empty Mixin with empty plugin hooks stays exact when no game class is loaded;
+    // loading `Items` without init still ends `exact_returns` under the fail-closed inverted rule
+    // (stage "unclassified", with no bootstrap callback counted).
     assert_not_void(
         &launch("demo.Plug", "demo.Run::early"),
         "F2 negative quiet preLaunch",
     );
-    assert_not_void(
-        &launch("demo.Plug", "demo.LoadOnly::load"),
-        "F2 negative load-only without app code",
+    let plain_load = launch("demo.Plug", "demo.LoadOnly::load");
+    assert_eq!(
+        callbacks(&plain_load).0,
+        vec![],
+        "F2 negative load: {plain_load}"
+    );
+    assert_eq!(
+        plain_load["exact_returns"]["count"], 0,
+        "F2 negative load: {plain_load}"
+    );
+    assert_eq!(
+        plain_load["exact_returns"]["ended_by"]["stage"], "unclassified",
+        "F2 negative load: {plain_load}"
+    );
+    assert_eq!(
+        plain_load["after_counted_bootstrap"], false,
+        "F2 negative load: {plain_load}"
     );
 }
 
@@ -23746,5 +23780,767 @@ fn class_tweaker_interface_and_enum_on_window_class_are_counted() {
             "classTweaker v2 official\ninject-interface net/minecraft/world/item/Item java/lang/Cloneable\n",
         ),
         "F4 negative JDK interface",
+    );
+}
+
+/// B1 (review-bootstrap-jvm-4): real parent libraries under `com.mojang.*` and `net.fabricmc.*`
+/// that are not shims and not in `facts.txt` must end `exact_returns` (both via `Sign::Library`
+/// when targeted by a Mixin and via the inverted JVMTI class classification).
+#[test]
+fn b1_non_shim_mojang_and_fabric_parent_libraries_end_exact_returns() {
+    let work = work("bootstrap-b1-mojang-fabric");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let parent_dir = work.0.join("parent-libs");
+    fs::create_dir(&parent_dir).unwrap();
+    let brig_src = write(
+        &work
+            .0
+            .join("parent-src/com/mojang/brigadier/StringReader.java"),
+        "package com.mojang.brigadier; public class StringReader { private final String s; public StringReader(String s) { this.s = s; } public String readString() { return s; } }",
+    );
+    let fabric_extra_src = write(
+        &work.0.join("parent-src/net/fabricmc/extra/RealHelper.java"),
+        "package net.fabricmc.extra; public class RealHelper { public static String ping() { return \"ok\"; } }",
+    );
+    javac(&[], &[brig_src, fabric_extra_src], &parent_dir);
+    let mut parent_files = Vec::new();
+    collect_class_files(&parent_dir, &parent_dir, &mut parent_files);
+    let parent_jar = work.0.join("non-shim-parent.jar");
+    let entries: Vec<(&str, Vec<u8>)> = parent_files
+        .iter()
+        .map(|(rel, bytes)| (rel.to_str().unwrap(), bytes.clone()))
+        .collect();
+    fs::write(&parent_jar, jar(json!({}), entries)).unwrap();
+
+    let brig_mixin = (
+        "demo/mixin/BrigMixin.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(com.mojang.brigadier.StringReader.class)
+public class BrigMixin {
+    @Inject(method = "readString", at = @At("HEAD"))
+    private void onRead(CallbackInfoReturnable<String> cir) { demo.B1Flag.ran = true; }
+}"#
+        .to_owned(),
+    );
+    let extra_mixin = (
+        "demo/mixin/FabricExtraMixin.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(net.fabricmc.extra.RealHelper.class)
+public class FabricExtraMixin {
+    @Inject(method = "ping", at = @At("HEAD"))
+    private static void onPing(CallbackInfoReturnable<String> cir) { demo.B1Flag.ran = true; }
+}"#
+        .to_owned(),
+    );
+    // Compile PreLaunchEntrypoint stub into rt.classes via launch_main_fixture, then compile B1 classes against parent_jar.
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile_with(
+        &[
+            ("demo/B1Flag.java", "package demo; public class B1Flag { public static boolean ran; }"),
+            (
+                "demo/B1Use.java",
+                r#"package demo; public class B1Use {
+    public static void callBrigadier() { new com.mojang.brigadier.StringReader("a").readString(); }
+    public static void callFabricExtra() { net.fabricmc.extra.RealHelper.ping(); }
+    public static void read() { boolean v = B1Flag.ran; if (v) System.identityHashCode(B1Use.class); }
+}"#,
+            ),
+            (&brig_mixin.0, &brig_mixin.1),
+            (&extra_mixin.0, &extra_mixin.1),
+        ],
+        std::slice::from_ref(&parent_jar),
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let extra = [parent_jar];
+
+    // Reviewer's smallest input: Mixin on non-shim com.mojang.brigadier.StringReader, preLaunch only.
+    let brig_cfg = json!({"required": true, "package": "demo.mixin", "mixins": ["BrigMixin"]});
+    let brig_jar = rt.jar(
+        "b1-brig.jar",
+        json!({"schemaVersion":1,"id":"b1brig","version":"1","mixins":["b1.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B1Use::callBrigadier","demo.B1Use::read"]}}),
+        &["demo/B1Flag", "demo/B1Use", "demo/mixin/BrigMixin"],
+        vec![("b1.mixins.json", brig_cfg.to_string().into_bytes())],
+    );
+    let brig_report = rt.launch_with(&cwd, &[&brig_jar], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        brig_report["failed"],
+        json!([]),
+        "B1 brigadier entrypoints must not fail: {brig_report}"
+    );
+    assert_eq!(
+        brig_report["exact_returns"]["count"], 0,
+        "B1 brigadier must end exact_returns at 0: {brig_report}"
+    );
+    assert!(
+        !brig_report["exact_returns"]["ended_by"].is_null(),
+        "B1 brigadier ended_by must be non-null: {brig_report}"
+    );
+
+    // Second input of same kind not named by reviewer: Mixin on non-shim net.fabricmc.extra.RealHelper.
+    let extra_cfg =
+        json!({"required": true, "package": "demo.mixin", "mixins": ["FabricExtraMixin"]});
+    let extra_jar = rt.jar(
+        "b1-fabric-extra.jar",
+        json!({"schemaVersion":1,"id":"b1extra","version":"1","mixins":["b1.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B1Use::callFabricExtra","demo.B1Use::read"]}}),
+        &["demo/B1Flag", "demo/B1Use", "demo/mixin/FabricExtraMixin"],
+        vec![("b1.mixins.json", extra_cfg.to_string().into_bytes())],
+    );
+    let extra_report = rt.launch_with(&cwd, &[&extra_jar], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        extra_report["failed"],
+        json!([]),
+        "B1 fabric-extra entrypoints must not fail: {extra_report}"
+    );
+    assert_eq!(
+        extra_report["exact_returns"]["count"], 0,
+        "B1 non-shim net.fabricmc.* must end exact_returns at 0: {extra_report}"
+    );
+    assert!(
+        !extra_report["exact_returns"]["ended_by"].is_null(),
+        "B1 non-shim net.fabricmc.* ended_by must be non-null: {extra_report}"
+    );
+}
+
+/// Inverted classification: any class loaded or initialized from an unknown jar on the parent
+/// loader ends `exact_returns` even with zero Mixin configs, whereas JDK, mod classes, and the
+/// short proven-inert list stay exact.
+#[test]
+fn unknown_parent_loader_jar_class_ends_exact_returns() {
+    let work = work("bootstrap-inverted-unknown-parent");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    launch_main_fixture(&rt, &[], &[]);
+    let parent_dir = work.0.join("unknown-classes");
+    fs::create_dir(&parent_dir).unwrap();
+    let unk_src = write(
+        &work
+            .0
+            .join("unknown-src/com/example/unknown/ExternalLib.java"),
+        "package com.example.unknown; public class ExternalLib { public static int value() { return 42; } }",
+    );
+    javac(&[], &[unk_src], &parent_dir);
+    let mut parent_files = Vec::new();
+    collect_class_files(&parent_dir, &parent_dir, &mut parent_files);
+    let unk_jar = work.0.join("unknown-parent.jar");
+    let entries: Vec<(&str, Vec<u8>)> = parent_files
+        .iter()
+        .map(|(rel, bytes)| (rel.to_str().unwrap(), bytes.clone()))
+        .collect();
+    fs::write(&unk_jar, jar(json!({}), entries)).unwrap();
+
+    let mut compile_extra = parent_library_jars(&rt.libs);
+    compile_extra.push(unk_jar.clone());
+    rt.compile_with(
+        &[(
+            "demo/UnkUse.java",
+            r#"package demo; public class UnkUse {
+    public static int sum;
+    public static void quiet() { sum += new StringBuilder("ok").length(); }
+    public static void touch() { sum += com.example.unknown.ExternalLib.value(); }
+    public static void after() { sum += 1; }
+    public static void inert() {
+        sum += org.objectweb.asm.Opcodes.ASM9;
+        sum += org.apache.logging.log4j.Level.INFO.intLevel();
+        if (org.spongepowered.asm.mixin.MixinEnvironment.Phase.DEFAULT != null) sum += 1;
+        sum += com.llamalad7.mixinextras.MixinExtrasBootstrap.getVersion().length();
+    }
+}"#,
+        )],
+        &compile_extra,
+    );
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let mut extra = parent_library_jars(&rt.libs);
+    extra.push(unk_jar);
+
+    // Zero Mixin configs: preLaunch[0] quiet, preLaunch[1] touches unknown parent jar -> exact == 1.
+    let jar_touch = rt.jar(
+        "unk-touch.jar",
+        json!({"schemaVersion":1,"id":"unktouch","version":"1",
+               "entrypoints":{"preLaunch":["demo.UnkUse::quiet","demo.UnkUse::touch","demo.UnkUse::after"]}}),
+        &["demo/UnkUse"],
+        Vec::new(),
+    );
+    let report = rt.launch_with(&cwd, &[&jar_touch], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        report["failed"],
+        json!([]),
+        "unknown parent jar entrypoints must not fail: {report}"
+    );
+    assert_eq!(
+        report["exact_returns"]["count"], 1,
+        "unknown parent jar class must end exact_returns at index 1: {report}"
+    );
+    assert!(
+        report["exact_returns"]["ended_by"]
+            .to_string()
+            .contains("com/example/unknown/ExternalLib"),
+        "ended_by should name ExternalLib: {report}"
+    );
+
+    // Negative twin: JDK + mod + proven-inert classes stay exact (zero Mixins).
+    let jar_inert = rt.jar(
+        "unk-inert.jar",
+        json!({"schemaVersion":1,"id":"unkinert","version":"1",
+               "entrypoints":{"preLaunch":["demo.UnkUse::quiet","demo.UnkUse::inert","demo.UnkUse::after"]}}),
+        &["demo/UnkUse"],
+        Vec::new(),
+    );
+    let inert_report = rt.launch_with(&cwd, &[&jar_inert], "preLaunch,main,server", &extra, "");
+    assert_eq!(
+        inert_report["failed"],
+        json!([]),
+        "inert entrypoints must not fail: {inert_report}"
+    );
+    assert_eq!(
+        inert_report["exact_returns"]["count"], 3,
+        "JDK + mod + proven-inert classes must stay exact: {inert_report}"
+    );
+    assert!(
+        inert_report["exact_returns"]["ended_by"].is_null(),
+        "ended_by must be null: {inert_report}"
+    );
+}
+
+/// B2 (review-bootstrap-jvm-4): late `Mixins.addConfiguration` before `reselect()`, with
+/// `weaving == null` (zero initial Mixin configs), during `main` when `has_outside()` is false,
+/// and a second `reselect()` or zero-config load-only shim in `main` must all end `exact_returns`.
+#[test]
+fn b2_late_mixin_config_and_zero_config_launches_end_exact_returns() {
+    let work = work("bootstrap-b2-late-configs");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let shim = write(
+        &work.0.join("shims/net/minecraft/world/item/Items.java"),
+        "package net.minecraft.world.item; public class Items { public static int mark; }",
+    );
+    javac(&[], &[shim], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x21 net/minecraft/world/item/Items java/lang/Object\n\
+         F 0x9 net/minecraft/world/item/Items mark I\n",
+    )
+    .unwrap();
+    let lib_mixin = (
+        "demo/mixin/LateLibMixin.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(com.google.gson.JsonPrimitive.class)
+public class LateLibMixin {
+    @Inject(method = "getAsString", at = @At("HEAD"))
+    private void onGet(CallbackInfoReturnable<String> cir) { demo.B2Entry.ran = true; }
+}"#
+        .to_owned(),
+    );
+    let mod_mixin = (
+        "demo/mixin/LateModMixin.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(demo.B2ModTarget.class)
+public class LateModMixin {}"#
+            .to_owned(),
+    );
+    let empty_items = game_mixin(
+        "LateEmptyItems",
+        "net.minecraft.world.item.Items",
+        "@Shadow public static int mark;",
+    );
+    let post_plug = plugin("", "return true;")
+        .replace("class Plug", "class B2PostPlug")
+        .replace(
+            "void postApply(String t, ClassNode n, String m, IMixinInfo i) {}",
+            "void postApply(String t, ClassNode n, String m, IMixinInfo i) { demo.B2Entry.ran = true; }",
+        );
+    launch_main_fixture(
+        &rt,
+        &[lib_mixin, mod_mixin, empty_items],
+        &[
+            (
+                "demo/B2ModTarget.java",
+                "package demo; public class B2ModTarget { public static int v = 1; }",
+            ),
+            (
+                "demo/B2Other.java",
+                "package demo; public class B2Other { public static int v = 2; }",
+            ),
+            ("demo/B2PostPlug.java", &post_plug),
+            (
+                "demo/B2Entry.java",
+                r#"package demo; public class B2Entry {
+    public static boolean ran;
+    public static void quiet() { Log.LOG.add("q"); }
+    public static void lateLibNoReselect() {
+        org.spongepowered.asm.mixin.Mixins.addConfiguration("late-lib.mixins.json");
+        new com.google.gson.JsonPrimitive("a").getAsString();
+    }
+    public static void latePostAndLoadShim() throws Exception {
+        try {
+            org.spongepowered.asm.mixin.Mixins.addConfiguration("late-post.mixins.json");
+        } catch (Throwable ignored) {}
+        Class.forName("net.minecraft.world.item.Items", false, B2Entry.class.getClassLoader());
+    }
+    public static void loadShimOnly() throws Exception {
+        Class.forName("net.minecraft.world.item.Items", false, B2Entry.class.getClassLoader());
+    }
+    public static void firstReselect() {
+        org.spongepowered.asm.mixin.Mixins.addConfiguration("late-mod.mixins.json");
+        int x = B2ModTarget.v;
+        if (x < 0) Log.LOG.add("never");
+    }
+    public static void secondReselect() {
+        org.spongepowered.asm.mixin.Mixins.addConfiguration("late-lib.mixins.json");
+        int x = B2Other.v;
+        if (x < 0) Log.LOG.add("never");
+    }
+    public static void read() { boolean v = ran; if (v) System.identityHashCode(B2Entry.class); }
+}"#,
+            ),
+        ],
+    );
+    let late_lib_cfg =
+        json!({"required": true, "package": "demo.mixin", "mixins": ["LateLibMixin"]});
+    let late_mod_cfg =
+        json!({"required": true, "package": "demo.mixin", "mixins": ["LateModMixin"]});
+    let late_post_cfg = json!({"required": true, "package": "demo.mixin", "plugin": "demo.B2PostPlug", "mixins": ["LateEmptyItems"]});
+    let empty_cfg = json!({"required": true, "package": "demo.mixin", "mixins": []});
+    let common_classes = [
+        "demo/Log",
+        "demo/Run",
+        "demo/B2ModTarget",
+        "demo/B2Other",
+        "demo/B2PostPlug",
+        "demo/B2Entry",
+        "demo/mixin/LateLibMixin",
+        "demo/mixin/LateModMixin",
+        "demo/mixin/LateEmptyItems",
+    ];
+
+    // B2(1): late library Mixin in preLaunch[0] without triggering reselect() (same class in preLaunch[1]).
+    let jar1 = rt.jar(
+        "b2-1.jar",
+        json!({"schemaVersion":1,"id":"b2a","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B2Entry::lateLibNoReselect","demo.B2Entry::read"]}}),
+        &common_classes,
+        vec![
+            ("boot.mixins.json", empty_cfg.to_string().into_bytes()),
+            ("late-lib.mixins.json", late_lib_cfg.to_string().into_bytes()),
+        ],
+    );
+    let r1 = rt.launch(&[&jar1], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r1["failed"],
+        json!([]),
+        "B2(1) entrypoints must not fail: {r1}"
+    );
+    assert_eq!(
+        r1["exact_returns"]["count"], 0,
+        "B2(1) late lib before reselect: {r1}"
+    );
+    assert!(!r1["exact_returns"]["ended_by"].is_null(), "B2(1): {r1}");
+
+    // B2(2): zero initial Mixin configs (weaving == null), late config + shim load without init.
+    let jar2 = rt.jar(
+        "b2-2.jar",
+        json!({"schemaVersion":1,"id":"b2b","version":"1",
+               "entrypoints":{"preLaunch":["demo.B2Entry::latePostAndLoadShim","demo.B2Entry::read"]}}),
+        &common_classes,
+        vec![("late-post.mixins.json", late_post_cfg.to_string().into_bytes())],
+    );
+    let r2 = rt.launch(&[&jar2], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r2["failed"],
+        json!([]),
+        "B2(2) entrypoints must not fail: {r2}"
+    );
+    assert_eq!(
+        r2["exact_returns"]["count"], 0,
+        "B2(2) zero-config late postApply + shim load: {r2}"
+    );
+    assert!(!r2["exact_returns"]["ended_by"].is_null(), "B2(2): {r2}");
+
+    // B2(3): late foreign Mixin added in main when BootstrapMembers had 0 rows & outside == 0.
+    let jar3 = rt.jar(
+        "b2-3.jar",
+        json!({"schemaVersion":1,"id":"b2c","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"main":["demo.B2Entry::lateLibNoReselect","demo.B2Entry::read"]}}),
+        &common_classes,
+        vec![
+            ("boot.mixins.json", empty_cfg.to_string().into_bytes()),
+            (
+                "late-lib.mixins.json",
+                late_lib_cfg.to_string().into_bytes(),
+            ),
+        ],
+    );
+    let r3 = rt.launch(&[&jar3], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r3["failed"],
+        json!([]),
+        "B2(3) entrypoints must not fail: {r3}"
+    );
+    assert_eq!(
+        r3["exact_returns"]["count"], 0,
+        "B2(3) late foreign Mixin in main: {r3}"
+    );
+    assert!(!r3["exact_returns"]["ended_by"].is_null(), "B2(3): {r3}");
+
+    // Second inputs of same kind not named by reviewer:
+    // (a) Zero initial Mixin configs, no addConfiguration, main[1] loads shim without init -> exact == 1.
+    let jar4 = rt.jar(
+        "b2-4.jar",
+        json!({"schemaVersion":1,"id":"b2d","version":"1",
+               "entrypoints":{"main":["demo.B2Entry::quiet","demo.B2Entry::loadShimOnly","demo.B2Entry::read"]}}),
+        &common_classes,
+        Vec::new(),
+    );
+    let r4 = rt.launch(&[&jar4], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r4["failed"],
+        json!([]),
+        "B2 zero-config main loadShimOnly must not fail: {r4}"
+    );
+    assert_eq!(
+        r4["exact_returns"]["count"], 1,
+        "B2 zero-config main loadShimOnly: {r4}"
+    );
+    assert!(
+        !r4["exact_returns"]["ended_by"].is_null(),
+        "B2 zero-config main loadShimOnly: {r4}"
+    );
+
+    // (b) Second reselect(): preLaunch[0] triggers first reselect (mod-only), main[0] triggers second reselect (library).
+    let jar5 = rt.jar(
+        "b2-5.jar",
+        json!({"schemaVersion":1,"id":"b2e","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.B2Entry::firstReselect"],
+                              "main":["demo.B2Entry::secondReselect","demo.B2Entry::read"]}}),
+        &common_classes,
+        vec![
+            ("boot.mixins.json", empty_cfg.to_string().into_bytes()),
+            (
+                "late-mod.mixins.json",
+                late_mod_cfg.to_string().into_bytes(),
+            ),
+            (
+                "late-lib.mixins.json",
+                late_lib_cfg.to_string().into_bytes(),
+            ),
+        ],
+    );
+    let r5 = rt.launch(&[&jar5], "preLaunch,main,server", true, "");
+    assert_eq!(r5["exact_returns"]["count"], 0, "B2 second reselect: {r5}");
+    assert!(
+        !r5["exact_returns"]["ended_by"].is_null(),
+        "B2 second reselect: {r5}"
+    );
+}
+
+/// B3 (review-bootstrap-jvm-4): a background mod thread initializing a game/outside class during
+/// `finish_window`, or an unquiet mod thread whose completion is not proven, must end/cap
+/// `exact_returns` before the thread started and record thread quietness in the report.
+#[test]
+fn b3_background_mod_thread_and_unquiet_threads_end_exact_returns() {
+    let work = work("bootstrap-b3-threads");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let srv_src = write(
+        &work
+            .0
+            .join("shims/net/minecraft/server/MinecraftServer.java"),
+        "package net.minecraft.server; public class MinecraftServer { public static int mark = 1; }",
+    );
+    javac(&[], &[srv_src], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x21 net/minecraft/server/MinecraftServer java/lang/Object\n\
+         F 0x9 net/minecraft/server/MinecraftServer mark I\n",
+    )
+    .unwrap();
+    rt.compile(&[(
+        "demo/B3Entry.java",
+        r#"package demo; public class B3Entry {
+    public static volatile int count;
+    public static void quiet() { count += 1; }
+    public static void bgInitServer() {
+        new Thread(() -> {
+            try {
+                Thread.sleep(40);
+                Class.forName("net.minecraft.server.MinecraftServer");
+            } catch (Throwable ignored) {}
+        }).start();
+    }
+    public static void bgSleeperUnjoined() {
+        new Thread(() -> {
+            try { Thread.sleep(200); } catch (Throwable ignored) {}
+            count += 10;
+        }).start();
+    }
+    public static void joinedQuietThread() throws Exception {
+        Thread t = new Thread(() -> { count += 2; });
+        t.start();
+        t.join();
+    }
+}"#,
+    )]);
+
+    // Reviewer's smallest input: single main[0] spawns background thread that initializes MinecraftServer during finish_window.
+    let jar1 = rt.jar(
+        "b3-bg-init.jar",
+        json!({"schemaVersion":1,"id":"b3a","version":"1",
+               "entrypoints":{"main":["demo.B3Entry::bgInitServer"]}}),
+        &["demo/B3Entry"],
+        Vec::new(),
+    );
+    let r1 = rt.launch(&[&jar1], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r1["failed"],
+        json!([]),
+        "B3 bg thread entrypoints must not fail: {r1}"
+    );
+    assert_eq!(
+        r1["exact_returns"]["count"], 0,
+        "B3 bg thread init during finish_window: {r1}"
+    );
+    assert!(
+        !r1["exact_returns"]["ended_by"].is_null(),
+        "B3 bg thread init: {r1}"
+    );
+    assert_eq!(
+        r1["mod_threads_quiet"], false,
+        "B3 bg thread quietness field: {r1}"
+    );
+
+    // Second input not named by reviewer: main[0] quiet, main[1] starts unjoined thread (no game class touched), main[2] quiet.
+    // exact_returns must be capped at 1 (last entrypoint proven before the unquiet thread started).
+    let jar2 = rt.jar(
+        "b3-unquiet.jar",
+        json!({"schemaVersion":1,"id":"b3b","version":"1",
+               "entrypoints":{"main":["demo.B3Entry::quiet","demo.B3Entry::bgSleeperUnjoined","demo.B3Entry::quiet"]}}),
+        &["demo/B3Entry"],
+        Vec::new(),
+    );
+    let r2 = rt.launch(&[&jar2], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r2["failed"],
+        json!([]),
+        "B3 unquiet entrypoints must not fail: {r2}"
+    );
+    assert_eq!(
+        r2["mod_threads_quiet"], false,
+        "B3 unquiet thread field: {r2}"
+    );
+    assert_eq!(
+        r2["exact_returns"]["count"], 1,
+        "B3 unquiet thread caps exact_returns at 1: {r2}"
+    );
+    assert!(
+        !r2["exact_returns"]["ended_by"].is_null(),
+        "B3 unquiet thread ended_by: {r2}"
+    );
+
+    // Negative twin: joined pure-mod thread stays quiet and exact.
+    let jar3 = rt.jar(
+        "b3-joined.jar",
+        json!({"schemaVersion":1,"id":"b3c","version":"1",
+               "entrypoints":{"main":["demo.B3Entry::joinedQuietThread","demo.B3Entry::quiet"]}}),
+        &["demo/B3Entry"],
+        Vec::new(),
+    );
+    let r3 = rt.launch(&[&jar3], "preLaunch,main,server", true, "");
+    assert_eq!(
+        r3["failed"],
+        json!([]),
+        "B3 joined entrypoints must not fail: {r3}"
+    );
+    assert_eq!(
+        r3["mod_threads_quiet"], true,
+        "B3 joined thread quiet: {r3}"
+    );
+    assert_eq!(
+        r3["exact_returns"]["count"], 2,
+        "B3 joined thread stays exact: {r3}"
+    );
+    assert!(
+        r3["exact_returns"]["ended_by"].is_null(),
+        "B3 joined thread ended_by: {r3}"
+    );
+}
+
+/// B4 (review-bootstrap-jvm-4): `inject-interface` (class tweaker) and `implements` (Mixin)
+/// adding a `net.minecraft.*` interface to a bootstrap-window class must be counted and end
+/// `exact_returns` before `main`.
+#[test]
+fn b4_injected_minecraft_interface_is_counted_and_ends_exact_returns() {
+    let work = work("bootstrap-b4-mc-iface");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let cp_src = write(
+        &work.0.join("shims/net/minecraft/CharPredicate.java"),
+        "package net.minecraft; public interface CharPredicate { boolean test(char c); default CharPredicate negate() { return c -> !test(c); } }",
+    );
+    javac(&[], &[cp_src], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x601 net/minecraft/CharPredicate java/lang/Object\n",
+    )
+    .unwrap();
+    let impl_mixin = (
+        "demo/mixin/ImplCharPred.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+@Mixin(targets = "net.minecraft.world.item.Item")
+public abstract class ImplCharPred implements net.minecraft.CharPredicate {}"#
+            .to_owned(),
+    );
+    let cp_mixin = game_mixin(
+        "CharPredClinit",
+        "net.minecraft.CharPredicate",
+        &at_initializer("onClinit", TAIL, "demo.B4Flag.ran = true;"),
+    );
+    // Compile PreLaunchEntrypoint, demo/Log, demo/Run via launch_main_fixture, then B4 mixins against rt.classes.
+    launch_main_fixture(&rt, &[], &[]);
+    rt.compile_with(
+        &[
+            (
+                "demo/B4Flag.java",
+                "package demo; public class B4Flag { public static boolean ran; }",
+            ),
+            (&impl_mixin.0, &impl_mixin.1),
+            (&cp_mixin.0, &cp_mixin.1),
+        ],
+        std::slice::from_ref(&rt.classes),
+    );
+
+    // Reviewer's smallest input: class tweaker inject-interface with net/minecraft/CharPredicate (no Mixin on Item).
+    let tweaker = "classTweaker v2 official\ninject-interface net/minecraft/world/item/Item net/minecraft/CharPredicate\n";
+    let jar1 = rt.jar(
+        "b4-tweaker.jar",
+        json!({"schemaVersion":1,"id":"b4twk","version":"1","accessWidener":"mod.classtweaker",
+               "entrypoints":{"preLaunch":["demo.Run::early"],"main":["demo.Run::run","demo.Run::tell"]}}),
+        &["demo/Log", "demo/B4Flag", "demo/Run"],
+        vec![("mod.classtweaker", tweaker.as_bytes().to_vec())],
+    );
+    let r1 = rt.launch(&[&jar1], "preLaunch,main,server", true, "");
+    let rows1 = r1["bootstrap_callbacks"]["callbacks"].as_array().unwrap();
+    assert!(
+        rows1.iter().any(|row| row["kind"] == "inject-interface"
+            && row["target"] == "net/minecraft/world/item/Item#net/minecraft/CharPredicate"),
+        "B4 tweaker must emit inject-interface row for net/minecraft/CharPredicate: {r1}"
+    );
+    assert_void_from(
+        &r1,
+        1,
+        "B4 tweaker inject-interface net.minecraft.CharPredicate",
+    );
+
+    // Second input of same kind not named by reviewer: Mixin on Item implements net.minecraft.CharPredicate (MergedMembers.java:178).
+    let cfg2 = json!({"required": true, "package": "demo.mixin", "mixins": ["ImplCharPred"]});
+    let jar2 = rt.jar(
+        "b4-mixin-iface.jar",
+        json!({"schemaVersion":1,"id":"b4mix","version":"1","mixins":["boot.mixins.json"],
+               "entrypoints":{"preLaunch":["demo.Run::early"],"main":["demo.Run::run","demo.Run::tell"]}}),
+        &["demo/Log", "demo/B4Flag", "demo/Run", "demo/mixin/ImplCharPred"],
+        vec![("boot.mixins.json", cfg2.to_string().into_bytes())],
+    );
+    let r2 = rt.launch(&[&jar2], "preLaunch,main,server", true, "");
+    let rows2 = r2["bootstrap_callbacks"]["callbacks"].as_array().unwrap();
+    assert!(
+        rows2.iter().any(|row| row["kind"] == "interface"
+            && row["target"] == "net/minecraft/world/item/Item#net/minecraft/CharPredicate"),
+        "B4 Mixin implements must emit interface row for net/minecraft/CharPredicate: {r2}"
+    );
+    assert_void_from(&r2, 1, "B4 Mixin implements net.minecraft.CharPredicate");
+}
+
+/// Non-gated F3 end-to-end test that runs in the sandbox without `DECAF_GRAPH_SHIMS` or any game
+/// jars: a synthetic target class (`net.minecraft.server.MinecraftServer`) is not used in `main[0]`,
+/// then initialized in `main[1]`, ending `exact_returns` at `main[1]`; the negative twin that never
+/// loads or initializes the target stays exact.
+#[test]
+fn f3_synthetic_target_used_in_main_ends_exact_returns() {
+    let work = work("bootstrap-f3-synthetic");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let srv_src = write(
+        &work
+            .0
+            .join("shims/net/minecraft/server/MinecraftServer.java"),
+        "package net.minecraft.server; public class MinecraftServer { public static int mark = 1; }",
+    );
+    javac(&[], &[srv_src], &rt.classes);
+    fs::write(
+        &rt.facts,
+        "C 0x21 net/minecraft/server/MinecraftServer java/lang/Object\n\
+         F 0x9 net/minecraft/server/MinecraftServer mark I\n",
+    )
+    .unwrap();
+    rt.compile(&[
+        ("demo/F3State.java", "package demo; public class F3State { public static int seen; }"),
+        (
+            "demo/F3Main.java",
+            r#"package demo; public class F3Main {
+    public static void quiet() { F3State.seen += 1; }
+    public static void initServer() throws Exception { Class.forName("net.minecraft.server.MinecraftServer"); }
+    public static void read() { F3State.seen += 10; }
+}"#,
+        ),
+    ]);
+    let launch = |name: &str, main: &[&str]| {
+        let jar = rt.jar(
+            name,
+            json!({"schemaVersion":1,"id":"f3synth","version":"1","entrypoints":{"main": main}}),
+            &["demo/F3State", "demo/F3Main"],
+            Vec::new(),
+        );
+        rt.launch(&[&jar], "preLaunch,main,server", true, "")
+    };
+    // Positive: main[0] quiet (exact), main[1] initializes synthetic MinecraftServer -> exact == 1.
+    let used = launch(
+        "f3-used.jar",
+        &[
+            "demo.F3Main::quiet",
+            "demo.F3Main::initServer",
+            "demo.F3Main::read",
+        ],
+    );
+    assert_eq!(used["failed"], json!([]), "F3 synthetic positive: {used}");
+    assert_eq!(
+        used["exact_returns"]["count"], 1,
+        "F3 synthetic positive: {used}"
+    );
+    assert!(
+        used["exact_returns"]["ended_by"]
+            .to_string()
+            .contains("net/minecraft/server/MinecraftServer"),
+        "F3 synthetic positive ended_by: {used}"
+    );
+    // Negative twin: neither main entrypoint loads/initializes MinecraftServer -> exact == 2.
+    let quiet = launch("f3-quiet.jar", &["demo.F3Main::quiet", "demo.F3Main::read"]);
+    assert_eq!(quiet["failed"], json!([]), "F3 synthetic negative: {quiet}");
+    assert_eq!(
+        quiet["exact_returns"]["count"], 2,
+        "F3 synthetic negative: {quiet}"
+    );
+    assert!(
+        quiet["exact_returns"]["ended_by"].is_null(),
+        "F3 synthetic negative: {quiet}"
     );
 }

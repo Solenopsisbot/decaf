@@ -1399,31 +1399,50 @@ thrown. So:
 - No later entrypoint's result is exact. `exact_returns` and `after_counted_bootstrap` say so
   ([fabric.md](fabric.md)).
 
-Four rules determine when the marks start before or after the bootstrap boundary:
+Five fail-closed rules determine when `exact_returns` ends (with no dependence on Mixin state):
 
-1. **Parent library targets:** when a selected Mixin (or a class tweaker's `inject-interface` /
-   `extend-enum`) targets a parent-loaded library class that Decaf cannot weave, `exact_returns`
-   ends at entrypoint 0 (`preLaunch` included), because any earlier or `preLaunch` use of that
-   library runs woven code in real Fabric (`Sign::Library`).
-2. **Application code on a shim load:** when Mixin application code exists (or is registered late),
-   a mere load of a shim class in `preLaunch` (or during selection) runs those hooks in real Fabric,
-   so `Sign::Load` / `Sign::LateLoad` ends `exact_returns` there too.
-3. **Game use in `preLaunch`:** a `preLaunch` entrypoint that initializes or calls the game runs
-   what is merged into it then (`State::game_ran_in_pre_launch`). From the first such entrypoint on,
-   itself included, nothing is exact. A use need not cross the bridge: an enum constant,
-   `Class.forName` or a mod's subclass initializes a class silently, and JVMTI tells. A refused
-   call, or a counted one that is not known to leave the game alone, is taken for a use. If nothing
-   else is counted, outside-window members count then too.
-4. **Outside-window targets used in later entrypoints:** when only `outside_the_window` members
-   exist and nothing has ended `exact_returns` yet, the driver keeps checking `game_ran` after each
-   `main`/`server`/`client` entrypoint (using routed calls, `Class.forName`, refusals, counted calls
-   and JVMTI, without relying on `hold-signs` signs). On the first use it counts the outside-window
-   members immediately (`BootstrapMembers::count_outside`) and ends `exact_returns` at that
-   entrypoint.
+1. **Inverted class classification (`game_init_trace::classify_class`):** by default any class
+   loaded or initialized during the launch (observed via JVMTI `ClassLoad` events and
+   `GetLoadedClasses` / `GetClassLoader` / `GetClassStatus`, failing closed on any JVMTI error)
+   ends `exact_returns` unless it is positively classified as:
+   - **JDK** (bootstrap or platform class loader);
+   - **A mod's own class** (`Driver.loader`);
+   - **On the short proven-inert list** (parent loader only: `decaf/rt/*` and `MixinServiceKnot`,
+     JDK dynamic proxies `jdk/proxy<N>/$Proxy*` / `jdk/MHProxy<N>/*`, Knot-excluded
+     `org/objectweb/asm/*`, `org/spongepowered/*`, `com/llamalad7/mixinextras/*`,
+     `org/apache/logging/log4j/*`, and Fabric Loader entrypoint/environment markers or modelled
+     Fabric Loader shims present in `facts.txt`).
+   Anything else — including game shims, Fabric API, real parent libraries such as `com.mojang.*`
+   and non-shim `net.fabricmc.*` not in `facts.txt`, and classes from unknown jars on the parent
+   class path — ends `exact_returns` at the entrypoint in progress (or entrypoint 0 during `open`),
+   even with zero Mixin configs. (Parent-loader Gson/Guava/SLF4J classes loaded internally by
+   Sponge Mixin and Log4j2 during `open` are recorded in `open_infra_loaded`; any newly loaded
+   class in those packages after `open` still classifies as `Outside`.)
+2. **Parent library targets:** when a selected Mixin (or a class tweaker's `inject-interface` /
+   `extend-enum`) targets any parent-loaded non-shim library class that Knot transforms (including
+   non-shim `com.mojang.*` and `net.fabricmc.*` libraries such as Brigadier, DFU, and Mojang
+   logging), `exact_returns` ends at entrypoint 0 (`Sign::Library`).
+3. **Late Mixin configs and application code:** calling `Mixins.addConfiguration` /
+   `addConfigurations` after selection fires `Sign::LateConfig` immediately (before `reselect()`,
+   whether `weaving` is null or non-null, in `preLaunch` or `main`), ending `exact_returns` at
+   that entrypoint and re-running `select_again`. When Mixin application code exists (or is
+   registered late, including `lateWithoutWeaver`), a shim load also fires `Sign::Load` /
+   `Sign::LateLoad`.
+4. **Injected interfaces and enum extensions:** both class tweakers (`inject-interface`,
+   `extend-enum`, including default-package mod targets) and Mixin `implements` / `@Implements`
+   count every non-JDK (`Weaving.knotTransforms`) interface — including `net.minecraft.*`
+   interfaces, which may carry Mixins or default methods or alter bootstrap dispatch.
+5. **Polling across all stages and after `finish_window` (background threads):** the driver polls
+   `game_ran()` after every entrypoint in every stage (regardless of Mixin config count or
+   `has_outside()`) and once more after `bridge::finish_window(env)`. On first use, outside-window
+   members are counted immediately (`BootstrapMembers::count_outside`). If `finish_window` cannot
+   prove all mod threads and pools quiet, the report sets `mod_threads_quiet: false` (with
+   `mod_threads_unquiet`), counts any remaining outside-window members, and caps `exact_returns`
+   at the last entrypoint proven before the unquiet thread started.
 
 So with one window or unknown-place member counted, only `preLaunch` entrypoints can be exact, never
-one of `main` (and none of `preLaunch` either if a parent library is targeted or a shim loads while
-application code exists).
+one of `main` (and none of `preLaunch` either if a parent library is targeted, a shim or other
+unclassified class loads during `open`, a late config is added, or an unquiet mod thread starts).
 
 The report's `bootstrap_callbacks.callbacks` has a row for each member, in the order the launch gets
 to the classes: `mod`, `target`, `mixin`, `handler` (the member), `kind`, `turn` and why it is
