@@ -10,6 +10,7 @@ import java.lang.invoke.MethodHandles.Lookup;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Carries the constant-pool owner across JVM resolution of an inherited call.
@@ -47,10 +48,17 @@ public final class SymbolicCall {
     private record Alias(int declared, int alias) {}
 
     private static final ThreadLocal<Alias> PARKED = new ThreadLocal<>();
+    /** Dispatch-thread parked slot; avoids {@link ThreadLocal#get} on the single dispatch thread. */
+    private static Alias dispatchParked;
+
+    /** Called by {@link Bridge} when binding or clearing the dispatch thread. */
+    static void clearDispatch() {
+        dispatchParked = null;
+    }
 
     /** Whether an alias is parked on this thread; the bridge fixture checks it. */
     static boolean parked() {
-        return PARKED.get() != null;
+        return Bridge.isDispatchThread() ? dispatchParked != null : PARKED.get() != null;
     }
 
     /** The adapter the most recent bootstrap produced: {@code linked}, or why not. */
@@ -173,42 +181,55 @@ public final class SymbolicCall {
     // ---- the parked slot --------------------------------------------------------------------
 
     private static Alias begin(Alias next) {
+        if (Bridge.isDispatchThread()) {
+            Alias previous = dispatchParked;
+            dispatchParked = next;
+            return previous;
+        }
         Alias previous = PARKED.get();
         PARKED.set(next);
         return previous;
     }
 
+    private static void clearParked() {
+        if (Bridge.isDispatchThread()) {
+            dispatchParked = null;
+        } else {
+            PARKED.set(null);
+        }
+    }
+
     private static Object clearObject(Object value) {
-        PARKED.set(null);
+        clearParked();
         return value;
     }
 
     private static int clearInt(int value) {
-        PARKED.set(null);
+        clearParked();
         return value;
     }
 
     private static long clearLong(long value) {
-        PARKED.set(null);
+        clearParked();
         return value;
     }
 
     private static float clearFloat(float value) {
-        PARKED.set(null);
+        clearParked();
         return value;
     }
 
     private static double clearDouble(double value) {
-        PARKED.set(null);
+        clearParked();
         return value;
     }
 
     private static void clearVoid() {
-        PARKED.set(null);
+        clearParked();
     }
 
     private static Throwable clearThrown(Throwable thrown) {
-        PARKED.set(null);
+        clearParked();
         return thrown;
     }
 
@@ -217,12 +238,20 @@ public final class SymbolicCall {
      * the alias parked for its own declaration; any other stub keeps the declared route.
      */
     public static int route(int declared) {
-        Alias parked = PARKED.get();
-        if (parked != null && parked.declared() == declared) {
-            PARKED.set(null);
-            return parked.alias();
+        if (Bridge.isDispatchThread()) {
+            Alias parked = dispatchParked;
+            if (parked != null && parked.declared() == declared) {
+                dispatchParked = null;
+                return parked.alias();
+            }
+        } else {
+            Alias parked = PARKED.get();
+            if (parked != null && parked.declared() == declared) {
+                PARKED.set(null);
+                return parked.alias();
+            }
         }
-        if (LEGACY_OWNER.isBound()) return legacyAlias(declared);
+        if (LEGACY_ACTIVE.get() != 0 && LEGACY_OWNER.isBound()) return legacyAlias(declared);
         return declared;
     }
 
@@ -296,6 +325,8 @@ public final class SymbolicCall {
     // ---- the legacy adapter -----------------------------------------------------------------
 
     private static final ScopedValue<String> LEGACY_OWNER = ScopedValue.newInstance();
+    /** Active count of {@link #legacyInvoke} frames; avoids {@link ScopedValue#isBound} on the fast path. */
+    private static final AtomicInteger LEGACY_ACTIVE = new AtomicInteger();
     private static final StackWalker WALKER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
     static CallSite legacy(String name, MethodType type, MethodHandle original, String owner)
@@ -307,7 +338,12 @@ public final class SymbolicCall {
     }
 
     private static Object legacyInvoke(MethodHandle target, String owner, Object[] args) throws Throwable {
-        return ScopedValue.where(LEGACY_OWNER, owner).call(() -> forward(target, args));
+        LEGACY_ACTIVE.incrementAndGet();
+        try {
+            return ScopedValue.where(LEGACY_OWNER, owner).call(() -> forward(target, args));
+        } finally {
+            LEGACY_ACTIVE.decrementAndGet();
+        }
     }
 
     private static Object forward(MethodHandle target, Object[] args) throws Throwable {

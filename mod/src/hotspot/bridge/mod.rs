@@ -337,6 +337,8 @@ pub struct State {
     empty_string_array: Option<GlobalRef>,
     /// Cached `JFieldID`s for `decaf/rt/H`, found once per session.
     handle_fields: Option<HandleFields>,
+    /// Cached `JMethodID`s for JDK primitive box unboxing, found once per session.
+    unbox_methods: Option<UnboxMethods>,
     /// Classes and method IDs of the hot upcalls, found once per session.
     upcalls: Vec<Option<Cached>>,
     /// The refusals the verdict counts: one per refusal the host did not already count.
@@ -1006,6 +1008,48 @@ enum Fast {
 /// `CollectionTag` aliases). Empty when no session is installed.
 static FAST_ROUTES: RwLock<Vec<(i32, Fast)>> = RwLock::new(Vec::new());
 
+/// 4096-bit lock-free bloom filter guarding [`FAST_ROUTES`]: rejects >99.8% of non-fast
+/// boxed calls with a single `AtomicU64::load(Acquire)` and no `RwLock` or linear scan.
+static FAST_ROUTES_BLOOM: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+#[inline]
+fn fast_bloom_slot(id: i32) -> (usize, u64) {
+    let h = (id as u32).wrapping_mul(0x9E37_79B9);
+    let word = (h >> 26) as usize;
+    let mask = (1u64 << ((h >> 20) & 63)) | (1u64 << ((h >> 14) & 63));
+    (word, mask)
+}
+
+fn fast_routes_set(routes: Vec<(i32, Fast)>) {
+    let mut guard = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    let mut bits = [0u64; 64];
+    for &(id, _) in &routes {
+        let (word, mask) = fast_bloom_slot(id);
+        bits[word] |= mask;
+    }
+    *guard = routes;
+    for (slot, value) in FAST_ROUTES_BLOOM.iter().zip(bits) {
+        slot.store(value, Ordering::Release);
+    }
+}
+
+fn fast_routes_clear() {
+    let mut guard = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    for slot in &FAST_ROUTES_BLOOM {
+        slot.store(0, Ordering::Release);
+    }
+    guard.clear();
+}
+
+fn fast_routes_push(id: i32, fast: Fast) {
+    let mut guard = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
+    if !guard.iter().any(|&(route, _)| route == id) {
+        guard.push((id, fast));
+        let (word, mask) = fast_bloom_slot(id);
+        FAST_ROUTES_BLOOM[word].fetch_or(mask, Ordering::Release);
+    }
+}
+
 /// The calls that make a `ResourceKey` which a later `EntityType$Builder.build` may need.
 const KEY_CALLS: [(&str, &str, &str); 2] = [
     (
@@ -1257,13 +1301,22 @@ fn fast_routes(routes: &Routes, pinned: bool) -> Vec<(i32, Fast)> {
         .collect()
 }
 
+#[inline]
 fn fast_route(id: i32) -> Option<Fast> {
+    let (word, mask) = fast_bloom_slot(id);
+    if FAST_ROUTES_BLOOM[word].load(Ordering::Acquire) & mask != mask {
+        return None;
+    }
     FAST_ROUTES
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|&&(route, _)| route == id)
         .map(|&(_, fast)| fast)
+}
+
+fn fast_route_count() -> usize {
+    FAST_ROUTES.read().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1809,8 +1862,7 @@ pub fn try_install(state: State) -> Result<Installation, String> {
     reset_java_handles();
     *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&state.facts));
     FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
-    *FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner()) =
-        fast_routes(&state.routes, state.pinned_fabric_surface());
+    fast_routes_set(fast_routes(&state.routes, state.pinned_fabric_surface()));
     for (route, (owner, name, descriptor)) in KEY_ROUTES.iter().zip(KEY_CALLS) {
         let id = state.routes.declared(owner, name, descriptor);
         route.store(id.unwrap_or(NO_ROUTE), Ordering::Release);
@@ -1891,10 +1943,7 @@ impl Drop for Installation {
         // stale `Bridge.IDS` entries into the next session; `scope` joins the reaper.
         LIFECYCLE.store(STARTING_OR_CLOSING, Ordering::Release);
         clear_dispatch_thread();
-        FAST_ROUTES
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        fast_routes_clear();
         *ACTIVE_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         FACTS_EPOCH.fetch_add(1, Ordering::AcqRel);
         if let Some(mut state) = STATE.lock().as_mut().take() {
@@ -2768,6 +2817,7 @@ impl State {
             jclasses: HashMap::new(),
             empty_string_array: None,
             handle_fields: None,
+            unbox_methods: None,
             upcalls: Vec::new(),
             refusals: Vec::new(),
             raised: Vec::new(),
@@ -4539,35 +4589,239 @@ impl State {
         if code == MINT_REQUEST {
             return self.decode_new(env, obj, false);
         }
-        let class = BOX_CLASSES[(-code - 1) as usize];
+        let methods = self.unbox_methods(env)?;
+        let is_number = matches!(code, -1 | -2 | -3 | -4 | -6 | -7);
+        use jni::objects::JMethodID;
+        use jni::signature::{Primitive, ReturnType};
         match ty.as_bytes()[0] {
             b'Z' | b'B' | b'C' | b'S' | b'I' => {
-                let i = if class == "java/lang/Boolean" {
-                    i32::from(env.call_method(obj, "booleanValue", "()Z", &[])?.z()?)
-                } else if class == "java/lang/Character" {
-                    i32::from(env.call_method(obj, "charValue", "()C", &[])?.c()?)
+                // SAFETY: each cached `jmethodID` belongs to the exact JDK box class
+                // (or `java/lang/Number` for numeric boxes) confirmed by `Bridge.describe`.
+                let i = if code == -5 {
+                    i32::from(
+                        unsafe {
+                            env.call_method_unchecked(
+                                obj,
+                                JMethodID::from_raw(methods.boolean_value.0),
+                                ReturnType::Primitive(Primitive::Boolean),
+                                &[],
+                            )
+                        }?
+                        .z()?,
+                    )
+                } else if code == -8 {
+                    i32::from(
+                        unsafe {
+                            env.call_method_unchecked(
+                                obj,
+                                JMethodID::from_raw(methods.char_value.0),
+                                ReturnType::Primitive(Primitive::Char),
+                                &[],
+                            )
+                        }?
+                        .c()?,
+                    )
                 } else {
-                    env.call_method(obj, "intValue", "()I", &[])?.i()?
+                    unsafe {
+                        env.call_method_unchecked(
+                            obj,
+                            JMethodID::from_raw(methods.int_value.0),
+                            ReturnType::Primitive(Primitive::Int),
+                            &[],
+                        )
+                    }?
+                    .i()?
                 };
                 return Ok(Value::Int(i));
             }
             b'J' => {
-                return Ok(Value::Long(
-                    env.call_method(obj, "longValue", "()J", &[])?.j()?,
-                ));
+                let l = if is_number {
+                    // SAFETY: `code` confirmed a `java/lang/Number` box class.
+                    unsafe {
+                        env.call_method_unchecked(
+                            obj,
+                            JMethodID::from_raw(methods.long_value.0),
+                            ReturnType::Primitive(Primitive::Long),
+                            &[],
+                        )
+                    }?
+                    .j()?
+                } else {
+                    env.call_method(obj, "longValue", "()J", &[])?.j()?
+                };
+                return Ok(Value::Long(l));
             }
             b'F' => {
-                let f = env.call_method(obj, "floatValue", "()F", &[])?.f()?;
+                let f = if is_number {
+                    // SAFETY: `code` confirmed a `java/lang/Number` box class.
+                    unsafe {
+                        env.call_method_unchecked(
+                            obj,
+                            JMethodID::from_raw(methods.float_value.0),
+                            ReturnType::Primitive(Primitive::Float),
+                            &[],
+                        )
+                    }?
+                    .f()?
+                } else {
+                    env.call_method(obj, "floatValue", "()F", &[])?.f()?
+                };
                 return Ok(Value::Float(f64::from(f)));
             }
             b'D' => {
-                return Ok(Value::Float(
-                    env.call_method(obj, "doubleValue", "()D", &[])?.d()?,
-                ));
+                let d = if is_number {
+                    // SAFETY: `code` confirmed a `java/lang/Number` box class.
+                    unsafe {
+                        env.call_method_unchecked(
+                            obj,
+                            JMethodID::from_raw(methods.double_value.0),
+                            ReturnType::Primitive(Primitive::Double),
+                            &[],
+                        )
+                    }?
+                    .d()?
+                } else {
+                    env.call_method(obj, "doubleValue", "()D", &[])?.d()?
+                };
+                return Ok(Value::Float(d));
             }
             _ => {}
         }
-        Ok(boxed_value(env, obj, Some(class))?.expect("a box class"))
+        // SAFETY: `code` in `-1..-8` names the exact JDK box class in `Bridge.BOXES`.
+        Ok(match code {
+            -1 => Value::Boxed(Boxed::Integer(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.int_value.0),
+                        ReturnType::Primitive(Primitive::Int),
+                        &[],
+                    )
+                }?
+                .i()?,
+            )),
+            -2 => Value::Long(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.long_value.0),
+                        ReturnType::Primitive(Primitive::Long),
+                        &[],
+                    )
+                }?
+                .j()?,
+            ),
+            -3 => Value::Float(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.double_value.0),
+                        ReturnType::Primitive(Primitive::Double),
+                        &[],
+                    )
+                }?
+                .d()?,
+            ),
+            -4 => Value::Boxed(Boxed::Float(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.float_value.0),
+                        ReturnType::Primitive(Primitive::Float),
+                        &[],
+                    )
+                }?
+                .f()?
+                .to_bits(),
+            )),
+            -5 => Value::Boxed(Boxed::Boolean(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.boolean_value.0),
+                        ReturnType::Primitive(Primitive::Boolean),
+                        &[],
+                    )
+                }?
+                .z()?,
+            )),
+            -6 => Value::Boxed(Boxed::Short(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.short_value.0),
+                        ReturnType::Primitive(Primitive::Short),
+                        &[],
+                    )
+                }?
+                .s()?,
+            )),
+            -7 => Value::Boxed(Boxed::Byte(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.byte_value.0),
+                        ReturnType::Primitive(Primitive::Byte),
+                        &[],
+                    )
+                }?
+                .b()?,
+            )),
+            -8 => Value::Boxed(Boxed::Character(
+                unsafe {
+                    env.call_method_unchecked(
+                        obj,
+                        JMethodID::from_raw(methods.char_value.0),
+                        ReturnType::Primitive(Primitive::Char),
+                        &[],
+                    )
+                }?
+                .c()?,
+            )),
+            _ => return Err(Fail::Refuse(format!("unexpected box code {code}"))),
+        })
+    }
+
+    fn unbox_methods(&mut self, env: &mut JNIEnv) -> Result<UnboxMethods, Fail> {
+        if let Some(methods) = self.unbox_methods {
+            return Ok(methods);
+        }
+        let number = env.find_class("java/lang/Number")?;
+        let int_value = MethodId(env.get_method_id(&number, "intValue", "()I")?.into_raw());
+        let long_value = MethodId(env.get_method_id(&number, "longValue", "()J")?.into_raw());
+        let float_value = MethodId(env.get_method_id(&number, "floatValue", "()F")?.into_raw());
+        let double_value = MethodId(env.get_method_id(&number, "doubleValue", "()D")?.into_raw());
+        env.delete_local_ref(number)?;
+        let short_cls = env.find_class("java/lang/Short")?;
+        let short_value = MethodId(
+            env.get_method_id(&short_cls, "shortValue", "()S")?
+                .into_raw(),
+        );
+        env.delete_local_ref(short_cls)?;
+        let byte_cls = env.find_class("java/lang/Byte")?;
+        let byte_value = MethodId(env.get_method_id(&byte_cls, "byteValue", "()B")?.into_raw());
+        env.delete_local_ref(byte_cls)?;
+        let bool_cls = env.find_class("java/lang/Boolean")?;
+        let boolean_value = MethodId(
+            env.get_method_id(&bool_cls, "booleanValue", "()Z")?
+                .into_raw(),
+        );
+        env.delete_local_ref(bool_cls)?;
+        let char_cls = env.find_class("java/lang/Character")?;
+        let char_value = MethodId(env.get_method_id(&char_cls, "charValue", "()C")?.into_raw());
+        env.delete_local_ref(char_cls)?;
+        let methods = UnboxMethods {
+            int_value,
+            long_value,
+            float_value,
+            double_value,
+            short_value,
+            byte_value,
+            boolean_value,
+            char_value,
+        };
+        self.unbox_methods = Some(methods);
+        Ok(methods)
     }
 
     /// Cached `is_instance_of` using a session-wide `GlobalRef` `JClass` cache for parent-loader
@@ -9321,18 +9575,6 @@ impl State {
     }
 }
 
-/// The box classes in the order `Bridge.describe` numbers them.
-const BOX_CLASSES: [&str; 8] = [
-    "java/lang/Integer",
-    "java/lang/Long",
-    "java/lang/Double",
-    "java/lang/Float",
-    "java/lang/Boolean",
-    "java/lang/Short",
-    "java/lang/Byte",
-    "java/lang/Character",
-];
-
 /// Java's request, through `Bridge.describe`, to mint a value for an object.
 const MINT_REQUEST: i64 = -16;
 
@@ -9512,10 +9754,23 @@ struct Cached {
 /// A method ID. It names a method of a loaded class and is the same on every
 /// thread, so the raw pointer may be sent; it is only used through an attached
 /// environment.
+#[derive(Clone, Copy)]
 struct MethodId(jni::sys::jmethodID);
 
 // SAFETY: a method ID is a process-wide value, valid while its class is loaded.
 unsafe impl Send for MethodId {}
+
+#[derive(Clone, Copy)]
+struct UnboxMethods {
+    int_value: MethodId,
+    long_value: MethodId,
+    float_value: MethodId,
+    double_value: MethodId,
+    short_value: MethodId,
+    byte_value: MethodId,
+    boolean_value: MethodId,
+    char_value: MethodId,
+}
 
 struct FieldId(jni::sys::jfieldID);
 
@@ -9534,36 +9789,6 @@ struct HandleFields {
 enum Answer<'l> {
     Long(i64),
     Object(JObject<'l>),
-}
-
-/// The value inside a boxed number or character, or `None` for any other class.
-fn boxed_value(
-    env: &mut JNIEnv,
-    obj: &JObject,
-    class: Option<&str>,
-) -> Result<Option<Value>, Fail> {
-    let (getter, signature) = match class {
-        Some("java/lang/Integer") => ("intValue", "()I"),
-        Some("java/lang/Long") => ("longValue", "()J"),
-        Some("java/lang/Double") => ("doubleValue", "()D"),
-        Some("java/lang/Float") => ("floatValue", "()F"),
-        Some("java/lang/Boolean") => ("booleanValue", "()Z"),
-        Some("java/lang/Short") => ("shortValue", "()S"),
-        Some("java/lang/Byte") => ("byteValue", "()B"),
-        Some("java/lang/Character") => ("charValue", "()C"),
-        _ => return Ok(None),
-    };
-    let value = env.call_method(obj, getter, signature, &[])?;
-    Ok(Some(match class {
-        Some("java/lang/Integer") => Value::Boxed(Boxed::Integer(value.i()?)),
-        Some("java/lang/Long") => Value::Long(value.j()?),
-        Some("java/lang/Double") => Value::Float(value.d()?),
-        Some("java/lang/Float") => Value::Boxed(Boxed::Float(value.f()?.to_bits())),
-        Some("java/lang/Boolean") => Value::Boxed(Boxed::Boolean(value.z()?)),
-        Some("java/lang/Short") => Value::Boxed(Boxed::Short(value.s()?)),
-        Some("java/lang/Byte") => Value::Boxed(Boxed::Byte(value.b()?)),
-        _ => Value::Boxed(Boxed::Character(value.c()?)),
-    }))
 }
 
 /// The model writes canonical decimal numbers, including `#0`. An extra leading
@@ -15456,10 +15681,7 @@ extern "system" fn alias(
             let id = s.routes.link(spec).map_err(Fail::Refuse)?;
             // An alias of a fast route is answered as its declaration is.
             if let Some(fast) = fast_route(declaration) {
-                let mut routes = FAST_ROUTES.write().unwrap_or_else(|e| e.into_inner());
-                if !routes.iter().any(|&(route, _)| route == id) {
-                    routes.push((id, fast));
-                }
+                fast_routes_push(id, fast);
             }
             Ok(id)
         },

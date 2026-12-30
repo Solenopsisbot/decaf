@@ -1089,4 +1089,331 @@ public final class BridgeProbe {
             throw new AssertionError(e);
         }
     }
+
+    private static final Object[] SHAPE_ROOTS = new Object[17];
+
+    static Object shapeRoot(int index) {
+        return SHAPE_ROOTS[index] = new Object();
+    }
+
+    private static double timeLoop(int n, LongSupplier call) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) sum += call.getAsLong();
+        sink = sum;
+        sum = 0;
+        long t = System.nanoTime();
+        for (int i = 0; i < n; i++) sum += call.getAsLong();
+        long elapsed = System.nanoTime() - t;
+        sink = sum;
+        return (double) elapsed / n;
+    }
+
+    /**
+     * Micro-benchmark of one shim crossing for each shape (no argument, primitives, one object,
+     * several objects, a returned object) across boxed and lane ABIs and 1-2 vs 7-8 object sets.
+     */
+    static double[] measureShapes(long[] ids, int n) {
+        final int R_GET_X = 0;
+        final int R_CHECK_INT = 1;
+        final int R_CHECK_LONG = 2;
+        final int R_CONTAINS_KEY = 3;
+        final int R_OBJECTS_EQ = 4;
+        final int R_MAP_GET = 5;
+        final int R_GET_PATH = 6;
+        final int R_FROM_NS_PATH = 7;
+
+        Object[] pos8 = new Object[8];
+        System.arraycopy(SHAPE_ROOTS, 0, pos8, 0, 8);
+        Object reg = SHAPE_ROOTS[8];
+        Object[] id7 = new Object[7];
+        System.arraycopy(SHAPE_ROOTS, 9, id7, 0, 7);
+        Object map = SHAPE_ROOTS[16];
+        Object pos0 = pos8[0];
+        Object id0 = id7[0];
+        long pos0Handle = ids[0];
+        int[] idx = new int[1];
+
+        // Sanity checks on every shape before timing.
+        check(Bridge.unI(Bridge.call(SymbolicCall.route(R_GET_X), Bridge.arg(pos0), new Object[0])) == 1, "boxed getX");
+        check((int) Bridge.invoke0(SymbolicCall.route(R_GET_X), Bridge.linkHandle(pos0)) == 1, "lane getX");
+        check(Bridge.unI(Bridge.call(SymbolicCall.route(R_CHECK_INT), null,
+                new Object[] {Integer.valueOf(1000), Integer.valueOf(2000), Integer.valueOf(3000)})) == 1000, "boxed 3int");
+        check((int) Bridge.invoke3(SymbolicCall.route(R_CHECK_INT), 0L, 1000L, 2000L, 3000L) == 1000, "lane 3int");
+        check(Bridge.unJ(Bridge.call(SymbolicCall.route(R_CHECK_LONG), null,
+                new Object[] {Long.valueOf(1000L), Long.valueOf(2000L), Long.valueOf(3000L)})) == 1000L, "boxed 3long");
+        check(Bridge.invoke3(SymbolicCall.route(R_CHECK_LONG), 0L, 1000L, 2000L, 3000L) == 1000L, "lane 3long");
+        check(Bridge.unZ(Bridge.call(SymbolicCall.route(R_CONTAINS_KEY), Bridge.arg(reg),
+                new Object[] {Bridge.arg(id0)})), "boxed containsKey");
+        check(Bridge.invoke1(SymbolicCall.route(R_CONTAINS_KEY), Bridge.linkHandle(reg),
+                Bridge.linkHandle(id0)) != 0, "lane containsKey");
+        check(Bridge.unZ(Bridge.call(SymbolicCall.route(R_OBJECTS_EQ), null,
+                new Object[] {Bridge.arg(id0), Bridge.arg(id0)})), "boxed Objects.equals");
+        check(Bridge.invoke2(SymbolicCall.route(R_OBJECTS_EQ), 0L, Bridge.linkHandle(id0),
+                Bridge.linkHandle(id0)) != 0, "lane Objects.equals");
+        check(Bridge.call(SymbolicCall.route(R_MAP_GET), Bridge.arg(map),
+                new Object[] {Bridge.arg(id0), Bridge.arg(pos8[1])}) == pos0, "boxed Map.getOrDefault");
+        check(Bridge.object2(SymbolicCall.route(R_MAP_GET), Bridge.linkHandle(map),
+                Bridge.linkHandle(id0), Bridge.linkHandle(pos8[1])) == pos0, "lane Map.getOrDefault");
+        check("pig".equals(Bridge.call(SymbolicCall.route(R_GET_PATH), Bridge.arg(id0), new Object[0])), "boxed getPath");
+        check(Bridge.call(SymbolicCall.route(R_FROM_NS_PATH), null,
+                new Object[] {Bridge.arg("probe"), Bridge.arg("y")}) != null, "boxed fromNamespaceAndPath");
+
+        double[] t = new double[23];
+        int refN = Math.max(10_000, n / 5);
+
+        // 0: no_arg_boxed_1obj
+        t[0] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_GET_X);
+            return Bridge.unI(Bridge.call(r, Bridge.arg(pos0), new Object[0]));
+        });
+        // 1: no_arg_boxed_8obj
+        idx[0] = 0;
+        t[1] = timeLoop(n, () -> {
+            Object recv = pos8[idx[0]++ & 7];
+            int r = SymbolicCall.route(R_GET_X);
+            return Bridge.unI(Bridge.call(r, Bridge.arg(recv), new Object[0]));
+        });
+        // 2: no_arg_lane_1obj
+        t[2] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_GET_X);
+            long h = Bridge.linkHandle(pos0);
+            try {
+                return (int) Bridge.invoke0(r, h);
+            } finally {
+                Reference.reachabilityFence(pos0);
+            }
+        });
+        // 3: no_arg_lane_8obj
+        idx[0] = 0;
+        t[3] = timeLoop(n, () -> {
+            Object recv = pos8[idx[0]++ & 7];
+            int r = SymbolicCall.route(R_GET_X);
+            long h = Bridge.linkHandle(recv);
+            try {
+                return (int) Bridge.invoke0(r, h);
+            } finally {
+                Reference.reachabilityFence(recv);
+            }
+        });
+        // 4: no_arg_lane_cached (theoretical $decaf$handle ceiling)
+        t[4] = timeLoop(n, () -> (int) Bridge.invoke0(R_GET_X, pos0Handle));
+
+        // 5: prim_3int_boxed
+        idx[0] = 0;
+        t[5] = timeLoop(n, () -> {
+            int v = 1000 + (idx[0]++ & 255);
+            int r = SymbolicCall.route(R_CHECK_INT);
+            return Bridge.unI(Bridge.call(r, null, new Object[] {
+                    Integer.valueOf(v), Integer.valueOf(2000), Integer.valueOf(3000)
+            }));
+        });
+        // 6: prim_3int_lane
+        idx[0] = 0;
+        t[6] = timeLoop(n, () -> {
+            int v = 1000 + (idx[0]++ & 255);
+            int r = SymbolicCall.route(R_CHECK_INT);
+            return (int) Bridge.invoke3(r, 0L, (long) v, 2000L, 3000L);
+        });
+        // 7: prim_3long_boxed
+        idx[0] = 0;
+        t[7] = timeLoop(n, () -> {
+            long v = 1000L + (idx[0]++ & 255);
+            int r = SymbolicCall.route(R_CHECK_LONG);
+            return Bridge.unJ(Bridge.call(r, null, new Object[] {
+                    Long.valueOf(v), Long.valueOf(2000L), Long.valueOf(3000L)
+            }));
+        });
+        // 8: prim_3long_lane
+        idx[0] = 0;
+        t[8] = timeLoop(n, () -> {
+            long v = 1000L + (idx[0]++ & 255);
+            int r = SymbolicCall.route(R_CHECK_LONG);
+            return Bridge.invoke3(r, 0L, v, 2000L, 3000L);
+        });
+
+        // 9: one_obj_boxed_2obj
+        t[9] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_CONTAINS_KEY);
+            return Bridge.unZ(Bridge.call(r, Bridge.arg(reg), new Object[] {Bridge.arg(id0)})) ? 1L : 0L;
+        });
+        // 10: one_obj_boxed_8obj (1 registry + 7 ids = 8 distinct objects)
+        idx[0] = 0;
+        t[10] = timeLoop(n, () -> {
+            Object key = id7[idx[0]++ % 7];
+            int r = SymbolicCall.route(R_CONTAINS_KEY);
+            return Bridge.unZ(Bridge.call(r, Bridge.arg(reg), new Object[] {Bridge.arg(key)})) ? 1L : 0L;
+        });
+        // 11: one_obj_lane_2obj
+        t[11] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_CONTAINS_KEY);
+            long h0 = Bridge.linkHandle(reg);
+            long h1 = Bridge.linkHandle(id0);
+            try {
+                return Bridge.invoke1(r, h0, h1) != 0 ? 1L : 0L;
+            } finally {
+                Reference.reachabilityFence(reg);
+                Reference.reachabilityFence(id0);
+            }
+        });
+        // 12: one_obj_lane_8obj
+        idx[0] = 0;
+        t[12] = timeLoop(n, () -> {
+            Object key = id7[idx[0]++ % 7];
+            int r = SymbolicCall.route(R_CONTAINS_KEY);
+            long h0 = Bridge.linkHandle(reg);
+            long h1 = Bridge.linkHandle(key);
+            try {
+                return Bridge.invoke1(r, h0, h1) != 0 ? 1L : 0L;
+            } finally {
+                Reference.reachabilityFence(reg);
+                Reference.reachabilityFence(key);
+            }
+        });
+
+        // 13: two_obj_boxed_2obj
+        t[13] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_OBJECTS_EQ);
+            return Bridge.unZ(Bridge.call(r, null, new Object[] {Bridge.arg(id0), Bridge.arg(id0)})) ? 1L : 0L;
+        });
+        // 14: two_obj_boxed_7obj
+        idx[0] = 0;
+        t[14] = timeLoop(n, () -> {
+            int k = idx[0]++;
+            Object a = id7[k % 7];
+            Object b = id7[(k + 1) % 7];
+            int r = SymbolicCall.route(R_OBJECTS_EQ);
+            return Bridge.unZ(Bridge.call(r, null, new Object[] {Bridge.arg(a), Bridge.arg(b)})) ? 1L : 0L;
+        });
+        // 15: two_obj_lane_2obj
+        t[15] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_OBJECTS_EQ);
+            long h0 = Bridge.linkHandle(id0);
+            long h1 = Bridge.linkHandle(id0);
+            try {
+                return Bridge.invoke2(r, 0L, h0, h1) != 0 ? 1L : 0L;
+            } finally {
+                Reference.reachabilityFence(id0);
+            }
+        });
+        // 16: two_obj_lane_7obj
+        idx[0] = 0;
+        t[16] = timeLoop(n, () -> {
+            int k = idx[0]++;
+            Object a = id7[k % 7];
+            Object b = id7[(k + 1) % 7];
+            int r = SymbolicCall.route(R_OBJECTS_EQ);
+            long h0 = Bridge.linkHandle(a);
+            long h1 = Bridge.linkHandle(b);
+            try {
+                return Bridge.invoke2(r, 0L, h0, h1) != 0 ? 1L : 0L;
+            } finally {
+                Reference.reachabilityFence(a);
+                Reference.reachabilityFence(b);
+            }
+        });
+
+        // 17: three_obj_ret_existing_boxed (Map.getOrDefault -> existing BlockPos)
+        Object def = pos8[1];
+        t[17] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_MAP_GET);
+            return Bridge.call(r, Bridge.arg(map), new Object[] {Bridge.arg(id0), Bridge.arg(def)}) == pos0 ? 1L : 0L;
+        });
+        // 18: three_obj_ret_existing_lane
+        t[18] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_MAP_GET);
+            long h0 = Bridge.linkHandle(map);
+            long h1 = Bridge.linkHandle(id0);
+            long h2 = Bridge.linkHandle(def);
+            try {
+                return Bridge.object2(r, h0, h1, h2) == pos0 ? 1L : 0L;
+            } finally {
+                Reference.reachabilityFence(map);
+                Reference.reachabilityFence(id0);
+                Reference.reachabilityFence(def);
+            }
+        });
+
+        // 19: ret_stored_str_boxed
+        t[19] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_GET_PATH);
+            return ((String) Bridge.call(r, Bridge.arg(id0), new Object[0])).length();
+        });
+        // 20: ret_stored_str_lane
+        t[20] = timeLoop(n, () -> {
+            int r = SymbolicCall.route(R_GET_PATH);
+            long h0 = Bridge.linkHandle(id0);
+            try {
+                return ((String) Bridge.object0(r, h0)).length();
+            } finally {
+                Reference.reachabilityFence(id0);
+            }
+        });
+        // 21: ret_new_obj_boxed
+        t[21] = timeLoop(refN, () -> {
+            int r = SymbolicCall.route(R_FROM_NS_PATH);
+            return Bridge.call(r, null, new Object[] {Bridge.arg("probe"), Bridge.arg("y")}) != null ? 1L : 0L;
+        });
+        // 22: ret_new_obj_lane
+        String ns = "probe", path = "y";
+        t[22] = timeLoop(refN, () -> {
+            int r = SymbolicCall.route(R_FROM_NS_PATH);
+            long h0 = Bridge.linkHandle(ns);
+            long h1 = Bridge.linkHandle(path);
+            try {
+                return Bridge.object2(r, 0L, h0, h1) != null ? 1L : 0L;
+            } finally {
+                Reference.reachabilityFence(ns);
+                Reference.reachabilityFence(path);
+            }
+        });
+        return t;
+    }
+
+    /** Regression checks for {@code Bridge.describe}, 8-slot {@code Lookup.recent}, and {@code SymbolicCall.route}. */
+    static void checkFastPaths() throws Exception {
+        check(Bridge.describe(Integer.valueOf(7)) == -1L, "describe Integer");
+        check(Bridge.describe(Long.valueOf(7L)) == -2L, "describe Long");
+        check(Bridge.describe(Double.valueOf(7.0)) == -3L, "describe Double");
+        check(Bridge.describe(Float.valueOf(7.0f)) == -4L, "describe Float");
+        check(Bridge.describe(Boolean.TRUE) == -5L, "describe Boolean");
+        check(Bridge.describe(Short.valueOf((short) 7)) == -6L, "describe Short");
+        check(Bridge.describe(Byte.valueOf((byte) 7)) == -7L, "describe Byte");
+        check(Bridge.describe(Character.valueOf('a')) == -8L, "describe Character");
+
+        // A non-box Number subclass must NOT be misclassified as a primitive box.
+        java.math.BigInteger big = new java.math.BigInteger("12345678901234567890");
+        check(Bridge.describe(big) == Bridge.MINT, "BigInteger must not be described as a primitive box");
+        long bigId = Bridge.linkHandle(big);
+        check(bigId > 0L && Bridge.describe(big) == bigId, "linked BigInteger describes as its handle");
+        Reference.reachabilityFence(big);
+
+        // 8 distinct objects cycle cleanly through Lookup.recent (slot 0 fast path + slots 1..7 move-to-front).
+        Object[] eight = new Object[8];
+        long[] ids = new long[8];
+        for (int i = 0; i < 8; i++) {
+            eight[i] = new Object();
+            ids[i] = Bridge.linkHandle(eight[i]);
+            check(ids[i] > 0L, "linkHandle positive");
+        }
+        // Repeat slot 0 hit and full 8-object cycle.
+        check(Bridge.describe(eight[7]) == ids[7], "slot 0 repeat hit");
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < 8; i++) {
+                check(Bridge.describe(eight[i]) == ids[i], "8-object recent cache round " + round + " slot " + i);
+                check(Bridge.linkHandle(eight[i]) == ids[i], "8-object linkHandle round " + round + " slot " + i);
+            }
+        }
+        Reference.reachabilityFence(eight);
+
+        // SymbolicCall dispatch-thread fast path and worker-thread isolation.
+        check(!SymbolicCall.parked(), "dispatch thread not parked");
+        check(SymbolicCall.route(42) == 42, "dispatch route direct");
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            int workerRoute = pool.submit(() -> {
+                if (SymbolicCall.parked()) return -1;
+                return SymbolicCall.route(99);
+            }).get();
+            check(workerRoute == 99, "worker route direct");
+        }
+    }
 }

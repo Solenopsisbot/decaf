@@ -7,7 +7,6 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -556,6 +555,8 @@ public final class Bridge {
     private static final ArrayList<Slot> OBJECTS = new ArrayList<>();
     private static final ArrayDeque<Integer> FREE = new ArrayDeque<>();
     private static final ThreadLocal<Lookup> LOOKUP = ThreadLocal.withInitial(Lookup::new);
+    /** Dispatch-thread lookup cache; avoids {@link ThreadLocal#get} on the single dispatch thread. */
+    private static final Lookup DISPATCH_LOOKUP = new Lookup();
     /** Null outside a registered scope. Only this thread may release native handles. */
     private static volatile Thread reaper;
     /** Active session's dispatch thread (Stage 0); null between sessions. */
@@ -601,6 +602,8 @@ public final class Bridge {
         Thread cur = Thread.currentThread();
         if (dispatchThread != cur) {
             savedDispatchName = cur.getName();
+            DISPATCH_LOOKUP.clear(tableEpoch);
+            SymbolicCall.clearDispatch();
             dispatchThread = cur;
         }
         if (!"main".equals(cur.getName())) {
@@ -637,6 +640,10 @@ public final class Bridge {
         savedDispatchName = null;
         dispatchNameExact = false;
         if (prev != null) {
+            if (Thread.currentThread() == prev) {
+                DISPATCH_LOOKUP.clear(tableEpoch);
+                SymbolicCall.clearDispatch();
+            }
             try {
                 if (saved != null && Thread.currentThread() == prev && !saved.equals(prev.getName())) {
                     decaf.rt.sandbox.ModThreads.restoreDispatchName(prev, saved);
@@ -719,6 +726,7 @@ public final class Bridge {
                 }
             }
             resetHandles();
+            DISPATCH_LOOKUP.clear(tableEpoch);
             LOOKUP.remove();
             decaf.rt.sandbox.SystemProperties.reset();
         } finally {
@@ -750,18 +758,29 @@ public final class Bridge {
         public int hashCode() { return System.identityHashCode(object); }
         public boolean equals(Object other) { return refersToSameObject(other); }
 
+        void clear(long newEpoch) {
+            for (int i = 0; i < used; i++) recent[i] = null;
+            used = 0;
+            epoch = newEpoch;
+        }
+
         Entry remember(Entry entry) {
             int at = 0;
             while (at < used && recent[at] != entry) at++;
-            System.arraycopy(recent, 0, recent, 1, Math.min(at, RECENT - 1));
-            recent[0] = entry;
-            used = Math.min(used + 1, RECENT);
+            if (at > 0) {
+                int shift = at < RECENT ? at : RECENT - 1;
+                System.arraycopy(recent, 0, recent, 1, shift);
+                recent[0] = entry;
+            } else if (used == 0) {
+                recent[0] = entry;
+            }
+            if (at == used && used < RECENT) used++;
             return entry;
         }
     }
 
     /** How many recently linked entries each thread keeps. */
-    private static final int RECENT = 4;
+    private static final int RECENT = 8;
 
     private static final class Entry extends WeakReference<Object> implements Identity {
         final int hash;
@@ -802,21 +821,27 @@ public final class Bridge {
     }
 
     private static Entry entry(Object object) {
-        Lookup key = LOOKUP.get();
+        Lookup key = Thread.currentThread() == dispatchThread ? DISPATCH_LOOKUP : LOOKUP.get();
         long currentEpoch = tableEpoch;
         if (key.epoch != currentEpoch) {
-            for (int i = 0; i < key.used; i++) key.recent[i] = null;
-            key.used = 0;
-            key.epoch = currentEpoch;
+            key.clear(currentEpoch);
         }
         if (reaper != null) {
-            for (int at = 0; at < key.used; at++) {
-                Entry cached = key.recent[at];
-                if (cached.get() == object) {
-                    // A hit that is not the most recent entry moves to the front.
-                    System.arraycopy(key.recent, 0, key.recent, 1, at);
-                    key.recent[0] = cached;
-                    return cached;
+            int used = key.used;
+            if (used > 0) {
+                Entry[] recent = key.recent;
+                Entry first = recent[0];
+                if (first.get() == object) {
+                    return first;
+                }
+                for (int at = 1; at < used; at++) {
+                    Entry cached = recent[at];
+                    if (cached.get() == object) {
+                        // A hit that is not the most recent entry moves to the front.
+                        System.arraycopy(recent, 0, recent, 1, at);
+                        recent[0] = cached;
+                        return cached;
+                    }
                 }
             }
         }
@@ -824,9 +849,7 @@ public final class Bridge {
             if (reaper == null) throw new Refused("no active bridge context");
             long lockedEpoch = tableEpoch;
             if (key.epoch != lockedEpoch) {
-                for (int i = 0; i < key.used; i++) key.recent[i] = null;
-                key.used = 0;
-                key.epoch = lockedEpoch;
+                key.clear(lockedEpoch);
             }
             key.object = object;
             Entry e;
@@ -990,21 +1013,29 @@ public final class Bridge {
         return entry(object).handle(object);
     }
 
-    /** The box classes, in the order a native decodes them. */
-    private static final Map<Class<?>, Integer> BOXES = Map.of(
-            Integer.class, 1, Long.class, 2, Double.class, 3, Float.class, 4,
-            Boolean.class, 5, Short.class, 6, Byte.class, 7, Character.class, 8);
     /** {@link #describe} asks for a value to be minted. */
     static final int MINT = -16;
 
     /**
      * For a native that decodes an object, in one call: a linked handle's ID,
-     * {@code -1} to {@code -8} for a box of the class at that position in
-     * {@link #BOXES}, or {@link #MINT} when the object still needs a value.
+     * {@code -1} to {@code -8} for a primitive box ({@code Integer}, {@code Long},
+     * {@code Double}, {@code Float}, {@code Boolean}, {@code Short}, {@code Byte},
+     * {@code Character}), or {@link #MINT} when the object still needs a value.
      */
     static long describe(Object object) {
-        Integer box = BOXES.get(object.getClass());
-        if (box != null) return -box;
+        Class<?> cls = object.getClass();
+        if (object instanceof Number) {
+            if (cls == Integer.class) return -1;
+            if (cls == Long.class) return -2;
+            if (cls == Double.class) return -3;
+            if (cls == Float.class) return -4;
+            if (cls == Short.class) return -6;
+            if (cls == Byte.class) return -7;
+        } else if (cls == Boolean.class) {
+            return -5;
+        } else if (cls == Character.class) {
+            return -8;
+        }
         Entry e = entry(object);
         return e.linked ? e.id : MINT;
     }
