@@ -465,7 +465,7 @@ pub(crate) fn prepare_fabric_with_config(
     config: &crate::hotspot::fabric_config::FabricConfig,
 ) -> Result<Prepared, String> {
     // This start neither runs nor counts what `loader::run` settles, so it needs the pass.
-    if config.bootstrap_in_jvm {
+    if config.count_bootstrap {
         return Err("an embedded start runs the bootstrap callbacks before the JVM".into());
     }
     let facts = facts::Facts::read(launch.facts)?;
@@ -576,7 +576,7 @@ pub fn start_prepared(
         let mut failures = std::mem::take(&mut plan.bootstrap_failures);
         let mut causes = vec![FailureCause::NotRun; failures.len()];
         let booted = failures.is_empty();
-        // The launch class's `main` runs once, after `preLaunch`, as in `loader::run`.
+        // The launch class's `main` runs once, after `preLaunch`.
         let mut launched = false;
         // The slots the loop gets past, for `progress` only.
         let mut completed = if booted { entries.len() } else { 0 };
@@ -590,21 +590,15 @@ pub fn start_prepared(
                     completed = index;
                     break;
                 }
-                // Then the end of the game's bootstrap, as in `loader::run`.
+                // Then the end of the game's bootstrap. `loader::run` runs neither: it counts both.
                 // Its failure does not stop the launch (`fabric::BootstrapTail`).
                 let before = marks();
-                let mut results = Vec::new();
-                fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(
-                    env,
-                    None,
-                    &mut results,
-                )?;
-                if let Some(text) = results.iter().find_map(|result| result.failure_text()) {
+                let tail = fabric::bootstrap_tail_hooks(env, &plan.bootstrap_left)?.run(env)?;
+                if let Some(text) = tail {
                     causes.push(failure_cause(hook_exception(&text), before));
                     failures.push(text);
                 }
-                bridge::try_with(|s| s.end_bootstrap_callbacks("the bootstrap ended before it"))
-                    .map_err(|e| format!("{e:?}"))?;
+                bridge::try_with(|s| s.end_bootstrap()).map_err(|e| format!("{e:?}"))?;
             }
             bridge::try_with(|s| s.note_launch_failures(&failures))
                 .map_err(|e| format!("{e:?}"))?;

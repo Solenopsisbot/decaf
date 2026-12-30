@@ -65,6 +65,9 @@ use std::sync::{Arc, Mutex};
 /// loader monitors are held, so it takes this lock alone.
 static SIGNS: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
 
+/// The first game class a mod had initialized by name, as [`SIGNS`] keeps the first sign of all.
+static BY_NAME: Mutex<Option<String>> = Mutex::new(None);
+
 /// The kinds of [`SIGNS`]. `RealLoads.java` has the same numbers.
 #[derive(Clone, Copy)]
 enum Sign {
@@ -128,6 +131,15 @@ pub(super) struct Hold {
     application_waits: bool,
 }
 
+impl Hold {
+    /// What the mods' code inside the game's bootstrap is counted under (`bootstrap_window.rs`). It
+    /// did not run, so its count is no use of the game.
+    pub(super) fn counted_unrun(&mut self, key: String) {
+        *self.before.entry(key).or_default() += 1;
+        self.looked_at += 1;
+    }
+}
+
 /// Whether code of `owner` is, or may start, the game's: anything but the JDK's and the Loader's.
 pub(crate) fn game_owner(owner: &str) -> bool {
     ![
@@ -146,10 +158,11 @@ pub(crate) fn game_owner(owner: &str) -> bool {
 pub(crate) fn initialized_by_name(internal: &str) {
     let shim = super::active_facts().is_none_or(|facts| facts.contains_class(internal));
     if game_owner(internal) && (shim || internal.starts_with("net/minecraft/")) {
-        real_launch_sign(
-            Sign::Differs as i32,
-            format!("a lookup of {internal} by name"),
-        );
+        let what = format!("a lookup of {internal} by name");
+        let mut first = BY_NAME.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert_with(|| what.clone());
+        drop(first);
+        real_launch_sign(Sign::Differs as i32, what);
     }
 }
 
@@ -191,18 +204,11 @@ fn uses_no_game_code(key: &str) -> bool {
     ) || horizon_native_java::counted_without_caller_code(key)
 }
 
-impl Hold {
-    /// A callback counted under `key` before anything ran it, which uses nothing.
-    pub(super) fn counted_by_pass(&mut self, key: String) {
-        *self.before.entry(key).or_default() += 1;
-        self.looked_at += 1;
-    }
-}
-
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
         *signs() = [None, None];
+        *BY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
         let looked_at = host.unknown_host_call_count();
@@ -266,18 +272,22 @@ impl Backend {
     }
 
     /// The first sign that game code may have run, if any (module docs).
-    pub(super) fn game_use(&mut self) -> Option<String> {
-        self.game_use_but(&mut |_| false)
-    }
-
-    /// [`Self::game_use`], but for the initialized classes that `placed` names: the game has
-    /// initialized them by now as well (`bootstrap_window.rs`).
-    pub(super) fn game_use_but(&mut self, placed: &mut dyn FnMut(&str) -> bool) -> Option<String> {
+    fn game_use(&mut self) -> Option<String> {
         let [load, differs] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
         if let Some(sign) = differs.as_ref().or(load) {
             return Some(sign.clone());
+        }
+        self.game_ran()
+    }
+
+    /// The first sign that a game class may have been initialized: [`Self::game_use`] without what
+    /// only says that the real launch differs or loads a class.
+    pub(super) fn game_ran(&mut self) -> Option<String> {
+        let by_name = BY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if by_name.is_some() {
+            return by_name;
         }
         if let Some(ledger) = &self.hold.ledger
             && ledger.lock().unwrap_or_else(|e| e.into_inner()).refused
@@ -301,14 +311,13 @@ impl Backend {
         // Without a JVM no Java runs.
         let vm = vm.as_ref()?;
         match vm.get_env() {
-            Ok(mut env) => crate::game_init_trace::game_use(&mut env, &self.facts, placed),
+            Ok(mut env) => crate::game_init_trace::game_use(&mut env, &self.facts),
             Err(why) => Some(format!("initialized classes unread: {why}")),
         }
     }
 
     /// Before a routed member runs or is answered.
     pub(super) fn use_game(&mut self, owner: &str, name: &str) {
-        self.use_in_window(owner, name);
         if self.waits() && game_owner(owner) {
             self.release_bootstrap_effects(&format!("a call of {owner}#{name}"));
         }
@@ -386,7 +395,7 @@ impl Backend {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     //! No JVM: what JVMTI says of a class is `game_init_trace.rs`'s own test.
     use super::*;
     use crate::bridge::{RouteKind, RouteSpec};
@@ -399,7 +408,7 @@ pub(super) mod tests {
     /// The signs are one set for the process.
     static ALONE: Mutex<()> = Mutex::new(());
 
-    pub(in crate::bridge) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 

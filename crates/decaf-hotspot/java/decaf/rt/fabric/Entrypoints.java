@@ -1106,34 +1106,14 @@ public final class Entrypoints {
         return hookRows(tailHooks);
     }
 
-    /** The callbacks {@link #bootstrapCallbacks} last answered. */
-    private static java.util.List<decaf.rt.mixin.Weaving.BootstrapCallback> callbacks = java.util.List.of();
-
-    /**
-     * What becomes of each callback {@code asked} ({@code Weaving.bootstrapCallbacks}): four strings
-     * each, its mod, its place at its point, {@code Weaving.Applies}, and why Decaf leaves it, empty
-     * for one {@link #bootstrapCallback} runs.
-     */
-    private static String[] bootstrapCallbacks(String[] asked) {
-        callbacks = Driver.loader instanceof FabricClassLoader fabric ? fabric.bootstrapCallbacks(asked)
-                : java.util.List.of();
-        var out = new ArrayList<String>();
-        for (var callback : callbacks) {
-            var hook = callback.hook();
-            Collections.addAll(out, hook.mod(), Integer.toString(callback.order()), callback.applies().name(),
-                    hook.left() == null ? "" : hook.left());
-        }
-        return out.toArray(String[]::new);
+    /** {@code FabricClassLoader.mixinsApply}. */
+    private static String[] mixinsApply(String[] asked) {
+        return Driver.loader instanceof FabricClassLoader fabric ? fabric.mixinsApply(asked) : new String[0];
     }
 
-    /** {@code FabricClassLoader.selectedCallbacks}. */
-    private static String[] selectedCallbacks(String[] methods) {
-        return Driver.loader instanceof FabricClassLoader fabric ? fabric.selectedCallbacks(methods) : new String[0];
-    }
-
-    /** {@link #launchMain} for {@link #bootstrapCallbacks}. */
-    private static String bootstrapCallback(int index) throws Throwable {
-        return runHook(callbacks.get(index).hook(), "bootstrap");
+    /** {@code FabricClassLoader.mergedMembers}. */
+    private static String[] mergedMembers() {
+        return Driver.loader instanceof FabricClassLoader fabric ? fabric.mergedMembers() : new String[0];
     }
 
     private static String[] hookRows(java.util.List<decaf.rt.mixin.Weaving.LaunchHook> hooks) {

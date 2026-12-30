@@ -630,7 +630,6 @@ pub struct Backend {
     pub(crate) game_effects: crate::game_file_effects::Active,
     /// What the bootstrap pass did to the files, while it waits (`bootstrap_hold.rs`).
     hold: bootstrap_hold::Hold,
-    window: bootstrap_window::Window,
     /// Java-created builder identities admitted at the constructor's own linkage.
     /// No Java references are retained here. Releasing a handle removes its key.
     raw_component_builders: HashSet<String>,
@@ -2678,7 +2677,6 @@ impl State {
         let mut backend = Backend {
             game_effects: Default::default(),
             hold: Default::default(),
-            window: Default::default(),
             host_calls: 0,
             next_object: 1,
             session: None,
@@ -14127,7 +14125,11 @@ extern "system" fn call<'l>(
         // borrow the state, the call takes its route and meets what any other native meets.
         let due = registration_effects::FAST_ROUTE_NOTES_DUE.load(Ordering::Acquire);
         let fast = fast_route(id).filter(|_| {
-            !due || access(|s| s.note_fast_route_entry(id)).is_ok()
+            !due || access(|s| {
+                s.note_fast_route_entry(id);
+                Ok(())
+            })
+            .is_ok()
         });
         if fast.is_some() {
             live_translations::note_fast_call();

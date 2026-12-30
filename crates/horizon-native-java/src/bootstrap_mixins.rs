@@ -59,10 +59,11 @@
 //! client's `RangeSelectItemModelProperties.bootstrap()` is such a point: a `put` into its id
 //! mapper is not a registry write).
 //!
-//! An embedder whose own VM runs the mods must not run a callback here as well: its classes would
-//! be initialized twice, in two sets of statics. It asks [`plan_selected_bootstrap_injectors`] for
-//! the callbacks and their turns, runs what it can there, and counts the rest
-//! ([`StdHost::count_bootstrap_callback`]).
+//! A launch that has to answer for the real game's state runs no callback: what one reads was left
+//! by the game's own code and by all other merged code before it, which never runs here. It asks
+//! [`plan_selected_bootstrap_injectors`] for the callbacks and counts each
+//! ([`StdHost::count_bootstrap_callback`]), with everything else that Mixins merge into a class the
+//! game uses by then ([`bootstrap_window`]).
 
 use super::*;
 use crate::io_epoch::ladder;
@@ -460,22 +461,19 @@ pub fn run_selected_bootstrap_injectors(
     run_bootstrap(units, budget, false)
 }
 
-/// One callback of the pass, for an embedder that runs it in its own VM.
+/// One callback of the pass, for a launch that counts it instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedCallback {
     pub plan: MixinInjectionPlan,
     /// When the side's bootstrap reaches the end of the target method. `None` when it does so at
-    /// no one turn, or for a class the side does not load before mods: such a callback cannot run
-    /// at the game's own time.
+    /// no one turn, or for a class the side does not load before mods.
     pub turn: Option<usize>,
-    /// The interpreter's pass would have run it ([`run_selected_bootstrap_injectors`]).
-    pub interpreted: bool,
 }
 
 /// [`run_selected_bootstrap_injectors`] without running or counting anything: every callback the
 /// pass has an answer for, in Mixin's apply order within a mod. The hooked-answer rule is enforced
-/// from here on, as there, and the host's pass is over. The embedder counts each callback it does
-/// not run ([`StdHost::count_bootstrap_callback`]).
+/// from here on, as there, and the host's pass is over. The caller counts each
+/// ([`StdHost::count_bootstrap_callback`]).
 pub fn plan_selected_bootstrap_injectors(unit: &mut BootstrapUnit<'_>) -> Vec<PlannedCallback> {
     unit.host.enforce_game_mixin_hooks();
     if std::mem::replace(&mut unit.host.bootstrap_injectors_ran, true) {
@@ -483,21 +481,12 @@ pub fn plan_selected_bootstrap_injectors(unit: &mut BootstrapUnit<'_>) -> Vec<Pl
     }
     let side = unit.host.mixin_side();
     let pending = unit_callbacks(0, unit, false);
-    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for entry in &pending {
-        let target = entry.plan.target.owner.clone();
-        owners
-            .entry(target)
-            .or_default()
-            .insert(entry.owner.clone());
-    }
     let planned: Vec<PlannedCallback> = pending
         .into_iter()
         .map(|entry| PlannedCallback {
             turn: loaded_before_mods(side, &entry.plan.target.owner)
                 .then(|| bootstrap_turn(side_order(side), &entry.plan.target))
                 .flatten(),
-            interpreted: entry.position.is_some() && owners[&entry.plan.target.owner].len() == 1,
             plan: entry.plan,
         })
         .collect();
@@ -526,61 +515,62 @@ fn loaded_before_mods(side: MixinSide, target: &str) -> bool {
     side == MixinSide::Client || crate::mixin_class_loading::server_loads_before_mods(target)
 }
 
-/// The turn at which `Bootstrap.bootStrap()` ends on the client or the server.
-pub fn bootstrap_end(client: bool) -> Option<usize> {
-    side_order(side_of(client))
-        .get("net/minecraft/server/Bootstrap.bootStrap()V")?
-        .turn
+/// Whether the real launch uses a class before the first `main` entrypoint ([`bootstrap_window`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapWindow {
+    /// It loads the class, so what a Mixin merges into it may run.
+    Uses,
+    /// The game alone does not load it. Only other code of a mod could.
+    Outside,
+    /// Not known.
+    Unknown,
 }
 
-/// Whether the static initializer of the game class `owner` has ended when a callback of `turn`
-/// runs, so that using the class there initializes nothing the bootstrap would have later.
-pub fn bootstrap_initialized(client: bool, owner: &str, turn: usize) -> bool {
-    side_order(side_of(client))
-        .get(owner)
-        .and_then(|point| point.turn)
-        .is_some_and(|ended| ended <= turn)
-}
-
-/// Whether the side's bootstrap ends the static initializer of the game class `owner` at all, at one
-/// time or at several.
-pub fn bootstrap_reaches(client: bool, owner: &str) -> bool {
-    side_order(side_of(client)).contains_key(owner)
-}
-
-/// Every static `()V` method the side's bootstrap ends, as `<class>.<name>`.
-pub fn bootstrap_methods(client: bool) -> Vec<String> {
-    side_order(side_of(client))
-        .keys()
-        .filter_map(|point| Some(point.strip_suffix("()V")?.to_owned()))
-        .collect()
-}
-
-/// Whether a callback that Mixin itself selected, into `target` at `at`, is one the pass has to
-/// answer for: it runs in the bootstrap, or the pass counts it because it may ([`decide`]). An
-/// embedder asks this of a callback [`plan_selected_bootstrap_injectors`] did not name: the plan
-/// reads the annotations alone, and a refmap can give them other names.
+/// Where the game's own launch stands to the game class `owner`, by what vanilla 26.3 loads on the
+/// server before the first `main` entrypoint
+/// ([`crate::mixin_class_loading::server_loads_before_mods`]) and initializes by then on either side
+/// ([`SERVER_ORDER`], [`CLIENT_ORDER`]). A class's code runs only once it is initialized, so on the
+/// server a class of neither list runs none.
 ///
-/// `target.name` is `*` for a selector that may name any method. A static method, which each of
-/// these points is, takes a static handler alone.
-pub fn bootstrap_callback(
-    client: bool,
-    target: &MethodRef,
-    at: &str,
-    static_handler: bool,
-) -> bool {
-    let order = side_order(side_of(client));
-    if target.name == "*" {
-        let inside = |point: &&str| {
-            let class = point.split_once('.').map_or(*point, |(class, _)| class);
-            class == target.owner
-        };
-        return static_handler && (at == "TAIL" || order.keys().any(|point| inside(&point)));
+/// `game_jar` is the SHA-256 of the launch's own server game jar, where that is proven. The lists
+/// were taken from one jar, which their headers name, and say nothing of any other. On the client
+/// the list has only classes with a static initializer, so a class it lacks is unknown.
+///
+/// `Outside` also needs that the jar has the class, which is the caller's to know.
+pub fn bootstrap_window(client: bool, owner: &str, game_jar: Option<&str>) -> BootstrapWindow {
+    let side = side_of(client);
+    let loaded = !client && crate::mixin_class_loading::server_loads_before_mods(owner);
+    if loaded || side_order(side).contains_key(owner) {
+        BootstrapWindow::Uses
+    } else if !client && game_jar.is_some_and(|jar| lists_are_of(jar)) {
+        BootstrapWindow::Outside
+    } else {
+        BootstrapWindow::Unknown
     }
-    let mut plan = MixinInjectionPlan::inject_at_return(target.clone(), target.clone());
-    plan.at = at.to_owned();
-    let hook_site = crate::hook_shapes::game_hook_site_at(target, at).is_some();
-    decide(order, &plan, false, static_handler, hook_site) != Decision::NotOurs
+}
+
+/// Whether both server lists were taken from the game jar with this SHA-256.
+fn lists_are_of(jar: &str) -> bool {
+    [
+        SERVER_ORDER,
+        crate::mixin_class_loading::SERVER_BOOTSTRAP_CLASSES,
+    ]
+    .iter()
+    .all(|list| {
+        list.lines()
+            .take_while(|line| line.starts_with('#'))
+            .any(|line| {
+                line.strip_prefix("# input server ")
+                    .and_then(|input| input.split_once(" sha256:"))
+                    .is_some_and(|(_, digest)| digest == jar)
+            })
+    })
+}
+
+/// When the side's bootstrap ends the static initializer of `owner`, for the order of what is
+/// counted. `None`: at no one time, or never.
+pub fn bootstrap_place(client: bool, owner: &str) -> Option<usize> {
+    side_order(side_of(client)).get(owner)?.turn
 }
 
 fn side_of(client: bool) -> MixinSide {
@@ -589,20 +579,6 @@ fn side_of(client: bool) -> MixinSide {
     } else {
         MixinSide::Server
     }
-}
-
-/// Whether a registration into `registry` by a callback of `turn` finds the rows the game has
-/// then, which decide its place, and a registry that takes it.
-///
-/// A mod's own registry has the mods' rows alone and is never frozen. Of the built-in ones only the
-/// data component types are known: in 26.3 `DataComponents.<clinit>` registers all of the game's
-/// (its private `register` is the only code of either jar that registers there). Every other one
-/// may still be filled later. From `BuiltInRegistries.freeze()` on none is known (see the pass).
-pub fn bootstrap_registration_exact(client: bool, registry: &str, turn: usize) -> bool {
-    !registry.starts_with("minecraft:")
-        || registry == "minecraft:data_component_type"
-            && bootstrap_initialized(client, "net/minecraft/core/component/DataComponents", turn)
-            && freeze_turn(side_of(client)).is_some_and(|freeze| turn < freeze)
 }
 
 fn run_bootstrap(
@@ -734,9 +710,8 @@ fn callback_count(target: &MethodRef) -> String {
 }
 
 impl StdHost {
-    /// Count a callback of [`plan_selected_bootstrap_injectors`] the embedder does not run at the
-    /// game's own time, as the pass counts one, and answer the key. Its file effects are unknown
-    /// too: the embedder marks the files where the callback would have run. The order and the
+    /// Count `plan`, code the game's bootstrap would run, as the pass counts a callback, and answer
+    /// the key. Its file effects are unknown too: the caller marks the files where it would have run. The order and the
     /// contents of every registry are unknown from here on ([`Self::lose_registry_order`]).
     pub fn count_bootstrap_callback(&mut self, plan: &MixinInjectionPlan) -> String {
         let key = callback_count(&plan.target);
@@ -900,31 +875,34 @@ mod tests {
         assert_eq!(decided("elsewhere", "()V"), Decision::Count);
     }
 
-    /// A callback the plan did not name is the pass's exactly when `decide` would answer for it.
+    /// A class is outside the window only by lists of the launch's own game jar.
     #[test]
-    fn a_selected_callback_the_plan_lacks_is_asked_by_its_own_target() {
-        let ours = |owner: &str, name: &str, descriptor: &str, at: &str, handler| {
-            let target = MethodRef {
-                owner: owner.into(),
-                name: name.into(),
-                descriptor: descriptor.into(),
-            };
-            bootstrap_callback(false, &target, at, handler)
-        };
-        let items = "net/minecraft/world/item/Items";
-        let boot = "net/minecraft/server/Bootstrap";
-        assert!(ours(items, "<clinit>", "", "HEAD", true));
-        assert!(ours(boot, "bootStrap", "", "INVOKE", true));
-        assert!(ours(boot, "bootStrap", "()V", "?", true));
-        assert!(ours(items, "*", "", "HEAD", true));
-        assert!(ours(items, "elsewhere", "", "TAIL", true));
-        // Another overload, another method, and a handler no static method takes.
-        assert!(!ours(boot, "bootStrap", "(I)V", "HEAD", true));
-        assert!(!ours(items, "elsewhere", "", "HEAD", true));
-        assert!(!ours(items, "*", "", "HEAD", false));
-        assert!(!ours("demo/NotReached", "*", "", "HEAD", true));
-        assert!(bootstrap_methods(false).contains(&format!("{boot}.bootStrap")));
-        assert!(bootstrap_reaches(false, items) && !bootstrap_reaches(false, "demo/NotReached"));
+    fn a_class_is_outside_the_window_only_for_the_jar_the_lists_name() {
+        const JAR: &str = "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6";
+        use BootstrapWindow::{Outside, Unknown, Uses};
+        // With a static initializer, without one, and the launch class.
+        for class in [
+            "net/minecraft/world/item/Items",
+            "net/minecraft/core/MappedRegistry",
+            "net/minecraft/server/Main",
+        ] {
+            for jar in [Some(JAR), Some("other"), None] {
+                assert_eq!(bootstrap_window(false, class, jar), Uses, "{class}");
+            }
+        }
+        let later = "net/minecraft/server/MinecraftServer";
+        assert_eq!(bootstrap_window(false, later, Some(JAR)), Outside);
+        assert_eq!(bootstrap_window(false, later, Some("other")), Unknown);
+        assert_eq!(bootstrap_window(false, later, None), Unknown);
+        // The client's list has classes with an initializer alone.
+        assert_eq!(
+            bootstrap_window(true, "net/minecraft/world/item/Items", None),
+            Uses
+        );
+        assert_eq!(
+            bootstrap_window(true, "net/minecraft/core/MappedRegistry", Some(JAR)),
+            Unknown
+        );
     }
 
     /// A counted callback may have registered anything: no walk is exact after it, and an entry

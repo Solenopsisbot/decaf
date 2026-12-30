@@ -76,8 +76,7 @@ pub use block_use::{
 };
 mod bootstrap_mixins;
 pub use bootstrap_mixins::{
-    BootstrapUnit, PlannedCallback, bootstrap_callback, bootstrap_end, bootstrap_initialized,
-    bootstrap_methods, bootstrap_reaches, bootstrap_registration_exact,
+    BootstrapUnit, BootstrapWindow, PlannedCallback, bootstrap_place, bootstrap_window,
     plan_selected_bootstrap_injectors, run_bootstrap_injectors, run_selected_bootstrap_injectors,
 };
 mod boxed;
