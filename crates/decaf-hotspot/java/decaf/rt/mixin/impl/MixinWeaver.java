@@ -1131,7 +1131,10 @@ public final class MixinWeaver implements Weaving {
                 }
             }
             for (String target : configs.unwovenParents) {
-                if (!parentsBefore.contains(target)) count(target);
+                if (!parentsBefore.contains(target)) {
+                    count(target);
+                    decaf.rt.sandbox.RealLoads.library(target);
+                }
             }
             Service.owners.reselected(keptTargets());
             // P1-1: hand over the updated (now globally uncertain) selection to the host.

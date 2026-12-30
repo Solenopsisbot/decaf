@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 /// What Java saw that only the real launch does. Set where the bridge state may be borrowed and
 /// loader monitors are held, so it takes this lock alone.
-static SIGNS: Mutex<[Option<String>; 2]> = Mutex::new([None, None]);
+static SIGNS: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
 
 /// The first game class a mod had initialized by name, as [`SIGNS`] keeps the first sign of all.
 static BY_NAME: Mutex<Option<String>> = Mutex::new(None);
@@ -75,18 +75,20 @@ enum Sign {
     Load = 0,
     /// Other code runs in the real launch: a use of the game for all this can tell.
     Differs = 1,
+    /// A selected Mixin targets a parent library class, which Decaf cannot weave.
+    Library = 2,
 }
 
-fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 2]> {
+fn signs() -> std::sync::MutexGuard<'static, [Option<String>; 3]> {
     SIGNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `RealLoads.sign`: the first of each kind is kept.
 pub(crate) fn real_launch_sign(kind: i32, what: String) {
-    let kind = if kind == Sign::Load as i32 {
-        Sign::Load
-    } else {
-        Sign::Differs
+    let kind = match kind {
+        0 => Sign::Load,
+        2 => Sign::Library,
+        _ => Sign::Differs,
     };
     signs()[kind as usize].get_or_insert(what);
 }
@@ -223,7 +225,7 @@ fn reads_members(key: &str) -> bool {
 impl State {
     /// Before the loader opens: what is counted from here on may stand for a use of the game.
     pub(crate) fn begin_bootstrap_hold(&mut self) {
-        *signs() = [None, None];
+        *signs() = [None, None, None];
         *BY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let host = self.backend.host();
         let before = host.unknown_host_calls().into_iter().collect();
@@ -289,18 +291,21 @@ impl Backend {
 
     /// The first sign that game code may have run, if any (module docs).
     pub(super) fn game_use(&mut self) -> Option<String> {
-        let [load, differs] = &*signs();
+        let [load, differs, library] = &*signs();
         // Without such code a load runs nothing.
         let load = load.as_ref().filter(|_| self.hold.application_waits);
-        if let Some(sign) = differs.as_ref().or(load) {
+        if let Some(sign) = differs.as_ref().or(library.as_ref()).or(load) {
             return Some(sign.clone());
         }
         self.initialized(uses_no_game_code)
     }
 
-    /// The first sign that a game class may have been initialized: [`Self::game_use`] without what
-    /// only says that the real launch differs or loads a class.
+    /// The first sign that a game class (or a woven library class) may have run: [`Self::game_use`]
+    /// without what only says that the real launch differs or loads a class.
     pub(super) fn game_ran(&mut self) -> Option<String> {
+        if let Some(sign) = &signs()[Sign::Library as usize] {
+            return Some(sign.clone());
+        }
         self.initialized(|key| uses_no_game_code(key) || reads_members(key))
     }
 

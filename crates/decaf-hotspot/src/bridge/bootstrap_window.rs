@@ -132,6 +132,19 @@ mod tests {
         crate::bridge::bootstrap_hold::real_launch_sign(1, "a look into Knot's loader".into());
         assert!(state.backend.game_use().is_some());
         assert_eq!(state.game_ran_in_pre_launch(), None);
+        // A Mixin into a parent library class ends exact returns immediately.
+        let mut lib = launch();
+        crate::bridge::bootstrap_hold::real_launch_sign(
+            2,
+            "Mixins of the library class org/apache/commons/lang3/StringUtils".into(),
+        );
+        assert!(lib.backend.game_use().is_some());
+        assert!(
+            lib.game_ran_in_pre_launch()
+                .unwrap()
+                .contains("StringUtils")
+        );
+        let mut state = launch();
         crate::bridge::bootstrap_hold::initialized_by_name("net/minecraft/world/Difficulty");
         let why = state.game_ran_in_pre_launch().unwrap();
         assert!(why.contains("net/minecraft/world/Difficulty"), "{why}");

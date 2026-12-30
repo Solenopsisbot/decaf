@@ -23357,3 +23357,89 @@ fn a_hook_of_the_launch_class_is_counted_in_a_run() {
         assert_eq!(first["target"], format!("{owner}#main"), "{side}: {report}");
     }
 }
+
+/// F1 (review-bootstrap-jvm-3): a Mixin into a parent library class that a `preLaunch` entrypoint
+/// uses cannot be woven by Decaf; the member is counted and the honest number ends before that
+/// `preLaunch` entrypoint. Without the Mixin, the same `preLaunch` entrypoints stay exact.
+#[test]
+fn library_mixin_used_in_pre_launch_ends_exact_returns() {
+    let work = work("bootstrap-f1-library");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let lib_mixin = (
+        "demo/mixin/LibMixin.java".to_owned(),
+        r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(com.google.gson.JsonPrimitive.class)
+public class LibMixin {
+    @Inject(method = "getAsString", at = @At("HEAD"), cancellable = true)
+    private void onGet(CallbackInfoReturnable<String> cir) {
+        demo.LibState.ran = true;
+    }
+}"#
+        .to_owned(),
+    );
+    launch_main_fixture(
+        &rt,
+        &[lib_mixin],
+        &[
+            (
+                "demo/LibState.java",
+                "package demo; public class LibState { public static boolean ran; }",
+            ),
+            (
+                "demo/LibUse.java",
+                r#"package demo; public class LibUse {
+    public static void use() { Log.LOG.add(new com.google.gson.JsonPrimitive("plain").getAsString()); }
+    public static void read() { Log.LOG.add("ran=" + LibState.ran); }
+}"#,
+            ),
+        ],
+    );
+    let launch = |mixins: Value| {
+        let config = json!({"required": true, "package": "demo.mixin", "mixins": mixins});
+        let jar = rt.jar(
+            "libpre.jar",
+            json!({"schemaVersion":1,"id":"libpre","version":"1","mixins":["boot.mixins.json"],
+                   "entrypoints":{"preLaunch":["demo.LibUse::use","demo.LibUse::read"],
+                                  "main":["demo.Run::run","demo.Run::tell"]}}),
+            &[
+                "demo/Log",
+                "demo/Run",
+                "demo/LibState",
+                "demo/LibUse",
+                "demo/mixin/LibMixin",
+            ],
+            vec![("boot.mixins.json", config.to_string().into_bytes())],
+        );
+        rt.launch(&[&jar], "preLaunch,main,server", true, "")
+    };
+    let with_mixin = launch(json!(["LibMixin"]));
+    let rows = with_mixin["bootstrap_callbacks"]["callbacks"]
+        .as_array()
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["target"] == "com/google/gson/JsonPrimitive#getAsString"),
+        "expected library mixin row: {with_mixin}"
+    );
+    assert_void_from(&with_mixin, 0, "F1 library mixin in preLaunch");
+    let why = with_mixin["exact_returns"]["ended_by"]["game_used_in_pre_launch"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        why.contains("com/google/gson/JsonPrimitive"),
+        "expected library reason, got: {with_mixin}"
+    );
+    // Negative twin: same preLaunch entrypoints calling JsonPrimitive without the Mixin stay exact.
+    let plain = launch(json!([]));
+    assert_eq!(callbacks(&plain).0, vec![], "F1 negative: {plain}");
+    assert_eq!(plain["exact_returns"]["count"], 3, "F1 negative: {plain}");
+    assert_eq!(
+        plain["after_counted_bootstrap"], false,
+        "F1 negative: {plain}"
+    );
+}

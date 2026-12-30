@@ -12,6 +12,8 @@ public final class RealLoads {
     private static final int LOAD = 0;
     /** Any other code. */
     private static final int DIFFERS = 1;
+    /** A selected Mixin targets a parent library class, which Decaf cannot weave. */
+    private static final int LIBRARY = 2;
 
     /**
      * Libraries of the 26.3 server that Decaf's class path lacks, whole or in part. There a lookup
@@ -78,7 +80,7 @@ public final class RealLoads {
 
     /** A selected Mixin targets a library class, which Decaf cannot weave. */
     public static void library(String name) {
-        sign(DIFFERS, "Mixins of the library class " + name.replace('.', '/'));
+        sign(LIBRARY, "Mixins of the library class " + name.replace('.', '/'));
     }
 
     /**
