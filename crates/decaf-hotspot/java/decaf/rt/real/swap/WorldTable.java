@@ -184,8 +184,7 @@ public final class WorldTable {
     /** The table for {@code gameJar}, from {@code cache} if that was made from the same jar by the same rule. */
     public static WorldTable load(Path versionFile, Path gameJar, Path cache) throws IOException {
         Version v = Version.read(versionFile);
-        byte[] jar = Files.readAllBytes(gameJar);
-        String sha = sha256(jar);
+        String sha = sha256(gameJar);
         if (!sha.equals(v.sha256)) {
             throw new IOException("refused: " + versionFile.getFileName() + " is for another game jar than " + sha);
         }
@@ -194,7 +193,7 @@ public final class WorldTable {
             Map<String, Type> types = decode(Files.readString(cache), head);
             if (types != null) return new WorldTable(v, types);
         }
-        Map<String, Type> types = build(classes(jar));
+        Map<String, Type> types = build(classes(Files.readAllBytes(gameJar)));
         if (cache != null) {
             Path tmp = Files.createTempFile(cache.toAbsolutePath().getParent(), "world", ".tmp");
             Files.writeString(tmp, encode(types, head));
@@ -312,6 +311,17 @@ public final class WorldTable {
             }
         }
         return null; // cut short: build it again
+    }
+
+    private static String sha256(Path file) throws IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            MessageDigest d = MessageDigest.getInstance("SHA-256");
+            byte[] part = new byte[1 << 16];
+            for (int n; (n = in.read(part)) > 0; ) d.update(part, 0, n);
+            return HexFormat.of().formatHex(d.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
     }
 
     static String sha256(byte[] b) {
