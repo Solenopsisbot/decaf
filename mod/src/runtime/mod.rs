@@ -40826,8 +40826,9 @@ impl<'jar, H: Host> Runtime<'jar, H> {
     ///
     /// * relative to the game folder, or absolute below a modelled root (`/horizon/game`,
     ///   `/horizon/game/config`, … — `file_attributes::LOADER_DIRECTORIES`): `/etc` is the host's;
-    /// * no `.` or `..` segment anywhere, a leading `./` included, and no empty segment (a
-    ///   doubled or trailing `/`, or the empty path);
+    /// * no empty segment (a doubled or trailing `/`, or the empty path);
+    /// * a `.` or `..` segment only where the model's tree shows what the kernel does with it
+    ///   ([`Self::io_dot_segments_resolve`]);
     /// * no NUL and no U+FFFD (what a lone surrogate became on its way here; Java's own text
     ///   with one is counted before it gets here, `Models.invoke`);
     /// * no segment over 255 UTF-8 bytes and no path over 4095 (Linux's `NAME_MAX` and
@@ -40858,61 +40859,60 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         self.io_path_rule(raw, true)
     }
 
-    /// The plain text of a session-owned path spelled `/horizon/game/./config/<rest>`, for the
-    /// three calls Simple Voice Chat saves with. `Path.of(".").resolve("config")` made absolute
-    /// keeps that `.` (the JDK's `UnixPath` normalizes in neither step), and the kernel resolves
-    /// it to the directory before it. That directory is the game folder, which the model always
-    /// holds as a directory, so only a mark on it could spoil the proof.
+    /// Whether the kernel's walk of `raw`'s `.` and `..` segments reaches the file
+    /// [`host_path::sandbox_canonical`] names, shown from the tree the model holds
+    /// (docs/hotspot/sandbox.md, "Dot segments"). The path's text is never rewritten.
     ///
-    /// `None` leaves the call to rule 2 as written, where the inner `.` counts it: another
-    /// member, option set or spelling, a path the session does not own, or one that is unknown.
-    /// The caller still puts the plain text through rule 2, which refuses `..`, a further `.`
-    /// and an empty segment in `<rest>`. The operand is never changed, so `createDirectories`
-    /// returns it as given. A create or open that would fail is counted by the later checks,
-    /// never thrown with a path in its message.
-    pub(crate) fn io_session_dot_path(&self, r: &MethodRef, args: &[Value]) -> Option<String> {
-        const DOTTED: &str = "/horizon/game/./config/";
-        const PATH_MAX: usize = 4095;
-        let [path, options] = args else {
-            return None;
-        };
-        if r.owner != "java/nio/file/Files" {
-            return None;
+    /// The kernel applies `.` and `..` to the directory it has walked to. So at each one the
+    /// text so far must name a directory the model knows ([`file_attributes::known_directory`];
+    /// a missing component is `ENOENT` and a regular file `ENOTDIR`, where folding the text
+    /// would find another file). The model's tree holds no symbolic link, so the parent a
+    /// `..` reaches is the textual one. The directory a `..` leaves is no ancestor of the
+    /// canonical path, so nothing else checks it: it must not be unknown either, since skipped
+    /// code may have removed it or put a file or a link there. A `.` stays on the way to the
+    /// canonical path, whose own unknown check covers it.
+    ///
+    /// Also refused: a `.` or `..` at a directory outside the modelled roots or one that
+    /// leaves them, and inside `mods/`, where the model holds views of jar roots rather than
+    /// the tree (an absolute spelling of a path there is served by `jar_root_files` only when
+    /// it starts with the plain prefix).
+    fn io_dot_segments_resolve(&self, raw: &str) -> bool {
+        if !host_path::dotted(raw) {
+            return true;
         }
-        let supported = match (r.name.as_str(), r.descriptor.as_str()) {
-            ("exists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z") => {
-                self.io_options_allowed(r, args)
+        let in_mods = |path: &str| path.starts_with(library_dispatch::MOD_ROOT_PREFIX);
+        if raw.starts_with('/') && in_mods(&host_path::sandbox_canonical(raw)) {
+            return false;
+        }
+        let mut at = String::new();
+        for segment in host_path::sandbox_absolute(raw).split('/').skip(1) {
+            if !matches!(segment, "." | "..") {
+                at.push('/');
+                at.push_str(segment);
+                continue;
             }
-            (
-                "createDirectories",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
-            ) => self.io_empty_array(options),
-            (
-                "newOutputStream",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;",
-            ) => {
-                self.io_empty_array(options)
-                    || self
-                        .owned_array(options)
-                        .is_some_and(|options| open_options::creates_or_truncates(&options))
+            if !file_attributes::within_modelled_roots(&at)
+                || in_mods(&at)
+                || !file_attributes::known_directory(&self.io_dirs, &self.io_files, &at)
+            {
+                return false;
             }
-            _ => false,
-        };
-        if !supported {
-            return None;
+            if segment == ".." {
+                if self.io_file_unknown(&at) {
+                    return false;
+                }
+                at.truncate(at.rfind('/').unwrap_or(0));
+                if !file_attributes::within_modelled_roots(&at) {
+                    return false;
+                }
+            }
         }
-        let raw = self.io_path_raw(path)?;
-        // The kernel checks the length of the text as written.
-        if raw.len() > PATH_MAX {
-            return None;
-        }
-        let plain = format!("/horizon/game/config/{}", raw.strip_prefix(DOTTED)?);
-        (self.host.session_owned(&plain) && !self.io_file_unknown(&plain)).then_some(plain)
+        true
     }
 
     fn io_path_rule(&mut self, raw: &str, missing_ancestors: bool) -> bool {
         const PATH_MAX: usize = 4095;
-        if !host_path::strictly_spelled(raw) {
+        if !host_path::well_formed(raw) || !self.io_dot_segments_resolve(raw) {
             return false;
         }
         let canonical = host_path::sandbox_canonical(raw);
@@ -41448,20 +41448,18 @@ impl<'jar, H: Host> Runtime<'jar, H> {
                     r.owner.as_str(),
                     "java/io/FileInputStream" | "java/io/FileReader" | "java/util/Scanner"
                 ));
-        // Realpack-r13: a leading `./` is the working directory, so for a member whose answer
-        // cannot carry the path's spelling it names the same file as the path without it.
-        let spelling_blind = file_spelling_blind_member(&r.owner, &r.name);
-        // Its members name one path each.
-        let session_dot = self.io_session_dot_path(r, args);
+        // `rmdir`, `unlink` and `rename` refuse `dir/.` and `dir/..` where they take the
+        // directory's own name (`Files.delete`: `EINVAL`, in the OS's words; `File.delete`:
+        // false), and the model knows no directory's length.
+        let refuses_dot_end = matches!(
+            (r.owner.as_str(), r.name.as_str()),
+            ("java/nio/file/Files", "delete" | "deleteIfExists")
+                | ("java/io/File", "delete" | "length")
+        );
         let mut unanswerable = false;
         for entry in entries.iter().filter(|entry| !entry.stream) {
-            let raw = if let Some(plain) = &session_dot {
-                plain.as_str()
-            } else if spelling_blind {
-                strip_leading_dot_segments(&entry.raw)
-            } else {
-                entry.raw.as_str()
-            };
+            let raw = entry.raw.as_str();
+            unanswerable |= refuses_dot_end && host_path::ends_in_dot(raw);
             unanswerable |= !if below_missing {
                 self.io_path_answerable_below_missing(raw)
             } else {
@@ -55916,80 +55914,6 @@ pub fn dispatch_payload_frame_with(
     // entrypoint built (a handler map, a config) and what earlier frames left.
     jar.invoke_persistent(&target, receiver, &args, host, &ExecutionBudget::UNBOUNDED)?;
     Ok(true)
-}
-
-/// Realpack-r13: file members whose answer cannot depend on how a path is spelled, only on
-/// the file it resolves to: the stream constructors that open a file (below), and members
-/// that return a `boolean` and throw no exception that carries the path's text: `File`'s `exists`, `isDirectory`, `isFile`, `mkdir` and `mkdirs` (no checked
-/// exception; `SecurityException` needs a security manager), and `Files`' `exists`,
-/// `notExists`, `isDirectory` and `isRegularFile` (an `IOException` is caught and answered
-/// `false`). For these, and only these, rule 2 reads the path with its leading `./` segments
-/// removed ([`strip_leading_dot_segments`]). Members that return or report the path
-/// (`getCanonicalPath`, `toRealPath`, `createDirectories`, `size`, the reads that throw
-/// `NoSuchFileException(path)`) keep the full rule: their answer would have to keep the
-/// `./` spelling, which the model does not.
-fn file_spelling_blind_member(owner: &str, name: &str) -> bool {
-    // The stream constructors that open the file they name (a `String` or `File`): the model
-    // keys every stream by the canonical path, and a failed open, read
-    // (`io_open_for_read_checks`) or write, is counted, never thrown, so no answer carries
-    // the path's text. (`Scanner(File)`, whose model builds the message from it, is not
-    // listed.)
-    if name == "<init>"
-        && matches!(
-            owner,
-            "java/io/FileInputStream"
-                | "java/io/FileReader"
-                | "java/io/FileOutputStream"
-                | "java/io/FileWriter"
-                | "java/io/PrintWriter"
-        )
-    {
-        return true;
-    }
-    match owner {
-        "java/io/File" => matches!(
-            name,
-            "exists" | "isDirectory" | "isFile" | "mkdir" | "mkdirs"
-        ),
-        "java/nio/file/Files" => {
-            matches!(
-                name,
-                "exists" | "notExists" | "isDirectory" | "isRegularFile"
-            )
-        }
-        _ => false,
-    }
-}
-
-/// `raw` without its leading `./` segments (`./config` and `././config` are `config`). Only a
-/// leading `.` is dropped: it is the working directory, which is always a directory, so the
-/// kernel resolves the rest exactly as without it. An inner or trailing `.` is not dropped
-/// (`file/.` fails with `ENOTDIR` where `file` exists), nor is a `./` followed by another
-/// `/` (`.//config`, whose empty segment rule 2 counts), nor `..`.
-///
-/// Realpack-r13 review (B1): the kernel checks the string Java hands it, as written, before it
-/// resolves anything, so nothing may be read away from a text it would refuse on its own. Of
-/// those checks, stripping can hide only the length one: Linux fails a path string of 4096
-/// bytes or more with `ENAMETOOLONG` (`File name too long`), however many `./` it holds. A
-/// text over PATH_MAX is returned whole, so rule 2 sees its `.` segments and counts the call.
-/// The other checks on the raw string survive the strip: a NUL byte (or the `U+FFFD` the model
-/// refuses with it) is still in the rest, and each removed segment is `.`, one byte, so no
-/// component longer than NAME_MAX (255) can be among them.
-pub(crate) fn strip_leading_dot_segments(raw: &str) -> &str {
-    // `Runtime::io_path_rule`'s PATH_MAX: the longest path string Linux accepts, in bytes
-    // (Java encodes the text as UTF-8; `str::len` is that byte count).
-    const PATH_MAX: usize = 4095;
-    if raw.len() > PATH_MAX {
-        return raw;
-    }
-    let mut rest = raw;
-    while let Some(after) = rest.strip_prefix("./") {
-        if after.is_empty() || after.starts_with('/') {
-            break;
-        }
-        rest = after;
-    }
-    rest
 }
 
 #[cfg(test)]

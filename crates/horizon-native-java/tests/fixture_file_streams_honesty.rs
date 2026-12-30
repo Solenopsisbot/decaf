@@ -664,12 +664,15 @@ fn text_readers_share_only_a_declared_config_file() {
     }
 }
 
-/// R3-H5, R3-M2 and rule 2: a leading `./`, an inner `.`, a 256-byte name (JDK 25: "File
-/// name too long") and a path over 4095 bytes are counted, never answered lexically.
+/// R3-H5, R3-M2 and rule 2: a `..` after a missing name (JDK 25: no such file, though the
+/// folded text names one), a 256-byte name (JDK 25: "File name too long") and a path over
+/// 4095 bytes are counted, never answered lexically. `./hon4/s.txt` and `hon4/./s.txt` are
+/// answered ("Dot segments"); the `./hon4/missing` reader is counted for the epoch the
+/// counted write set.
 #[test]
-fn round4_strict_path_rule_counts_dots_and_long_names() {
+fn round4_strict_path_rule_counts_unproven_dots_and_long_names() {
     let (texts, counted) = round4(&["strictPaths"]);
-    assert_eq!(texts, vec!["ok,ok,ok,ok,ok"]);
+    assert_eq!(texts, vec!["ok,ok,ok,ok,ok,ok"]);
     assert_eq!(
         counted,
         calls(&[
@@ -680,10 +683,6 @@ fn round4_strict_path_rule_counts_dots_and_long_names() {
             ),
             (
                 "java/nio/file/Files#newBufferedReader(Ljava/nio/file/Path;)Ljava/io/BufferedReader;",
-                1
-            ),
-            (
-                "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
                 1
             ),
             (

@@ -464,23 +464,13 @@ marked unknown in the default model, so calls on them are counted. See
    Java-side `Path.of`). A path is answered only when it is relative to the game folder or
    absolute below a modelled root (`/horizon/game`, `/horizon/game/config`,
    `/horizon/game/mods`; realpack-r11 retired `/horizon/config` and
-   `/horizon/defaultconfigs`, and realpack-r12 `/horizon/mods`, which no loader hands out); has no `.` or `..` segment (a leading `./` included) and no
-   empty one, except that a leading `./` (realpack-r13) is read away for the members whose
-   answer cannot carry the path's spelling (`File`'s `exists`, `isDirectory`, `isFile`, `mkdir`,
-   `mkdirs`; `Files`' `exists`, `notExists`, `isDirectory`, `isRegularFile`: booleans, no
-   exception with the path's text; and the `FileInputStream`, `FileReader`, `FileOutputStream`,
-   `FileWriter` and `PrintWriter` constructors that open a named file: every stream is keyed
-   by the canonical path, and a failed open, read or write, is counted in both runtimes, never
-   thrown with the path's text). A leading `.` is the working directory, the game folder,
-   so those name the same file. The strip never applies to a text over 4095 bytes (review
-   B1): Linux refuses such a path string with `ENAMETOOLONG` however many `./` it holds, so it
-   keeps its `.` segments and is counted. The kernel's other checks on the raw string survive
-   the strip (a NUL stays in the rest; each removed segment is one byte). Everything that returns or reports the path, and an inner or
-   trailing `.`, keeps the rule (`fixture_file_leading_dot`), except for the session-owned
-   spelling described below; holds no NUL and no lone surrogate (counted in `Models` before the text leaves
-   Java); has no segment over 255 UTF-8 bytes and is at most 4095 bytes; and every directory
-   above it is an existing directory the model knows (the loader folders and the game folder's
-   own `config` and `mods` always are). A null or malformed path is counted, never thrown.
+   `/horizon/defaultconfigs`, and realpack-r12 `/horizon/mods`, which no loader hands out); has
+   no empty segment (a doubled or trailing `/`, or the empty path); has a `.` or `..` segment
+   only where the model's tree shows what the kernel does with it ("Dot segments" below);
+   holds no NUL and no lone surrogate (counted in `Models` before the text leaves Java); has no
+   segment over 255 UTF-8 bytes and is at most 4095 bytes as written; and every directory above
+   it is an existing directory the model knows (the loader folders and the game folder's own
+   `config` and `mods` always are). A null or malformed path is counted, never thrown.
    Two narrowings of the ancestor clause, both exact: a call that only reads (the read-only
    list below, or a `FileInputStream`/`FileReader`/`Scanner` open) is answered below a
    *missing* directory, where the JDK gives exactly its missing-file answer (`ENOENT`: `false`,
@@ -489,22 +479,40 @@ marked unknown in the default model, so calls on them are counted. See
    themselves. An ancestor that is a regular file (`ENOTDIR`) or unknown is counted for every
    call.
 
-   One inner `.` is answered (`Runtime::io_session_dot_path`). Simple Voice Chat makes
-   `Path.of(".").resolve("config")` absolute, which gives `/horizon/game/./config/...`. The JDK
-   keeps the `.` in the path, and the kernel resolves it to the game folder. The model reads the
-   path without it when all of these hold:
-   - The text starts with exactly `/horizon/game/./config/` and is at most 4095 bytes as written.
-     What follows must pass this rule, so a second `.`, any `..` and an empty segment are counted.
-   - The path is a session file, or a session folder or something below one
-     ([fabric.md](fabric.md)). Neither it nor anything above it may be unknown. As for any session
-     path, an epoch set by a counted call does not make it unknown.
-   - The call is `Files.exists`, `Files.createDirectories` with no attributes, or
-     `Files.newOutputStream` with no options or a create-or-truncate set.
+   #### Dot segments
 
-   The mod's `Path` is untouched. It keeps its text and stays unequal to the plain path, and
-   `createDirectories` returns the same object. A create or open that would fail is counted.
-   Files, open streams and thread conflicts are keyed by the path without the `.`.
-   `newInputStream` and every other member still count this spelling.
+   `new File("./config/x.json")`, `Path.of(".")` and `Paths.get("config", "..", "x")` name the
+   same files as their plain spellings, and Java keeps the spelling: on JDK 25 `toString`,
+   `getPath`, `getName`, `getParent`, `toAbsolutePath` (`$G/./config`), `equals`, `hashCode`,
+   `compareTo`, `startsWith`, the children `listFiles` makes (`config/./a.json`) and the path in
+   an exception's message all carry it. Only `normalize`, `toRealPath` and
+   `getCanonicalPath` drop it. The model therefore never rewrites a path's text: operands stay
+   the mod's objects, messages use the text as given, and only the keys of files, streams,
+   marks and worker orderings are canonical (`host_path::sandbox_canonical`).
+
+   Folding the text finds the kernel's file only where the kernel can walk it, so
+   `Runtime::io_dot_segments_resolve` requires at each `.` and `..`:
+   - the text so far names a directory the model knows. A missing name is `ENOENT` and a
+     regular file `ENOTDIR` (`config/none/../a.json` does not exist, though
+     `config/a.json` does);
+   - that directory is inside the modelled roots, and a `..` stays inside them. A path that
+     leaves the game folder is counted as before;
+   - for a `..`, the directory it leaves is not unknown. It is no ancestor of the canonical
+     path, and skipped code could have put a file or a symbolic link there
+     (`link/..` is the link target's parent). The model's own tree holds no link;
+   - no dot segment is applied inside `mods/`, and no absolute dotted path lands there.
+
+   `rmdir` and `unlink` refuse a path ending in `.` or `..` where they take the directory's
+   name (JDK 25: `File.delete` answers false, `Files.delete` throws `FileSystemException:
+   Invalid argument`), and the model knows no directory's length, so `Files.delete`,
+   `deleteIfExists`, `File.delete` and `File.length` count such a path.
+
+   Members counted for the plain path are counted for a dotted one too (`toUri`,
+   `isSameFile`, the lazy listings). Two things still take plain spellings only:
+   `HostContext::attribute_path`, so HotSpot counts a dotted `Files.readAttributes` or
+   `Files.newInputStream` of a missing file where the plain path throws
+   `NoSuchFileException`; and `counted_file_paths`' rule for a counted `FileChannel.open`.
+
    In the game, saved worlds are withheld (`StdHost::withhold_folder`). Their files are on the
    player's disk, Decaf is given none of them and opens none. A path at or below a withheld
    folder is unknown, as are a listing above one and a parent the model does not hold, so a

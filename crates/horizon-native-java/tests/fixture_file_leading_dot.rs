@@ -10,7 +10,9 @@
 //! `mkdir`, `mkdirs`, and `Files`' `exists`, `notExists`, `isDirectory`, `isRegularFile`) the
 //! `./` form is answered as the path without it. The probe's answers are checked against a
 //! real JVM run in a folder holding what the model's game folder holds (`config/`), and the
-//! JDK 25 answer is pinned too. An inner `.` and the members that return the path stay counted.
+//! JDK 25 answer is pinned too. Since "Dot segments" (`fixture_file_dot_segments`) every member
+//! answers a dot segment the model's tree proves; a `.` below a missing directory stays
+//! counted.
 
 #[path = "support/javac_fixture.rs"]
 mod javac_fixture;
@@ -64,9 +66,9 @@ public final class Probe {
         }
     }
 
-    /** An inner `.` is not the working directory: `file/.` is ENOTDIR. Still counted. */
+    /** A `.` after a missing name: the kernel finds nothing to apply it to. Still counted. */
     public static String innerDot() {
-        return "" + new File("config/./x.properties").exists();
+        return "" + new File("config/x.properties/.").exists();
     }
 
     // Realpack-r13 review (B1): a `./` run that takes the text past PATH_MAX. Linux refuses a
@@ -150,7 +152,7 @@ fn a_leading_dot_is_the_working_directory_for_spelling_blind_members() {
         host.unknown_host_calls()
     );
 
-    // An inner `.` keeps rule 2: counted.
+    // A `.` the tree does not prove: counted.
     let mut host = fixture.jar.seed_host(StdHost::new());
     let _ = fixture.jar.invoke_method_with_args(
         "demo/Probe",

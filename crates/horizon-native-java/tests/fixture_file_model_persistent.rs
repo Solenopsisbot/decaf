@@ -70,9 +70,8 @@ public final class Probe {
         try {
             Files.writeString(Path.of("b"), "x");
             Path path = Path.of("./b");
-            // Round 4, rule 2: a `.` segment (a leading `./` included) is never answered by a
-            // call that reads the file system, so the canonical and real paths are taken of
-            // `b`; `canonicalDot` counts the `./` forms. The pure path arithmetic keeps `./`.
+            // The pure path arithmetic keeps `./`; `canonicalDot` takes the canonical and
+            // real paths of the `./` forms.
             return new File("./b").getAbsolutePath() + "|"
                 + new File("b").getCanonicalPath() + "|"
                 + path.toAbsolutePath() + "|" + Path.of("b").toRealPath() + "|"
@@ -83,14 +82,13 @@ public final class Probe {
         }
     }
 
-    /** Round 4, rule 2: the `./` forms {@link #canonicalKnown} used to answer, counted. */
+    /** The `./` forms drop their `.` in the canonical and real paths. */
     public static String canonicalDot() {
         try {
             Files.writeString(Path.of("b"), "x");
-            new File("./b").getCanonicalPath();
-            Path.of("./b").toRealPath();
-            new File(".//b").getCanonicalPath();
-            return "counted";
+            return new File("./b").getCanonicalPath() + "|"
+                + Path.of("./b").toRealPath() + "|"
+                + new File(".//b").getCanonicalPath();
         } catch (IOException error) {
             return "canonical-failed";
         }
@@ -431,24 +429,13 @@ fn canonical_paths_are_lexical_and_unclosed_writers_open_files() {
         ]
     );
 
-    // Round 4, rule 2: `./b` and `.//b` (JDK 25: `C/b` each) are counted, not answered, by
-    // the calls that read the file system. A fresh host: the first count sets the epoch.
+    // Dot segments: JDK 25 printed `C/b` for each of `./b` and `.//b`.
     let mut host = fixture.jar.seed_host(StdHost::new());
-    assert_eq!(fixture.text_on(&mut host, "canonicalDot"), "counted");
     assert_eq!(
-        host.unknown_host_calls(),
-        vec![
-            (
-                "java/io/File#getCanonicalPath()Ljava/lang/String;".to_owned(),
-                2
-            ),
-            (
-                "java/nio/file/Path#toRealPath([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;"
-                    .to_owned(),
-                1
-            ),
-        ]
+        fixture.text_on(&mut host, "canonicalDot"),
+        "/horizon/game/b|/horizon/game/b|/horizon/game/b"
     );
+    assert_eq!(host.unknown_host_calls(), vec![]);
 }
 
 #[test]

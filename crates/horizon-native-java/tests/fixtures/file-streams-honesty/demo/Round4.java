@@ -117,6 +117,7 @@ public class Round4 {
       String longPath="hon4/"+"d/".repeat(2046)+"x";
       return quiet(()->Files.readString(Path.of("./hon4/s.txt")))
         +","+quiet(()->Files.exists(Path.of("hon4/./s.txt")))
+        +","+quiet(()->Files.exists(Path.of("hon4/none/../s.txt")))
         +","+quiet(()->Files.writeString(Path.of(longName),"x"))
         +","+quiet(()->new File(longPath).exists())
         +","+quiet(()->Files.newBufferedReader(Path.of("./hon4/missing")));

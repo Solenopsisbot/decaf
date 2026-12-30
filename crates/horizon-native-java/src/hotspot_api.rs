@@ -913,25 +913,16 @@ fn int_operand(args: &[Value], index: usize) -> Option<i64> {
 
 impl HostContext<'_, '_> {
     /// The file `path` names in the model, canonical, when the model answers for that path
-    /// (review round 3, `Runtime::io_path_answerable`: no NUL, no `..` or inner `.`, inside the
-    /// modelled roots, no regular file above it). `None` counts the call.
-    ///
-    /// `constructor`: a stream constructor that names its file. Its leading `./` is read
-    /// away (realpack-r13, `file_spelling_blind_member`): the stream is keyed by the
-    /// canonical path, and a failed open is counted here, never thrown with the path's text.
-    /// A text over PATH_MAX keeps its `./` and is counted (`strip_leading_dot_segments`).
-    fn stream_path(&mut self, value: Option<&Value>, constructor: bool) -> Option<String> {
+    /// (review round 3, `Runtime::io_path_answerable`: no NUL, no empty segment, `.` and `..`
+    /// only as the model's tree resolves them, inside the modelled roots, no regular file
+    /// above it). `None` counts the call.
+    fn stream_path(&mut self, value: Option<&Value>) -> Option<String> {
         let value = match value? {
             Value::Ref(None) => return None,
             value => value,
         };
         let raw = self.runtime.io_path_raw(value)?.to_owned();
-        let raw = if constructor {
-            crate::strip_leading_dot_segments(&raw)
-        } else {
-            raw.as_str()
-        };
-        if !self.runtime.io_path_answerable(raw) {
+        if !self.runtime.io_path_answerable(&raw) {
             return None;
         }
         self.runtime.io_path_of(value)
@@ -1114,7 +1105,7 @@ impl HostContext<'_, '_> {
         let owner = m.owner.as_str();
         let desc = m.descriptor.as_str();
         if constructor {
-            let path = self.stream_path(args.first(), true);
+            let path = self.stream_path(args.first());
             let charset_ok = |index: usize| matches!(args.get(index), Some(Value::Ref(Some(marker))) if marker == UTF8_MARKER);
             let flag = |index: usize| int_operand(args, index).is_some_and(|flag| flag != 0);
             let named =
@@ -1182,11 +1173,7 @@ impl HostContext<'_, '_> {
             // no options, or a set the model's create-or-truncate open answers exactly
             // (`CREATE` and `TRUNCATE_EXISTING`, with any of `WRITE`, `SYNC`, `DSYNC`,
             // `SPARSE`: Sound Physics' configs). Anything else is counted.
-            let path = match self.runtime.io_session_dot_path(m, args) {
-                // Plain text that rule 2 accepts is already canonical.
-                Some(plain) => self.runtime.io_path_answerable(&plain).then_some(plain),
-                None => self.stream_path(args.first(), false),
-            };
+            let path = self.stream_path(args.first());
             let default_open = args
                 .get(1)
                 .is_some_and(|options| self.runtime.io_empty_array(options));
@@ -3198,7 +3185,8 @@ mod tests {
             "config",
             "/tmp/config",
             "config/missing/file",
-            "config/./file",
+            "config/missing/../file",
+            "config/parent-file/../file",
             "config/parent-file",
             "config/parent-file/file",
             "config/unknown",
@@ -3229,6 +3217,11 @@ mod tests {
         );
         assert_eq!(ctx.copy_resource_if_missing(key, "QUI=").unwrap(), None);
         assert_eq!(ctx.runtime.io_file_bytes[key], [0, 255]);
+        // A proven dot segment names the same new file.
+        let dotted = ctx.copy_resource_if_missing("./config/dotted.toml", "AP8=");
+        assert_eq!(dotted.unwrap(), Some(Value::Long(2)));
+        let made = "/horizon/game/config/dotted.toml";
+        assert_eq!(ctx.runtime.io_file_bytes[made], [0, 255]);
         assert_eq!(ctx.file_epoch(), (false, None));
         ctx.mark_path_unknown("/");
         assert_eq!(
@@ -3399,16 +3392,21 @@ mod tests {
             (source, "/horizon/game/config/from"),
             (source, "config"),
             (source, "other"),
-            (source, "config/./to"),
+            (source, "config/sub/../to"),
+            (source, "config/./from"),
             (source, "config/sub/to"),
             (source, "config/parent-file/child"),
             (source, "/tmp/to"),
             ("config/missing", target),
             ("config/alias", target),
             (source, "config/alias"),
-            ("config/../config/from", target),
+            ("config/sub/../from", target),
         ] {
             assert!(!ctx.can_move_atomic_sibling(src, dst), "{src} to {dst}");
+        }
+        // `rename` resolves these as it does the plain spellings.
+        for (src, dst) in [(source, "config/./to"), ("config/../config/from", target)] {
+            assert!(ctx.can_move_atomic_sibling(src, dst), "{src} to {dst}");
         }
         assert_eq!(
             ctx.host().resource_stream_peek("parent-resource"),
@@ -3969,31 +3967,23 @@ mod tests {
         assert!(ctx.file_epoch().0, "the epoch itself stays");
     }
 
-    /// Everything but the one spelling of an owned path stays counted. No epoch here, so the
-    /// path rule alone decides.
+    /// A dot segment the tree does not prove stays counted: across a directory the model
+    /// does not hold, leaving the modelled roots, absolute into `mods/`, or beside an empty
+    /// segment. No epoch here, so the path rule alone decides.
     #[test]
-    fn an_inner_dot_outside_the_session_spelling_is_counted() {
+    fn an_unproven_dot_segment_on_a_session_path_is_counted() {
         for path in [
-            "/horizon/game/./config",
             "/horizon/game/./config/",
-            "/horizon/game/./config/other",
-            "/horizon/game/./config/voice2",
-            "/horizon/game/./config/plain.properties",
             "/horizon/game/./mods/voice",
-            "/horizon/game/././config/voice",
-            "/horizon/game/./config/./voice",
             "/horizon/game/./config/voice/.",
             "/horizon/game/./config/voice/./a",
             "/horizon/game/./config/voice//a",
-            "/horizon/game/./config/../config/voice",
             "/horizon/game/./config/voice/../voice",
             "/horizon/game/./config/voice/..",
             "/horizon/game/./config//voice",
             "/horizon/game/../game/config/voice",
-            "/horizon/game/config/./voice",
             "/horizon/./game/config/voice",
             "/./horizon/game/config/voice",
-            "config/./voice",
             "/tmp/./config/voice",
             "/home/game/./config/voice",
         ] {
@@ -4005,7 +3995,32 @@ mod tests {
             let opened = dot_open(&mut session.enter(), path, SAVE);
             assert_eq!(opened, None, "{path}");
         }
-        // The other members keep counting it, on a file that exists.
+    }
+
+    /// Every other spelling of the same files is answered, as the plain one is.
+    #[test]
+    fn a_proven_dot_segment_answers_as_the_plain_path_does() {
+        for path in [
+            "/horizon/game/./config",
+            "/horizon/game/./config/other",
+            "/horizon/game/./config/voice2",
+            "/horizon/game/./config/plain.properties",
+            "/horizon/game/././config/voice",
+            "/horizon/game/./config/./voice",
+            "/horizon/game/./config/../config/voice",
+            "/horizon/game/config/./voice",
+            "config/./voice",
+            "./config/other",
+        ] {
+            let plain = host_path::sandbox_canonical(path);
+            let expected = dot_call(&mut dot_session(), EXISTS, &plain);
+            assert!(expected.is_some(), "{plain}");
+            assert_eq!(
+                dot_call(&mut dot_session(), EXISTS, path),
+                expected,
+                "{path}"
+            );
+        }
         for call in [
             (
                 "isDirectory",
@@ -4014,17 +4029,14 @@ mod tests {
             ("readString", "(Ljava/nio/file/Path;)Ljava/lang/String;"),
             ("deleteIfExists", "(Ljava/nio/file/Path;)Z"),
             (
-                "createDirectory",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",
-            ),
-            (
                 "newInputStream",
                 "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
             ),
         ] {
             let answer = dot_call(&mut dot_session(), call, DOT_FILE);
-            assert_eq!(answer, None, "{call:?}");
+            assert!(answer.is_some(), "{call:?}");
         }
+        // An open the model does not answer for the plain path stays counted.
         let refused: [&[&str]; 4] = [
             &["CREATE"],
             &["READ"],
@@ -4036,6 +4048,37 @@ mod tests {
             let opened = dot_open(&mut session.enter(), DOT_FILE, options);
             assert_eq!(opened, None, "{options:?}");
         }
+    }
+
+    /// The directory a `..` leaves must be known: a counted call may have put a file or a
+    /// link there, and the canonical path does not pass through it.
+    #[test]
+    fn a_dot_dot_out_of_an_unknown_directory_is_counted() {
+        let path = "/horizon/game/config/sub/../flat.properties";
+        for (mark, answered) in [
+            (None, true),
+            (Some("/horizon/game/config/sub"), false),
+            (Some("/horizon/game/config/sub/below"), true),
+        ] {
+            let mut session = dot_session();
+            let made = dot_call(&mut session, CREATE_DIRECTORIES, "/horizon/game/config/sub");
+            assert!(made.is_some());
+            if let Some(mark) = mark {
+                session.enter().mark_path_unknown(mark);
+            }
+            let answer = dot_call(&mut session, EXISTS, path);
+            assert_eq!(answer.is_some(), answered, "{mark:?}");
+        }
+        // Under the epoch the session's own file stays known, but `config/sub` is not the
+        // session's.
+        let mut session = dot_session();
+        dot_call(&mut session, CREATE_DIRECTORIES, "/horizon/game/config/sub").unwrap();
+        session.enter().note_counted_call(
+            &io_member("demo/Plugin", "skipped", "()V"),
+            OperandTier::Other,
+        );
+        assert_eq!(dot_call(&mut session, EXISTS, path), None);
+        assert!(dot_call(&mut session, EXISTS, DOT_FILE).is_some());
     }
 
     /// Without the declaration, after a mark, over a regular file, or past PATH_MAX as written,
@@ -4064,9 +4107,11 @@ mod tests {
         assert_eq!(dot_call(&mut session, EXISTS, DOT_FILE), None);
         assert_eq!(dot_open(&mut session.enter(), DOT_FILE, SAVE), None);
 
+        // Without the declaration the dotted text is answered as the plain one is.
         let routes = Arc::new(Routes::default());
         let mut undeclared = HostSession::new(NativeJar::default(), StdHost::new(), routes);
-        assert_eq!(dot_call(&mut undeclared, EXISTS, DOT_FOLDER), None);
+        let absent = Some(Value::Int(0));
+        assert_eq!(dot_call(&mut undeclared, EXISTS, DOT_FOLDER), absent);
 
         // `createDirectories` on a regular file throws with the path's text.
         let answer = dot_call(&mut dot_session(), CREATE_DIRECTORIES, DOT_FILE);

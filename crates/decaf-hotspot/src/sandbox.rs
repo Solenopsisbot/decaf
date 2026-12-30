@@ -3072,7 +3072,7 @@ mod tests {
             ("r4Epoch", 1),
             ("r4NullPath", 1),
             ("r4SurrogateFile", 1),
-            ("r4StrictPaths", 2),
+            ("r4StrictPaths", 1),
             // Review round 6: a counted `String`, `byte[]` or `List` (a directory read, or a
             // read after the epoch).
             ("r6DeleteOnClose", 1),
@@ -3278,10 +3278,10 @@ mod tests {
             ),
             (
                 "r4StrictPaths",
-                "decaf.rt.Refused|decaf.rt.Refused",
+                "opened|decaf.rt.Refused",
                 &[(
                     "java/nio/file/Files#readString(Ljava/nio/file/Path;)Ljava/lang/String;",
-                    2,
+                    1,
                 )],
                 None,
             ),

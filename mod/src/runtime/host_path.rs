@@ -66,7 +66,8 @@ pub(crate) fn sandbox_absolute(path: &str) -> String {
 
 /// Lexically resolve dot segments for the sandbox's canonical path. No
 /// symlinks exist in this backend, so Java's realpath result is this lexical
-/// form for paths that exist.
+/// form for paths the kernel can walk. A file call is answered for a `.` or
+/// `..` only after `Runtime::io_dot_segments_resolve` showed it can.
 pub(crate) fn sandbox_canonical(path: &str) -> String {
     let absolute = sandbox_absolute(path);
     let mut parts: Vec<&str> = Vec::new();
@@ -84,10 +85,10 @@ pub(crate) fn sandbox_canonical(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Whether `raw`, a path's text as Java holds it, is spelled so that folding it
-/// ([`sandbox_canonical`]) drops nothing: no empty, `.` or `..` segment, no NUL and no
-/// U+FFFD, and within Linux's `NAME_MAX` and `PATH_MAX`.
-pub(crate) fn strictly_spelled(raw: &str) -> bool {
+/// Whether `raw`, a path's text as Java holds it, is one the kernel takes segment by
+/// segment: no empty segment, no NUL and no U+FFFD, and within Linux's `NAME_MAX` and
+/// `PATH_MAX` as written. It may hold `.` and `..` segments ([`dotted`]).
+pub(crate) fn well_formed(raw: &str) -> bool {
     const NAME_MAX: usize = 255;
     const PATH_MAX: usize = 4095;
     if raw.is_empty() || raw.contains(['\0', '\u{fffd}']) || raw.len() > PATH_MAX {
@@ -96,7 +97,24 @@ pub(crate) fn strictly_spelled(raw: &str) -> bool {
     let body = raw.strip_prefix('/').unwrap_or(raw);
     !body
         .split('/')
-        .any(|segment| matches!(segment, "" | "." | "..") || segment.len() > NAME_MAX)
+        .any(|segment| segment.is_empty() || segment.len() > NAME_MAX)
+}
+
+/// Whether `raw` holds a `.` or `..` segment.
+pub(crate) fn dotted(raw: &str) -> bool {
+    raw.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+/// Whether `raw`'s last segment is `.` or `..`: the text then names a directory through
+/// itself, which `rmdir` and `unlink` refuse where they take the directory's own name.
+pub(crate) fn ends_in_dot(raw: &str) -> bool {
+    matches!(raw.rsplit('/').next(), Some("." | ".."))
+}
+
+/// [`well_formed`] with no `.` or `..` segment: folding it ([`sandbox_canonical`]) drops
+/// nothing.
+pub(crate) fn strictly_spelled(raw: &str) -> bool {
+    well_formed(raw) && !dotted(raw)
 }
 
 /// Recover the caller-facing spelling for an absolute sandbox path in an

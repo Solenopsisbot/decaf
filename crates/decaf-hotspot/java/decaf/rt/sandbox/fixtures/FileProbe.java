@@ -1067,7 +1067,7 @@ public final class FileProbe {
                 + opened(() -> Files.write(Path.of("config/h6-fs-r4lines.txt"), java.util.List.of("a", "b")));
     }
 
-    /** Rule 2: a leading `./` is counted (R3-M2's message), as is a 256-byte name. */
+    /** A leading `./` is answered ("Dot segments"); a 256-byte name is counted. */
     public static String r4StrictPaths() throws Exception {
         Files.writeString(Path.of("config/h6-fs-r4s.txt"), "s");
         return opened(() -> Files.readString(Path.of("./config/h6-fs-r4s.txt"))) + "|"
