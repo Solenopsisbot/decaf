@@ -10719,6 +10719,7 @@ mod tests {
                 });
                 value_objects(env);
                 call(env, "checkInherited", "()V", &[]);
+                call(env, "checkFastPaths", "()V", &[]);
                 with(|s| {
                     // The static inherited call was counted once, under its symbolic
                     // owner rather than the declaration's.

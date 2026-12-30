@@ -1368,4 +1368,52 @@ public final class BridgeProbe {
         });
         return t;
     }
+
+    /** Regression checks for {@code Bridge.describe}, 8-slot {@code Lookup.recent}, and {@code SymbolicCall.route}. */
+    static void checkFastPaths() throws Exception {
+        check(Bridge.describe(Integer.valueOf(7)) == -1L, "describe Integer");
+        check(Bridge.describe(Long.valueOf(7L)) == -2L, "describe Long");
+        check(Bridge.describe(Double.valueOf(7.0)) == -3L, "describe Double");
+        check(Bridge.describe(Float.valueOf(7.0f)) == -4L, "describe Float");
+        check(Bridge.describe(Boolean.TRUE) == -5L, "describe Boolean");
+        check(Bridge.describe(Short.valueOf((short) 7)) == -6L, "describe Short");
+        check(Bridge.describe(Byte.valueOf((byte) 7)) == -7L, "describe Byte");
+        check(Bridge.describe(Character.valueOf('a')) == -8L, "describe Character");
+
+        // A non-box Number subclass must NOT be misclassified as a primitive box.
+        java.math.BigInteger big = new java.math.BigInteger("12345678901234567890");
+        check(Bridge.describe(big) == Bridge.MINT, "BigInteger must not be described as a primitive box");
+        long bigId = Bridge.linkHandle(big);
+        check(bigId > 0L && Bridge.describe(big) == bigId, "linked BigInteger describes as its handle");
+        Reference.reachabilityFence(big);
+
+        // 8 distinct objects cycle cleanly through Lookup.recent (slot 0 fast path + slots 1..7 move-to-front).
+        Object[] eight = new Object[8];
+        long[] ids = new long[8];
+        for (int i = 0; i < 8; i++) {
+            eight[i] = new Object();
+            ids[i] = Bridge.linkHandle(eight[i]);
+            check(ids[i] > 0L, "linkHandle positive");
+        }
+        // Repeat slot 0 hit and full 8-object cycle.
+        check(Bridge.describe(eight[7]) == ids[7], "slot 0 repeat hit");
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < 8; i++) {
+                check(Bridge.describe(eight[i]) == ids[i], "8-object recent cache round " + round + " slot " + i);
+                check(Bridge.linkHandle(eight[i]) == ids[i], "8-object linkHandle round " + round + " slot " + i);
+            }
+        }
+        Reference.reachabilityFence(eight);
+
+        // SymbolicCall dispatch-thread fast path and worker-thread isolation.
+        check(!SymbolicCall.parked(), "dispatch thread not parked");
+        check(SymbolicCall.route(42) == 42, "dispatch route direct");
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            int workerRoute = pool.submit(() -> {
+                if (SymbolicCall.parked()) return -1;
+                return SymbolicCall.route(99);
+            }).get();
+            check(workerRoute == 99, "worker route direct");
+        }
+    }
 }
