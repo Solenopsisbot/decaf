@@ -160,8 +160,20 @@ public final class Rewrite {
         // Stage 1 (M11'/M20): `toString()` / String-returning formatters & sinks pass through
         // the same guards for direct calls and method references.
         return handleConversion(i) || gameInterface(i) || site(i).action != Action.PASS || getClassCall(i)
-                || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null
-                || watched(i) != null;
+                || memoryPrinterConstructor(i) || checkedStringResult(i) || stringSink(i) != null;
+    }
+
+    /**
+     * Whether {@link LoaderWatch} looks at the operands of {@code element}. It changes nothing the
+     * call does, so it is no part of {@link #needs}, which says where a call must stay as the
+     * boundary writes it: only the methods to rewrite ask this.
+     */
+    public boolean watches(CodeElement element) {
+        return switch (element) {
+            case InvokeInstruction i -> watched(i) != null;
+            case InvokeDynamicInstruction i -> watchedReference(i) != null;
+            default -> false;
+        };
     }
 
     /** The operands of a call that may be the mod loader, and the class its member is declared in. */
@@ -218,7 +230,7 @@ public final class Rewrite {
     }
 
     public boolean needsInvokeDynamic(InvokeDynamicInstruction i) {
-        return deniedBootstrap(i) || lambdaSite(i) != null || watchedReference(i) != null;
+        return deniedBootstrap(i) || lambdaSite(i) != null;
     }
 
     public boolean needs(CodeElement element) {

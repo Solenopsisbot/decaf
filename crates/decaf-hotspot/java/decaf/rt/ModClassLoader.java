@@ -1651,6 +1651,7 @@ public class ModClassLoader extends net.fabricmc.loader.impl.mrj.AbstractSecureC
             if (!found) {
                 for (CodeElement e : opt.get()) {
                     if (sandbox.fastNeeds(e)
+                            || sandbox.watches(e)
                             || needsCustomRewrite(e)
                             || e instanceof InvokeDynamicInstruction idi && (isLambda(idi) || sandbox.needsInvokeDynamic(idi))
                             || e instanceof InvokeInstruction call
