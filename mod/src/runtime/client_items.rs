@@ -493,11 +493,14 @@ impl StdHost {
         if let Some(id) = object.strip_prefix(EFFECT_HOLDER) {
             return Some(match (name, returns) {
                 ("value", _) => Some(marker(format!("{MOB_EFFECT}{id}"))),
-                ("is", "Z") => {
-                    Some(flag(args.first().is_some_and(|a| {
-                        crate::runtime::game_object::text(a).is_some_and(|a| a == object)
-                    })))
-                }
+                // `Holder.is(Holder)` of two of these. A tag key asks what the tag holds, which
+                // nothing here knows, and no other argument says which effect it names: all are
+                // counted, never answered false.
+                ("is", "Z") => args
+                    .first()
+                    .and_then(crate::runtime::game_object::text)
+                    .filter(|other| other.starts_with(EFFECT_HOLDER))
+                    .map(|other| flag(other == object)),
                 ("getRegisteredName", _) => Some(marker(id.to_owned())),
                 _ => None,
             });
@@ -743,6 +746,32 @@ mod tests {
         host.note_block_item_map_replaced();
         assert_eq!(answer(&mut host, wall), Some(None));
         assert_eq!(answer(&mut host, torch), Some(Some(marker(torch))));
+    }
+
+    /// An effect holder compares with another, and a tag of the effect is not answered: `false`
+    /// would claim the effect is outside a tag nobody read.
+    #[test]
+    fn an_effect_holders_tags_are_not_answered() {
+        let mut host = StdHost::new();
+        let frame = ClientSnapshot::default();
+        let speed = format!("{EFFECT_HOLDER}minecraft:speed");
+        let is = MethodRef {
+            owner: "net/minecraft/core/Holder".into(),
+            name: "is".into(),
+            descriptor: "(Lnet/minecraft/tags/TagKey;)Z".into(),
+        };
+        let mut ask =
+            |arg: Value| host.client_item_answer(&speed, &frame, &is, std::slice::from_ref(&arg));
+        assert_eq!(ask(marker(speed.clone())), Some(Some(flag(true))));
+        let haste = marker(format!("{EFFECT_HOLDER}minecraft:haste"));
+        assert_eq!(ask(haste), Some(Some(flag(false))));
+        let tag = crate::runtime::host_ids::tag_key(
+            &crate::runtime::host_ids::registry_key_of("minecraft:mob_effect"),
+            &crate::runtime::host_ids::identifier_of_text("demo:beneficial"),
+            Some("demo:beneficial".into()),
+        );
+        assert_eq!(ask(tag), Some(None));
+        assert_eq!(ask(Value::Ref(None)), Some(None));
     }
 
     #[test]

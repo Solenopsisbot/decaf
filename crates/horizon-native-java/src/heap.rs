@@ -4008,6 +4008,8 @@ mod tests {
             // M1: the launch's plugin decisions (mixin and target names) and their generation.
             "launch_mixin_decisions",
             "launch_mixin_generation",
+            // Whether jar tag files are all that binds tags: a flag, no objects.
+            "tags_from_jar_files",
         ];
         let debug = format!("{:#?}", StdHost::new());
         let fields: BTreeSet<&str> = debug

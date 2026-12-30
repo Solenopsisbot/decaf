@@ -1166,7 +1166,10 @@ fn general_recipe_codec_matching_transmute_and_menu_match_mc263_oracle() {
         r#"{"schemaVersion":1,"id":"demo","version":"1.0","entrypoints":{"main":"demo.Probe"}}"#,
         extra,
     );
-    let mut host = fixture.jar.seed_host(StdHost::new());
+    // The oracle's launch binds tags from the jar's files alone, so the test says so.
+    let mut host = fixture
+        .jar
+        .seed_host(StdHost::new().with_tags_from_jar_files());
     fixture
         .jar
         .execute("demo.Probe", None, "main", &mut host)
@@ -1595,7 +1598,8 @@ public final class LayerProbe {
     );
 
     // Link BOTH jars without calling seed_host: recipes and tags load from linked jar layers in order.
-    let mut host = StdHost::new();
+    // Nothing but these jars' files binds tags here, so the test says so.
+    let mut host = StdHost::new().with_tags_from_jar_files();
     host.link_jar("base_mod", &base_fixture.jar).unwrap();
     host.link_jar("override_mod", &override_fixture.jar)
         .unwrap();
@@ -1989,7 +1993,10 @@ public final class PackOrderProbe {
     );
 
     // Seed `mod_b` as primary jar, then link in deliberately scrambled order: mod_c, mod_a, mod_z, mod_x, mod_y.
-    let mut host = mod_b.jar.seed_host(StdHost::new());
+    // The oracle's launch binds tags from these jars' files alone, so the test says so.
+    let mut host = mod_b
+        .jar
+        .seed_host(StdHost::new().with_tags_from_jar_files());
     host.link_jar("link-first-c", &mod_c.jar).unwrap();
     host.link_jar("link-second-a", &mod_a.jar).unwrap();
     host.link_jar("link-third-z", &mod_z.jar).unwrap();

@@ -413,6 +413,9 @@ pub(crate) fn instance_call(
             if reg != "minecraft:item" {
                 return Some(Ok(Value::Int(0)));
             }
+            if !host.tags_from_jar_files {
+                return Some(host.unknown_host_call(r));
+            }
             let matched = resolve_item_tag(host, &loc)
                 .is_some_and(|members| members.contains(data.item_id.as_str()));
             Some(Ok(Value::Int(i32::from(matched))))

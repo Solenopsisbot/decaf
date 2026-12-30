@@ -703,11 +703,15 @@ generation moves on at `restoreFrom` and at logout, as a new `ServerPlayer` woul
   empty. `isShiftKeyDown()` of any listed player is that player's own shift-key flag as the game read it for the
   firing (`facade_stance.rs`); a player it gave none for refuses. While `PlayerBlockBreakEvents.BEFORE` runs, the breaking player's
   `entityTags()` is one live set per body that answers `contains`, `size` and `isEmpty` from the game's saved tags;
-  its order, copies and writes refuse (`facade_tags.rs`). The state argument's `is(TagKey)` answers there from the
-  block tags the live server binds as the break starts (Lootr's `#lootr:prevent_break`); a tag it does not bind
-  refuses rather than answering false (`facade_block_tags.rs`). `getMainHandItem()` answers there only for a listener proven to
-  keep no stack, on HotSpot (FallingTree's, by its classes' SHA-256): the item, its live tags, its durability and
-  whether it is the right tool for an oak log (`facade_break_hand.rs`). `isInvisibleTo(player)` between listed players follows
+  its order, copies and writes refuse (`facade_tags.rs`). The state argument's `is(TagKey)` is counted:
+  the game server's tags are not the ones Fabric binds (its `c:` tags are NeoForge's, and mods' additions and tag
+  aliases are missing), so it answers only under `EventContext::tags_proven`, which no embedder sets
+  (`facade_block_tags.rs`). The same holds for the clicked stack's `is(TagKey)` (`facade_held.rs`), and for the
+  breaking hand's `is(TagKey)` and `isCorrectToolForDrops` (`facade_break_hand.rs`). A jar's own stacks,
+  templates and ingredients answer tag membership only where the caller says the jars' tag files are all that binds
+  tags (`StdHost::with_tags_from_jar_files`), which no embedder does. `getMainHandItem()` answers there only for a listener proven to
+  keep no stack, on HotSpot (FallingTree's, by its classes' SHA-256): the item and its durability (the two tag
+  reads above are counted) (`facade_break_hand.rs`). `isInvisibleTo(player)` between listed players follows
   vanilla's order (a spectating viewer, a shared team that sees friendly invisibles, the target's flag) from facts read
   the same way (`facade_visibility.rs`); one it needs and the game did not settle refuses. `isSpectator()` of any
   listed player is that player's own mode from the same facts; an unread mode refuses rather than answering false. During an attack on a `minecraft:item_frame` or `minecraft:glow_item_frame`, the target's `getItem()`,

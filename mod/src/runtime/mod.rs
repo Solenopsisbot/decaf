@@ -5329,6 +5329,9 @@ pub struct StdHost {
     /// Whether `BuiltInRegistries.WRITABLE_REGISTRY` still takes entries, as the embedder says
     /// ([`Self::set_root_registry_open`]). `None` for a host nobody told, which has no such rule.
     root_registry_open: Option<bool>,
+    /// Whether vanilla's and the linked jars' tag files are all that binds this host's tags
+    /// ([`Self::with_tags_from_jar_files`]).
+    tags_from_jar_files: bool,
     /// A `FabricRegistryBuilder.buildAndRegister` the file epoch has not answered for yet
     /// (`StdHost::unproven_registration_effects`). It writes the root registry and leaves no
     /// row in `registrations`.
@@ -5913,6 +5916,7 @@ impl StdHost {
             block_entity_holders: Vec::new(),
             root_add_hooks_exposed: false,
             root_registry_open: None,
+            tags_from_jar_files: false,
             unaccounted_root_build: false,
             registry_add_hooks: BTreeMap::new(),
             unseen_registrar: None,
@@ -7681,6 +7685,17 @@ impl StdHost {
     /// Whether the launch is a dedicated server's ([`Self::with_environment_type`]).
     pub fn is_dedicated_server(&self) -> bool {
         self.environment_type == "SERVER"
+    }
+
+    /// Let the tag files of vanilla and the linked jars stand for the tags this host's game
+    /// binds, so that a tag membership read of a jar's own stack or ingredient answers from them.
+    /// Only for a caller that builds the whole launch and knows nothing else binds them. A game
+    /// does more: its world's data packs, Fabric's tag aliases and convention tags, mods that are
+    /// not linked and code that edits tags as they load. So no embedder that runs a game calls
+    /// this, and its tag reads are counted.
+    pub fn with_tags_from_jar_files(mut self) -> Self {
+        self.tags_from_jar_files = true;
+        self
     }
 
     /// Decaf-on-HotSpot: the run's Fabric mods are exactly the set the real Fabric Loader

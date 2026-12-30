@@ -1563,6 +1563,12 @@ pub(crate) fn decode_ingredient_json(
                         "Invalid tag identifier: {text}"
                     )));
                 };
+                // Whether the tag exists is a fact of the bound tags too.
+                if !host.tags_from_jar_files {
+                    return Err(DecodeError::Unmodelled(format!(
+                        "the bound item tags are not known: {text}"
+                    )));
+                }
                 if resolve_item_tag(host, &tag_id).is_none() {
                     return Err(DecodeError::Invalid(format!(
                         "Missing tag: '{tag_id}' in 'minecraft:item'"
@@ -2027,6 +2033,10 @@ pub(crate) fn ingredient_test(
     spec: &IngredientSpec,
     stack: &Value,
 ) -> Option<bool> {
+    // `stack.is(values)`: what a tag holds, and whether it holds air.
+    if matches!(spec, IngredientSpec::Tag(_)) && !host.tags_from_jar_files {
+        return None;
+    }
     if is_empty_stack_handle(stack) {
         return Some(false);
     }
@@ -2462,11 +2472,16 @@ fn stack_instance_call_empty(
                 return Some(Err(tags_not_bound()));
             }
             let (registry, id) = tag_key_parts(args.first()?)?;
-            let tagged = registry == "minecraft:item"
-                && match resolve_item_tag_checked(host, &id) {
+            // Another registry's key is in no item's tags, whatever binds them.
+            let tagged = registry == "minecraft:item" && {
+                if !host.tags_from_jar_files {
+                    return Some(host.unknown_host_call(r));
+                }
+                match resolve_item_tag_checked(host, &id) {
                     Ok(members) => members.is_some_and(|set| set.contains("minecraft:air")),
                     Err(error) => return Some(Err(error)),
-                };
+                }
+            };
             Value::Int(i32::from(tagged))
         }
         ("getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;") => {
@@ -2693,15 +2708,19 @@ fn live_stack_instance_call(
             if item_tags_unbound(host) {
                 return Some(Err(tags_not_bound()));
             }
+            let (reg, loc) = tag_key_parts(args.first()?)?;
+            // Another registry's key is in no item's tags, whatever binds them.
+            if reg != "minecraft:item" {
+                return Some(Ok(Value::Int(0)));
+            }
+            // An empty stack asks for air, which a data pack may put into a tag.
+            if !host.tags_from_jar_files {
+                return Some(host.unknown_host_call(r));
+            }
             if live.is_empty() {
                 return Some(Ok(Value::Int(0)));
             }
             let item_id = live.resolved_item_id(host)?;
-            let arg = args.first()?;
-            let (reg, loc) = tag_key_parts(arg)?;
-            if reg != "minecraft:item" {
-                return Some(Ok(Value::Int(0)));
-            }
             match resolve_item_tag_checked(host, &loc) {
                 Ok(members) => {
                     let matched = members.is_some_and(|set| set.contains(&item_id));
@@ -3138,6 +3157,9 @@ fn ingredient_instance_call(
             let empty = match &spec {
                 IngredientSpec::Items(ids) => ids.is_empty(),
                 IngredientSpec::Tag(tag_id) => {
+                    if !host.tags_from_jar_files {
+                        return None;
+                    }
                     resolve_item_tag(host, tag_id).is_none_or(|set| set.is_empty())
                 }
             };
@@ -4931,7 +4953,7 @@ mod tests {
             (true, thrown.to_owned()),
             (false, format!("{:?}", Value::Int(0))),
         ] {
-            let mut host = StdHost::new();
+            let mut host = StdHost::new().with_tags_from_jar_files();
             host.set_root_registry_open(open);
             let args = std::slice::from_ref(&tag);
             assert_eq!(empty_asks(&mut host, &r, args), (answer, false), "{open}");
@@ -4957,6 +4979,115 @@ mod tests {
         host.set_root_registry_open(true);
         host.install_game_mixins(crate::GameMixins::Pending);
         assert!(empty_asks(&mut host, &r, &[tag]).1);
+    }
+
+    /// A game binds more than the jar files say (other mods, tag aliases, the world's packs), so
+    /// no read of a jar's own stack, template or ingredient answers from them unless the host's
+    /// builder says that nothing else binds its tags. Members and non-members are both refused.
+    #[test]
+    fn jar_tag_files_answer_only_where_nothing_else_binds_tags() {
+        let method = |owner: &str, name: &str, descriptor: &str| MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        let planks = crate::host_ids::tag_key(
+            &crate::host_ids::registry_key_of("minecraft:item"),
+            &crate::host_ids::identifier_of_text("minecraft:planks"),
+            Some("minecraft:planks".into()),
+        );
+        let other_registry = crate::host_ids::tag_key(
+            &crate::host_ids::registry_key_of("minecraft:block"),
+            &crate::host_ids::identifier_of_text("minecraft:planks"),
+            Some("minecraft:planks".into()),
+        );
+        for said in [false, true] {
+            let mut host = StdHost::new();
+            if said {
+                host = host.with_tags_from_jar_files();
+            }
+            // What answers, and whether it was counted.
+            let ask = |host: &mut StdHost, r: &MethodRef, receiver: &Value, args: &[Value]| {
+                let before = host.unknown_host_call_count();
+                let answer = host.invoke_instance(r, receiver, args).unwrap();
+                (answer, host.unknown_host_call_count() > before)
+            };
+            let exact = |member: bool| (Value::Int(i32::from(member)), false);
+            let check = |read: (Value, bool), member: bool, what: &str| {
+                if said {
+                    assert_eq!(read, exact(member), "{what}");
+                } else {
+                    assert!(read.1, "{what}: {read:?}");
+                }
+            };
+
+            let is = method(ITEM_STACK, "is", TAG_TEST);
+            for (item, member) in [("minecraft:oak_planks", true), ("minecraft:stick", false)] {
+                let stack = host.recipes.alloc_stack(LiveStack::from_item_id(
+                    item.into(),
+                    1,
+                    ComponentPatch::default(),
+                ));
+                let read = ask(&mut host, &is, &stack, std::slice::from_ref(&planks));
+                check(read, member, item);
+                // Another registry's key is in no item's tags, whatever binds them.
+                let read = ask(
+                    &mut host,
+                    &is,
+                    &stack,
+                    std::slice::from_ref(&other_registry),
+                );
+                assert_eq!(read, exact(false), "{item}");
+
+                let test = method(
+                    INGREDIENT,
+                    "test",
+                    "(Lnet/minecraft/world/item/ItemStack;)Z",
+                );
+                let tagged = host
+                    .recipes
+                    .alloc_ingredient(IngredientSpec::Tag("minecraft:planks".into()));
+                let read = ask(&mut host, &test, &tagged, std::slice::from_ref(&stack));
+                check(read, member, "Ingredient.test");
+
+                let template = host.recipes.alloc_template(TemplateData::bound(
+                    item.into(),
+                    1,
+                    ComponentPatch::default(),
+                ));
+                let is = method("net/minecraft/world/item/ItemStackTemplate", "is", TAG_TEST);
+                let read = ask(&mut host, &is, &template, std::slice::from_ref(&planks));
+                check(read, member, "ItemStackTemplate.is");
+            }
+            let tagged = host
+                .recipes
+                .alloc_ingredient(IngredientSpec::Tag("minecraft:planks".into()));
+            let empty = method(INGREDIENT, "isEmpty", "()Z");
+            check(
+                ask(&mut host, &empty, &tagged, &[]),
+                false,
+                "Ingredient.isEmpty",
+            );
+            let nothing = crate::menu_models::empty_stack();
+            let read = ask(&mut host, &is, &nothing, std::slice::from_ref(&planks));
+            check(read, false, "EMPTY.is");
+
+            // Decoding a tag: whether it exists is a fact of the bound tags.
+            for tag in ["#minecraft:planks", "#demo:no_such_tag"] {
+                let input = crate::dfu_codec::DfuInput::String(tag.into());
+                let decoded = decode_ingredient_json(&mut host, &input);
+                match (said, tag, decoded) {
+                    (true, "#minecraft:planks", Ok(_)) => {}
+                    (true, "#demo:no_such_tag", Err(DecodeError::Invalid(why))) => {
+                        assert!(why.starts_with("Missing tag"), "{why}");
+                    }
+                    (false, _, Err(DecodeError::Unmodelled(_))) => {}
+                    (_, _, decoded) => {
+                        panic!("{said} {tag}: {:?}", decoded.map_err(|e| e.to_string()))
+                    }
+                }
+            }
+        }
     }
 
     /// Round 13 B3: `host_object_equals` and `runtime_object_equals` must return `None` (counted)

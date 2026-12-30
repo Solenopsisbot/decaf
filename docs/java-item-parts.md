@@ -110,7 +110,8 @@ methods, and nothing in it names a mod.
    component: a jar type through its codec, and a vanilla type through the codec models the
    runtime has (counted otherwise). `getCount`, `getMaxStackSize`, `isEmpty`, `split`,
    `copyWithCount`, `isSameItemSameComponents` and `is(TagKey)` answer from the stack and the
-   server's tags. Writes come back as the part's `StackedOnOtherResult` `carried` and `clicked`
+   server's tags. (`is(TagKey)` cannot: the server's tags are not the ones Fabric binds, so it
+   counts until tags are built by Fabric's rules.) Writes come back as the part's `StackedOnOtherResult` `carried` and `clicked`
    edits.
 5. **A `Slot` façade over the clicked slot.** `getItem`, `safeInsert`, `tryRemove`, `mayPlace`,
    `mayPickup`, `allowModification` and `getMaxStackSize(ItemStack)` answer from the slot's rules
