@@ -6,6 +6,7 @@ import decaf.rt.Refused;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.util.Locale;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -22,8 +23,10 @@ import java.util.Set;
  * <p>Knot searches its own class path first, in this order: the libraries Loader makes visible
  * before the mods, the mods, the server game jar, the other libraries. Only when none of them
  * has the name does it ask the application class loader: the JDK's modules, then the launcher's
- * jars (the loader, ASM, Mixin). Decaf has the mods' jars and the same JDK. It does not have the
- * others, so it keeps their names ({@code loader/launch_classpath.rs}), never their bytes.
+ * jars (the loader, ASM, Mixin). The mods are every selected one, nested ones too, in the order
+ * of their ids ({@code fabric.debug.loadLate} moves some to the end), and Loader's own nested
+ * MixinExtras is one of them. Decaf has the other mods' jars and the same JDK. It does not have
+ * the rest, so it keeps their names ({@code loader/launch_classpath.rs}), never their bytes.
  *
  * <p>So an answer is given only where it is the reference launch's: a mod's entry from that
  * mod's jar, a JDK class from the JDK, and null or an empty enumeration only where no jar of the
@@ -43,7 +46,8 @@ final class ClassResources {
     static final Object UNANSWERED = new Object();
 
     // What a jar Decaf does not have may hold (loader/launch_classpath.rs).
-    private static final int EARLY = 1, LATE = 2, APP = 4, CLIENT = 8, GAME = 16, GAME_AREA = 32;
+    private static final int EARLY = 1, LATE = 2, APP = 4, CLIENT = 8, GAME = 16, GAME_AREA = 32,
+            LOADER_MOD = 64;
 
     private enum Where {
         /** No jar of the reference launch has the name. */
@@ -58,27 +62,42 @@ final class ClassResources {
         UNKNOWN
     }
 
-    private record Found(Where where, List<URL> mods, URL jdk) {
+    private record Found(Where where, List<URL> mods, List<URL> jdk) {
         static Found of(Where where) {
-            return new Found(where, List.of(), null);
+            return new Found(where, List.of(), List.of());
         }
     }
 
-    private static final class Boot {
-        static final Set<String> PACKAGES = packages();
+    /**
+     * {@code java} reads {@code JDK_JAVA_OPTIONS} and an embedded JVM does not, so a module option
+     * there would have the real launch resolve other modules than this JVM. Every other option of
+     * the launch is this JVM's too, and without one both resolve the same set.
+     */
+    private static final boolean MODULES_UNPROVEN = moduleOptions(System.getenv("JDK_JAVA_OPTIONS"));
 
-        private static Set<String> packages() {
-            var out = new HashSet<String>();
-            for (var module : ModuleLayer.boot().modules()) out.addAll(module.getPackages());
+    static boolean moduleOptions(String options) {
+        if (options == null) return false;
+        String lower = options.toLowerCase(Locale.ROOT);
+        return lower.contains("module") || lower.contains("@") || (" " + lower).contains(" -p");
+    }
+
+    /**
+     * What the JDK's modules answer for {@code name}, in the application class loader's order, or
+     * null when it cannot be told. The JDK itself is asked: it looks in the module of the name's
+     * package, under that module's encapsulation rules, and for a name outside every package in
+     * each module. What it finds on this JVM's class path is Decaf's, not the launch's.
+     */
+    private static List<URL> jdk(String name) {
+        if (MODULES_UNPROVEN) return null;
+        try {
+            var found = ClassLoader.getSystemClassLoader().getResources(name);
+            if (!found.hasMoreElements()) return List.of();
+            var out = new ArrayList<URL>();
+            for (URL url : Collections.list(found)) if (url.getProtocol().equals("jrt")) out.add(url);
             return out;
+        } catch (IOException e) {
+            return null;
         }
-    }
-
-    /** The JDK's own answer for {@code name}, or null: it looks only in the module of its package. */
-    private static URL jdk(String name) {
-        int slash = name.lastIndexOf('/');
-        if (slash < 0 || !Boot.PACKAGES.contains(name.substring(0, slash).replace('/', '.'))) return null;
-        return ClassLoader.getSystemClassLoader().getResource(name);
     }
 
     private static List<URL> mods(ModClassLoader mod, String name) {
@@ -95,17 +114,26 @@ final class ClassResources {
         var side = mod.referenceSide();
         boolean server = side == ModClassLoader.ReferenceSide.SERVER;
         boolean client = side == ModClassLoader.ReferenceSide.CLIENT;
-        int bits = server || client ? Boundary.launchSources(name) : 0;
+        // Another game, or another loader: what its class path holds before the mods is not known.
+        if (!server && !client) return Found.of(Where.UNKNOWN);
+        int bits = Boundary.launchSources(name);
         if ((bits & EARLY) != 0) return Found.of(Where.UNKNOWN);
+        boolean nested = (bits & LOADER_MOD) != 0;
         var mods = mods(mod, name);
-        if (!mods.isEmpty()) return new Found(Where.MODS, mods, null);
-        if (server && (bits & GAME) != 0) return Found.of(Where.THERE);
+        if (!mods.isEmpty()) {
+            var sources = mod.fabricSources();
+            // MixinExtras's copy comes first, or which jar's copy does is not known.
+            if (nested && !sources.beforeLoaderMod(mods) || mods.size() > 1 && sources.linked())
+                return Found.of(Where.THERE);
+            return new Found(Where.MODS, mods, List.of());
+        }
+        if (nested || server && (bits & GAME) != 0) return Found.of(Where.THERE);
         if (server && (bits & LATE) != 0 || client && (bits & (LATE | CLIENT | GAME_AREA)) != 0)
             return Found.of(Where.UNKNOWN);
         var jdk = jdk(name);
-        if (jdk != null) return new Found(Where.JDK, List.of(), jdk);
-        // Another game, or another loader: what else its class path holds is not known.
-        if (!server && !client || (bits & APP) != 0) return Found.of(Where.UNKNOWN);
+        if (jdk == null) return Found.of(Where.UNKNOWN);
+        if (!jdk.isEmpty()) return new Found(Where.JDK, List.of(), jdk);
+        if ((bits & APP) != 0) return Found.of(Where.UNKNOWN);
         return Found.of(Where.NOWHERE);
     }
 
@@ -114,14 +142,20 @@ final class ClassResources {
         var side = mod.referenceSide();
         boolean server = side == ModClassLoader.ReferenceSide.SERVER;
         boolean client = side == ModClassLoader.ReferenceSide.CLIENT;
-        int bits = server || client ? Boundary.launchSources(name) : 0;
-        if (server && (bits & (EARLY | GAME | LATE)) != 0
-                || client && (bits & (EARLY | LATE | CLIENT | GAME_AREA)) != 0) return Found.of(Where.UNKNOWN);
+        if (!server && !client) return Found.of(Where.UNKNOWN);
+        int bits = Boundary.launchSources(name);
+        if (server && (bits & (EARLY | GAME | LATE | LOADER_MOD)) != 0
+                || client && (bits & (EARLY | LATE | CLIENT | GAME_AREA | LOADER_MOD)) != 0)
+            return Found.of(Where.UNKNOWN);
         var mods = mods(mod, name);
-        if (!mods.isEmpty()) return new Found(Where.MODS, mods, null);
-        if (!server && !client || (bits & APP) != 0) return Found.of(Where.UNKNOWN);
+        if (!mods.isEmpty()) {
+            if (mods.size() > 1 && mod.fabricSources().linked()) return Found.of(Where.UNKNOWN);
+            return new Found(Where.MODS, mods, List.of());
+        }
+        if ((bits & APP) != 0) return Found.of(Where.UNKNOWN);
         var jdk = jdk(name);
-        return jdk == null ? Found.of(Where.NOWHERE) : new Found(Where.JDK, List.of(), jdk);
+        if (jdk == null) return Found.of(Where.UNKNOWN);
+        return jdk.isEmpty() ? Found.of(Where.NOWHERE) : new Found(Where.JDK, List.of(), jdk);
     }
 
     /** What the application class loader finds: the JDK and the launcher's jars, never a mod. */
@@ -129,7 +163,8 @@ final class ClassResources {
         boolean indexed = mod.referenceSide() != ModClassLoader.ReferenceSide.UNKNOWN;
         boolean launcher = !indexed || (Boundary.launchSources(name) & APP) != 0;
         var jdk = jdk(name);
-        if (jdk != null && !(every && launcher)) return new Found(Where.JDK, List.of(), jdk);
+        if (jdk == null) return Found.of(Where.UNKNOWN);
+        if (!jdk.isEmpty() && !(every && launcher)) return new Found(Where.JDK, List.of(), jdk);
         return Found.of(launcher ? Where.UNKNOWN : Where.NOWHERE);
     }
 
@@ -150,6 +185,12 @@ final class ClassResources {
         Class<?> type = null;
         if (!system && args[0] instanceof Class<?> c) {
             type = c;
+            if (asked == null) {
+                // `Class.resolveName` is the first to read the name: the JDK's own exception,
+                // with the message this launch's flags give it.
+                if (stream) c.getResourceAsStream(asked);
+                else c.getResource(asked);
+            }
             var element = DecafNames.element(c);
             // A class of a named module asks that module: the same JDK answers the same.
             if (element.getModule().isNamed()) {
@@ -160,7 +201,6 @@ final class ClassResources {
             } else if (launcherClass(element.getName())) {
                 return counted(window, owner, name, desc, "a resource of " + element.getName() + "'s own loader");
             }
-            Objects.requireNonNull(asked);
             path = resolved(element, asked);
         } else if (!system) {
             // Knot's loader is the mods'. Any other loader here is none that Fabric has.
@@ -180,8 +220,8 @@ final class ClassResources {
         if (every) return all(mod, owner, name, desc, path, found);
         return switch (found.where()) {
             case NOWHERE -> null;
-            case MODS -> stream ? modStream(mod, type, asked, path, found.mods()) : mod.fabricSources().resource(mod, path);
-            case JDK -> stream ? ClassLoader.getSystemResourceAsStream(path) : found.jdk();
+            case MODS -> stream ? modStream(mod, type, asked, path) : mod.fabricSources().resource(mod, path);
+            case JDK -> stream ? ClassLoader.getSystemResourceAsStream(path) : found.jdk().get(0);
             // A URL has no placeholder, so a counted one refuses at the call.
             case THERE -> Boundary.countedInert(owner, name, desc, stream ? InputStream.class : URL.class);
             case UNKNOWN -> counted(window, owner, name, desc, "what the reference launch has at " + path);
@@ -192,25 +232,23 @@ final class ClassResources {
         return switch (found.where()) {
             case NOWHERE -> Collections.emptyEnumeration();
             case MODS -> Collections.enumeration(mod.fabricSources().resources(mod, path));
-            case JDK -> Collections.enumeration(List.of(found.jdk()));
+            case JDK -> Collections.enumeration(found.jdk());
             // The JDK never answers null here, so a placeholder says nothing untrue until used.
             case THERE, UNKNOWN -> Boundary.countedInert(owner, name, desc, Enumeration.class);
         };
     }
 
     /**
-     * Knot's stream over a mod's entry. A file that is not a class keeps the host's copy, which the
-     * audited library readers know. Every other one, a class file or a directory, is the JDK's own
-     * stream over the jar, as Knot opens it.
+     * Knot's stream over a mod's entry: the JDK's own jar stream, as Knot opens it, so every member
+     * behaves as there. That of a file that is not a class is also one the audited library readers
+     * and {@code Files.copy} know ({@link Models#modEntry}).
      */
-    private static InputStream modStream(ModClassLoader mod, Class<?> type, String asked, String path, List<URL> mods) {
-        if (!path.endsWith(".class")) {
-            InputStream host = Models.hostStream(mod, type, asked, path);
-            if (host != null) return host;
-        }
+    private static InputStream modStream(ModClassLoader mod, Class<?> type, String asked, String path) {
         URL selected = mod.fabricSources().first(mod, path);
         try {
-            return selected.openStream();
+            InputStream stream = selected.openStream();
+            if (!path.endsWith(".class")) Models.modEntry(stream, selected, mod, type, asked);
+            return stream;
         } catch (IOException e) {
             throw decaf.rt.Bridge.refuse("unreadable Fabric resource " + path);
         }

@@ -304,12 +304,13 @@ final class Models {
         if (owner.equals("java/nio/file/Files") && name.equals("copy")
                 && desc.equals("(Ljava/io/InputStream;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)J")
                 && ModThreads.onDispatchOutsideTask()
-                && args[0] instanceof ResourceStream stream
+                && args[0] instanceof java.io.InputStream stream && isJarResourceStream(stream)
                 && args[1] instanceof Path path && path.getClass() == DEFAULT_PATH
                 && args[2] instanceof CopyOption[] options && options.length == 0) {
             String text = pathText(path);
             if (plainText(text)) {
-                Long copied = stream.copyToMissing(owner, name, desc, text);
+                Long copied = stream instanceof ResourceStream resource ? resource.copyToMissing(owner, name, desc, text)
+                        : copyModEntry(stream, owner, name, desc, text);
                 if (copied != null) return copied;
             }
         }
@@ -724,11 +725,66 @@ final class Models {
         byte[] bytes = (byte[]) Boundary.model("java/lang/ClassLoader", "getSystemResourceAsStream",
                 "(Ljava/lang/String;)Ljava/io/InputStream;", new String[] {path});
         if (bytes == null) return null;
+        return new ResourceStream(bytes, flat(loader, type, asked));
+    }
+
+    /** An absolute flat {@code Class} resource, the one kind {@code Files.copy} is answered for. */
+    private static boolean flat(ClassLoader loader, Class<?> type, String asked) {
         // An absolute flat Class resource uses the host key verbatim after
         // stripping '/'. Never infer a package-relative lookup for a copy.
-        boolean flat = loader instanceof ModClassLoader && type != null && type.getClassLoader() == loader
+        return loader instanceof ModClassLoader && type != null && type.getClassLoader() == loader
                 && asked != null && asked.startsWith("/") && asked.length() > 1 && asked.indexOf('/', 1) < 0;
-        return new ResourceStream(bytes, flat);
+    }
+
+    /** A jar stream Knot's way over a mod's own entry, as {@link ClassResources} opened it. */
+    private record ModEntry(URL url, boolean flat) {}
+
+    /**
+     * Keyed by the JDK's own jar stream, which compares by identity: only that class reaches the
+     * map ({@link #modEntryOf}), so no key runs a mod's {@code hashCode}.
+     */
+    private static final java.util.Map<java.io.InputStream, ModEntry> MOD_ENTRIES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private static volatile Class<?> modStreamClass;
+
+    static void modEntry(java.io.InputStream stream, URL url, ClassLoader loader, Class<?> type, String asked) {
+        modStreamClass = stream.getClass();
+        MOD_ENTRIES.put(stream, new ModEntry(url, flat(loader, type, asked)));
+    }
+
+    private static ModEntry modEntryOf(Object value) {
+        return value != null && value.getClass() == modStreamClass ? MOD_ENTRIES.get(value) : null;
+    }
+
+    /**
+     * {@link ResourceStream#copyToMissing} for a mod's jar stream: how much of the entry is left is
+     * the stream's own {@code available()}, which reads nothing, and the stream has no mark to go
+     * back to. A closed stream whose reads throw stays counted.
+     */
+    private static Long copyModEntry(java.io.InputStream stream, String owner, String name, String desc, String path) {
+        ModEntry entry = modEntryOf(stream);
+        if (entry == null || !entry.flat()) return null;
+        synchronized (stream) {
+            try {
+                // Reads nothing, and throws where the copy's own reads would.
+                stream.read(new byte[0]);
+                int left = stream.available();
+                if (left > 65536) return null;
+                byte[] all;
+                try (var fresh = entry.url().openStream()) {
+                    all = fresh.readAllBytes();
+                }
+                if (left > all.length) return null;
+                byte[] remaining = java.util.Arrays.copyOfRange(all, all.length - left, all.length);
+                String payload = Base64.getEncoder().encodeToString(remaining);
+                Long copied = (Long) Boundary.model(owner, name, desc, new String[] {path, payload});
+                if (copied != null) stream.transferTo(java.io.OutputStream.nullOutputStream());
+                return copied;
+            } catch (java.io.IOException unreadable) {
+                return null;
+            }
+        }
     }
 
     private static URL url(URI uri, String marker) {
@@ -813,11 +869,12 @@ final class Models {
 
     /**
      * Whether {@code value} is a read-only jar-resource stream opened by Decaf: either a
-     * {@link ResourceStream} from {@code Class}/{@code ClassLoader#getResourceAsStream} or a
+     * {@link ResourceStream} from {@code Class}/{@code ClassLoader#getResourceAsStream}, the JDK's jar
+     * stream over a Fabric mod's own file ({@link #modEntry}), or a
      * {@code Files.newInputStream} stream opened over a {@link JarRoots} mod archive.
      */
     static boolean isJarResourceStream(Object value) {
-        return value instanceof ResourceStream || JarRoots.ownsInputStream(value);
+        return value instanceof ResourceStream || modEntryOf(value) != null || JarRoots.ownsInputStream(value);
     }
 
     static boolean isLocalModel(Object receiver) {

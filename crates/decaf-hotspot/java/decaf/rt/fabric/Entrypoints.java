@@ -158,6 +158,16 @@ public final class Entrypoints {
                 false);
     }
 
+    private static int nextLoaderModAt = -1;
+
+    /**
+     * For the next {@code open}: how many of its {@code sources} come before Loader's own nested
+     * mod ({@code FabricSources.loaderModAt}). Unsaid, any name that mod has stays unknown.
+     */
+    public static void loaderModAt(int jars) {
+        nextLoaderModAt = jars;
+    }
+
     /** {@code clientGameCwd}: {@code user.dir} is the virtual game folder ({@code --fabric-client-game-cwd}). */
     public static void open(String[] jars, String facts, String[] refusedClasses, String[] counted,
             String[] weaveRefused, String[] weaveCounted, String[] pluginCounted, String side, String[] mixinRows,
@@ -171,6 +181,8 @@ public final class Entrypoints {
         if (playClient && (!productionClient || !"CLIENT".equals(side))) {
             throw new IllegalArgumentException("play profile requires a production Fabric client");
         }
+        int loaderModAt = nextLoaderModAt;
+        nextLoaderModAt = -1;
         declarations = new Declaration[rows.length / 6];
         declared = declarations.length;
         instances = new Object[declarations.length];
@@ -198,6 +210,7 @@ public final class Entrypoints {
                 productionClient ? clientVersion : null);
         if (install != null) loader.installFabricSources(sources, launch, install);
         else if (sources != null) loader.installFabricSources(sources);
+        if (loader.fabricSources() != null) loader.fabricSources().loaderModAt(loaderModAt);
         decaf.rt.DfuCodecs.resetSession();
         Driver.loader = loader;
         Thread.currentThread().setContextClassLoader(loader);

@@ -29,6 +29,68 @@ public final class FabricSources {
     /** The declared game folder, or null: then no unselected link is known to be absent. */
     private final FabricInstall install;
 
+    /**
+     * How many of the jars come before Loader's own nested MixinExtras in Knot's order (the mods'
+     * ids, with {@code fabric.debug.loadLate}'s moves), or -1 when the launch did not say.
+     */
+    private int loaderModAt = -1;
+
+    public void loaderModAt(int jars) { loaderModAt = jars; }
+
+    /**
+     * Whether Knot reaches one of these copies, the loader's own URLs, before Loader's nested mod.
+     * A {@code Class-Path} link only moves a jar earlier, so a copy before it stays before.
+     */
+    public boolean beforeLoaderMod(List<URL> copies) {
+        for (URL copy : copies) {
+            Source source = source(copy);
+            if (source != null && source.rank < 2L * loaderModAt) return true;
+        }
+        return false;
+    }
+
+    private Boolean linked;
+
+    /**
+     * Whether some jar's {@code Class-Path} names another of these jars. {@code URLClassPath} then
+     * searches that one right after it, out of the order the ranks keep.
+     */
+    public boolean linked() {
+        if (linked == null) linked = findLinks();
+        return linked;
+    }
+
+    private boolean findLinks() {
+        var locations = new HashSet<String>();
+        for (Source source : sources.values()) {
+            if (source.code != null) locations.add(source.code.getLocation().toExternalForm());
+        }
+        for (var entry : sources.entrySet()) {
+            try {
+                URL url = URI.create(entry.getKey()).toURL();
+                String value;
+                try (var jar = new JarFile(Path.of(url.toURI()).toFile(), false)) {
+                    var manifest = jar.getManifest();
+                    value = manifest == null ? null : manifest.getMainAttributes().getValue(Attributes.Name.CLASS_PATH);
+                }
+                if (value == null) continue;
+                var actual = JarIndex.classPath(url, value);
+                CodeSource code = entry.getValue().code;
+                var shown = code == null ? null : JarIndex.classPath(code.getLocation(), value);
+                if (actual == null || shown == null) return true;
+                for (URL target : actual) {
+                    if (sources.containsKey(target.toExternalForm())) return true;
+                }
+                for (URL target : shown) {
+                    if (locations.contains(target.toExternalForm())) return true;
+                }
+            } catch (IOException | URISyntaxException | RuntimeException unavailable) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** A complete game folder was checked against this launch's jar list. */
     public boolean declaredInstall() { return install != null; }
 
