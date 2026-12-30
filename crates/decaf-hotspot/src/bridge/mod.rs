@@ -3156,9 +3156,9 @@ impl State {
         self.sync_root_registry();
     }
 
-    /// Admit `registerSimple`, and nothing else that needs `install_registry_sync`, on a client
-    /// whose exact selection was reviewed (`loader::fabric::client_simple_registry_plan`). Call
-    /// after `install_delayed_freeze`, which withdraws it.
+    /// Admit `registerSimple` in unit tests exercising delayed client freeze without full
+    /// server registry sync. Call after `install_delayed_freeze`, which withdraws it.
+    #[cfg(test)]
     pub(crate) fn admit_client_simple_registries(&mut self) {
         self.client_simple_registries = self.delayed_freeze;
     }
