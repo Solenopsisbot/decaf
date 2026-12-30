@@ -2032,11 +2032,11 @@ fn resource_requests_answer_as_knot_or_count() {
         ("Library", "Class.forName(\"oshi.SystemInfo\")"),
         (
             "LibMiss",
-            "org.slf4j.Logger.class.getClassLoader().loadClass(\"oshi.SystemInfo\")",
+            "org.objectweb.asm.Opcodes.class.getClassLoader().loadClass(\"oshi.SystemInfo\")",
         ),
         (
             "LibAbsent",
-            "org.slf4j.Logger.class.getClassLoader().loadClass(\"no.such.Missing\")",
+            "org.objectweb.asm.Opcodes.class.getClassLoader().loadClass(\"no.such.Missing\")",
         ),
         (
             "BootAbsent",
