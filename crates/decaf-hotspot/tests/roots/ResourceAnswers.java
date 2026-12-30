@@ -63,6 +63,26 @@ public final class ResourceAnswers {
         check(read(ClassLoader.getSystemResourceAsStream(name)).length > 0, "system stream " + name);
     }
 
+    /**
+     * A name a mod and the JDK both have: Knot's own class path comes first, ahead of the
+     * application class loader, and its list holds only its own copies (a real Fabric Loader
+     * 0.20.1 run with the pinned 26.3 server jar, Temurin 25.0.4.1+1).
+     */
+    private static void modAndJdk() throws Exception {
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        String name = "java/awt/doc-files/Checkbox-1.gif";
+        String url = loader.getResource(name).toString();
+        check(url.startsWith("jar:file:/horizon/game/") && url.endsWith("!/" + name), url);
+        check(text(loader.getResourceAsStream(name)).equals("mod copy"), "mod's bytes");
+        check(list(loader.getResources(name)).equals(List.of(url)), "only Knot's copies");
+        String jdk = "jrt:/java.desktop/" + name;
+        check(jdk.equals(String.valueOf(ClassLoader.getSystemResource(name))), "system");
+        check(list(ClassLoader.getSystemResources(name)).equals(List.of(jdk)), "system copies");
+        // A module the platform loader does not have: Knot's parent is the application loader.
+        String javac = "com/sun/tools/javac/Main.class";
+        check(("jrt:/jdk.compiler/" + javac).equals(String.valueOf(loader.getResource(javac))), "javac");
+    }
+
     /** A mod's file that is not a class: Knot's own jar stream, member for member. */
     private static void plainStream() throws Exception {
         InputStream in = ResourceAnswers.class.getClassLoader().getResourceAsStream("probe/data.txt");
@@ -201,6 +221,7 @@ public final class ResourceAnswers {
         jdkOutsidePackages("META-INF/services/java.nio.file.spi.FileSystemProvider",
                 "jrt:/java.base/META-INF/services/java.nio.file.spi.FileSystemProvider");
         jdkOutsidePackages("java/awt/doc-files/Button-1.gif", "jrt:/java.desktop/java/awt/doc-files/Button-1.gif");
+        modAndJdk();
         // A class of a named module asks its own module only, and keeps its packages to itself.
         check(String.class.getResource("/java/awt/doc-files/Button-1.gif") == null, "another module");
         check(String.class.getResource("uniName.dat") == null, "encapsulated");
@@ -224,6 +245,21 @@ public final class ResourceAnswers {
         ClassLoader loader = ResourceAnswers.class.getClassLoader();
         check(text(loader.getResourceAsStream("late.txt")).equals("late"), "own file");
         check(loader.getResource("com/llamalad7/mixinextras/Missing.class") == null, "absent from MixinExtras");
+    }
+
+    /**
+     * With the server jar of the pinned launch: a library's file is that library's, and a name
+     * no jar of the launch has is absent. Seen in a real Fabric Loader 0.20.1 run with that jar.
+     */
+    public static void serverJar() throws Exception {
+        ClassLoader loader = ResourceAnswers.class.getClassLoader();
+        String name = "oshi/SystemInfo.class";
+        String url = "jar:file:/horizon/game/libraries/com/github/oshi/oshi-core/6.9.0/"
+                + "oshi-core-6.9.0.jar!/" + name;
+        check(url.equals(String.valueOf(loader.getResource(name))), "library " + loader.getResource(name));
+        check(read(loader.getResourceAsStream(name)).length == 3810, "library bytes");
+        absent("no/such/Missing.class");
+        check(ClassLoader.getSystemResource(name) == null, "the server's application loader");
     }
 
     /** A closed stream's copy throws in Java, so it is not made: counted. */
@@ -254,6 +290,11 @@ public final class ResourceAnswers {
             // Gson is before the mods: a mod's own copy does not answer.
             case "shaded" -> loader.getResourceAsStream("com/google/gson/Shaded.class");
             case "manifest" -> loader.getResource("META-INF/MANIFEST.MF");
+            // A mod and a logging jar have it: real Knot answers the logging jar's, and lists
+            // the mod's between the libraries'.
+            case "loggingUrl" -> loader.getResource("META-INF/LICENSE");
+            case "loggingStream" -> loader.getResourceAsStream("META-INF/LICENSE").read();
+            case "loggingCopies" -> loader.getResources("META-INF/LICENSE").hasMoreElements();
             // The launcher's jars and another loader.
             case "loaderClass" -> loader.getResource("net/fabricmc/loader/api/FabricLoader.class");
             case "asm" -> ClassLoader.getSystemResourceAsStream("org/objectweb/asm/ClassReader.class");
@@ -276,9 +317,18 @@ public final class ResourceAnswers {
             // `zzz_a` links `zzz_b`: which copy `URLClassPath` reaches first is not kept.
             case "linkedCopy" -> loader.getResourceAsStream("shared.txt").read();
             case "linkedCopies" -> loader.getResources("shared.txt").hasMoreElements();
+            // Another Mixin: nothing is proven absent.
+            case "unprovenUrl" -> loader.getResource("no/such/Missing.class");
+            case "unprovenCopies" -> loader.getResources("probe/data.txt").hasMoreElements();
             case "clientService" ->
                     loader.getResourceAsStream("META-INF/services/java.nio.file.spi.FileSystemProvider").read();
             case "clientCopies" -> loader.getResources("fabric.mod.json").hasMoreElements();
+            // A client's application class loader has its libraries and its game jar (real
+            // `KnotClient` with both on `-cp`): never null or empty there.
+            case "clientSystemUrl" -> ClassLoader.getSystemResource("com/google/gson/Gson.class");
+            case "clientSystemStream" -> ClassLoader.getSystemResourceAsStream("version.json").read();
+            case "clientSystemCopies" ->
+                    ClassLoader.getSystemResources("org/apache/commons/lang3/StringUtils.class").hasMoreElements();
             default -> route;
         };
         throw new AssertionError(route + " went on with " + answered);

@@ -1779,9 +1779,9 @@ fn every_route_refuses(report: &Value, routes: &[(&str, &str)]) {
     let mut expected = BTreeMap::new();
     for (_, member) in routes {
         let descriptor = match member.split_once('#').unwrap().1 {
-            "getResources" => "(Ljava/lang/String;)Ljava/util/Enumeration;",
+            "getResources" | "getSystemResources" => "(Ljava/lang/String;)Ljava/util/Enumeration;",
             "resources" => "(Ljava/lang/String;)Ljava/util/stream/Stream;",
-            "getResource" => "(Ljava/lang/String;)Ljava/net/URL;",
+            "getResource" | "getSystemResource" => "(Ljava/lang/String;)Ljava/net/URL;",
             _ => "(Ljava/lang/String;)Ljava/io/InputStream;",
         };
         *expected
@@ -1822,6 +1822,9 @@ fn resource_requests_answer_as_knot_or_count() {
         ("lateUrl", "ClassLoader#getResource"),
         ("shaded", "ClassLoader#getResourceAsStream"),
         ("manifest", "ClassLoader#getResource"),
+        ("loggingUrl", "ClassLoader#getResource"),
+        ("loggingStream", "ClassLoader#getResourceAsStream"),
+        ("loggingCopies", "ClassLoader#getResources"),
         ("loaderClass", "ClassLoader#getResource"),
         ("asm", "ClassLoader#getSystemResourceAsStream"),
         ("loaderReceiver", "Class#getResource"),
@@ -1864,6 +1867,17 @@ fn resource_requests_answer_as_knot_or_count() {
     let client_routes = [
         ("clientService", "ClassLoader#getResourceAsStream"),
         ("clientCopies", "ClassLoader#getResources"),
+        ("clientSystemUrl", "ClassLoader#getSystemResource"),
+        (
+            "clientSystemStream",
+            "ClassLoader#getSystemResourceAsStream",
+        ),
+        ("clientSystemCopies", "ClassLoader#getSystemResources"),
+    ];
+    // A launch whose Mixin jar is not the pinned one.
+    let unproven_routes = [
+        ("unprovenUrl", "ClassLoader#getResource"),
+        ("unprovenCopies", "ClassLoader#getResources"),
     ];
     for (class, call) in [
         ("Late", "late"),
@@ -1884,10 +1898,31 @@ fn resource_requests_answer_as_knot_or_count() {
             ),
         ));
     }
+    sources.push(source(
+        "src/Server.java",
+        "package probe;\npublic class Server implements net.fabricmc.api.ModInitializer {\n    \
+         public void onInitialize() {\n        try { ResourceAnswers.serverJar(); }\n        \
+         catch (Throwable e) { throw new AssertionError(e); }\n    }\n}\n",
+    ));
+    for (class, name) in [("Gone", "no.such.Missing"), ("Library", "oshi.SystemInfo")] {
+        sources.push(source(
+            &format!("src/{class}.java"),
+            &format!(
+                "package probe;\npublic class {class} implements \
+                 net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint {{\n    public void \
+                 onPreLaunch() {{\n        try {{\n            Class.forName(\"{name}\");\n            \
+                 throw new AssertionError(\"{name}\");\n        }} catch (ClassNotFoundException \
+                 expected) {{}}\n        // The write asks what the lookup did to the hold.\n        \
+                 try {{ java.nio.file.Files.newOutputStream(java.nio.file.Path.of(\"config/{class}\")); \
+                 }}\n        catch (java.io.IOException ignored) {{}}\n    }}\n}}\n"
+            ),
+        ));
+    }
     sources.extend(routes.iter().map(|(route, _)| counting(route)));
     sources.extend(late_routes.iter().map(|(route, _)| counting(route)));
     sources.extend(other_routes.iter().map(|(route, _)| counting(route)));
     sources.extend(linked_routes.iter().map(|(route, _)| counting(route)));
+    sources.extend(unproven_routes.iter().map(|(route, _)| counting(route)));
     for (route, _) in client_routes {
         sources.push(source(
             &format!("src/{route}.java"),
@@ -1962,6 +1997,8 @@ fn resource_requests_answer_as_knot_or_count() {
         ("META-INF/jars/nested.jar", nested),
         ("META-INF/jars/first.jar", first),
         ("probe/data.txt", b"probed".to_vec()),
+        ("java/awt/doc-files/Checkbox-1.gif", b"mod copy".to_vec()),
+        ("META-INF/LICENSE", b"mod copy".to_vec()),
         ("sibling.txt", b"zzz_probe".to_vec()),
         ("copy.json", br#"{"a": 1}"#.to_vec()),
         ("dup/Dup.class", dup("the second copy")),
@@ -2114,6 +2151,95 @@ fn resource_requests_answer_as_knot_or_count() {
         data,
     );
     every_route_refuses(&launch(&other_inputs, "server", &other), &other_routes);
+
+    // Another Mixin on the class path: the index is not this launch's, so nothing is absent.
+    // Real Fabric answers null and an empty list here; Decaf cannot prove it.
+    let mixin = inputs
+        .cp
+        .split(':')
+        .find(|entry| {
+            entry
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .starts_with("sponge-mixin")
+        })
+        .expect("the pinned Mixin jar on DECAF_FABRIC_CP");
+    let other_mixin = root.join("sponge-mixin-other.jar");
+    fs::copy(mixin, &other_mixin).unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&other_mixin)
+        .unwrap();
+    let mut appended = ZipWriter::new_append(file).unwrap();
+    appended
+        .start_file("another.txt", SimpleFileOptions::default())
+        .unwrap();
+    appended.finish().unwrap();
+    let unproven_inputs = Inputs {
+        loader: inputs.loader.clone(),
+        facts: inputs.facts.clone(),
+        cp: inputs.cp.replace(mixin, other_mixin.to_str().unwrap()),
+    };
+    assert_ne!(unproven_inputs.cp, inputs.cp);
+    let unproven = lone(
+        "zzz_unproven",
+        "server",
+        &route_classes(&unproven_routes),
+        data,
+    );
+    every_route_refuses(
+        &launch(&unproven_inputs, "server", &unproven),
+        &unproven_routes,
+    );
+
+    // A class lookup asks the same judge (`RealLoads`, the file hold's signs). A name no jar of
+    // the launch has releases nothing; a server library's, which Decaf lacks here, does; and
+    // without the proof any name the JDK and the mods lack may be one.
+    for (inputs, id, released) in [
+        (&inputs, "zzz_gone", "the end of the entrypoints"),
+        (
+            &inputs,
+            "zzz_library",
+            "a lookup of oshi/SystemInfo, which Decaf lacks",
+        ),
+        (
+            &unproven_inputs,
+            "zzz_gone",
+            "a lookup of no/such/Missing, which Decaf lacks",
+        ),
+    ] {
+        let class = if id == "zzz_library" {
+            "Library"
+        } else {
+            "Gone"
+        };
+        let mut args = vec![PathBuf::from("--fabric-epoch-ladder")];
+        args.extend(lone(id, "preLaunch", &[class], &[]));
+        let report = launch_env(inputs, "preLaunch,main,server", &args, &[]);
+        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        let hold = &report["fabric_bootstrap_hold"];
+        assert_eq!(hold["held"], true, "{report}");
+        assert_eq!(hold["released_by"], released, "{report}");
+    }
+
+    // The server jar of the pinned launch proves the same, and its libraries are on the mod
+    // loader. The test needs the jar itself, so it is skipped without it.
+    if let Some(server) = std::env::var_os("DECAF_SERVER_JAR") {
+        let cache = root.join("cache");
+        let entry = lone("zzz_server_jar", "main", &["Server"], &[]);
+        let mut args = vec![PathBuf::from("--fabric-server-jar"), PathBuf::from(server)];
+        args.extend(entry);
+        let report = launch_env(
+            &inputs,
+            "main",
+            &args,
+            &[("DECAF_CACHE_DIR", cache.to_str().unwrap())],
+        );
+        assert_eq!(report["failed"], serde_json::json!([]), "{report}");
+        assert_eq!(counted(&report), BTreeMap::new(), "{report}");
+    }
 
     // A client: its game jar may hold names under `META-INF/`, so those are not the JDK's alone.
     let report = launch(

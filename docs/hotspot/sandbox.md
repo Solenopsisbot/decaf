@@ -2396,9 +2396,28 @@ wrongly. The client's part lists Linux libraries, so on another system a client'
 "maybe". The JDK is asked for every name the other jars do not decide, also outside the packages
 of its modules.
 
-The index is of the pinned Fabric surface's server and client. A launch of neither (another shim
-surface) is served only a mod's own entry, where no jar of the two indexed launches may be before
-it; everything else is counted.
+**One judge.** `ClassResources.holders` says which sources of the declared launch may hold a
+name: the mod loader's copies (the mods', and with `--fabric-server-jar` the server libraries'),
+the JDK's, and the jars Decaf lacks, from the index. Every rule that asks goes through it: these
+resource methods, and `RealLoads`' class lookups, whose answer decides what ends the file hold.
+
+**The rule.** A name is absent, answered null, an empty enumeration or `ClassNotFoundException`
+with nothing counted, only where a proof covering the whole declared class path says so. A name
+that a source Decaf has holds, and that Knot's order gives to it, is answered. Anything else is
+counted.
+
+The proof is the index, and it covers this launch only where:
+
+- the shim surface is the pinned one (its server or client game jar is the index's);
+- the first jar of the JVM's class path that holds Mixin has the digest the index header gives
+  (`app sponge-mixin`). Loader and ASM are pinned at resolve (`DECAF_FABRIC_RESOLVER_CP`); the
+  copies of them on the JVM's class path are not read again;
+- a server jar given with `--fabric-server-jar` has the header's `server.jar` digest, which pins
+  its libraries.
+
+Otherwise (another shim surface, another Mixin, another server jar) nothing is absent: a mod's own
+entry is still served, unless a jar of the indexed launches may come before it, and every other
+request is counted, `getResources` too, since another jar may hold a copy.
 
 | The name is | Answer |
 |---|---|
@@ -2406,10 +2425,11 @@ it; everything else is counted.
 | in a mod's jar | that jar's entry, from the first mod in the order above; `getResources` lists all, and also needs that no jar Decaf lacks may have it |
 | in MixinExtras, and in no mod's jar before its place | surely there: a placeholder that refuses every use (a URL has none, so `getResource` refuses) |
 | in two mods' jars, where one selected jar's `Class-Path` names another | the order is not the ids': surely there, and `getResources` counted |
-| in the server game jar, and no mod's | surely there |
+| in the server game jar, and no mod's (a server library's copy loses to it) | surely there |
 | maybe in another library, the client's jars or the launcher's | counted |
+| in a server library Decaf has (with `--fabric-server-jar`), and in no mod's jar | that library's entry |
 | a JDK module's | the JDK's own URL and stream |
-| in no jar of the launch | null, or an empty enumeration |
+| in no jar of the launch, proven | null, or an empty enumeration |
 
 The module set is this JVM's. Where `JDK_JAVA_OPTIONS`, which `java` reads and an embedded JVM
 does not, names a module option or an argument file, a JDK answer is counted instead. A `Class` of
@@ -2422,18 +2442,29 @@ first, so a jar changed on disk since resolve is still refused at the open. The 
 stream of a file that is not a class. No game, library or launcher byte is ever supplied, even
 where Decaf holds an identical jar.
 
+`getSystemResource*` asks the application class loader, which sees the JDK and the launch's
+`-cp`: on a server only Loader, ASM and Mixin, on a client also every library and the client jar.
+So a client's system lookup of a game or library name is counted, never null.
+
 Inside a Mixin config plugin window a request that would be counted is counted there and
 answered with the host's copy or null, as a game class was before: a window's count makes that
 plugin's decisions unknown and selection goes on. So a plugin, unlike other mod code, can still
-see a null that Fabric would not give; its decisions are not trusted.
+see a null that Fabric would not give; its decisions are not trusted. The request also ends the
+file hold.
+
+A lookup of a class that finds nothing asks `holders` too: a jar that surely has it (a mod's, a
+server library's, the JDK's, the game jar's or MixinExtras) has the load counted and ends the hold,
+a jar that may have it ends the hold, and only a proven absence leaves it.
 
 Counted still: `ClassLoader#resources` (a placeholder), reflective and method-handle calls of
 these methods, `URL#openStream`,
 `openConnection` and `equals` on an answered URL, a receiver that is not a Fabric mod loader, and
 the Mixin service's `getResourceAsStream` and `getClassBytes`. NeoForge and other launches keep
-the old host answer, null for what the host was not given. A `Class-Path` link to an unselected
+the old host answer, but a null or empty one, a `getResources` list and a system lookup of theirs
+are counted and end the hold: nothing says what their class path holds. A `Class-Path` link to an unselected
 file in the game folder is not followed.
-`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) covers the table.
+`resource_requests_answer_as_knot_or_count` (`tests/fabric_roots.rs`) covers the table, the
+proof's conditions and the class lookups.
 
 ## Scope and remaining gaps
 

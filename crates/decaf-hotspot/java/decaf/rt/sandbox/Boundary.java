@@ -1647,6 +1647,13 @@ public final class Boundary {
             guards++;
         }
 
+        /** Whether this is {@code Class.forName} of the bootstrap loader, the one it names null. */
+        private boolean bootstrapAsked(Object[] args) {
+            return owner.equals("java/lang/Class") && name.equals("forName")
+                    && desc.equals("(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;")
+                    && args[2] == null;
+        }
+
         Object invoke(Object[] args) throws Throwable {
             if (!isStatic && args[0] == null) return nullTarget().invokeWithArguments(args);
             // H2: a counted call's placeholder as the receiver of a gated JDK member is a use,
@@ -1662,7 +1669,9 @@ public final class Boundary {
                 // Any loader may have been asked. The declared launch may have the class.
                 // A mod's own subclass has a getMessage of its own, which is its code and which
                 // the real launch does not call here: only the JDK's types are read.
-                if (failed.getClass().getClassLoader() == null) {
+                if (bootstrapAsked(args)) {
+                    // The same loader there, with the same classes: the answer is the launch's.
+                } else if (failed.getClass().getClassLoader() == null) {
                     RealLoads.failed(lookup.lookupClass(), failed.getMessage());
                 } else {
                     RealLoads.unread();

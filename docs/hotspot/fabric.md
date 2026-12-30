@@ -429,8 +429,9 @@ libraries under `DECAF_CACHE_DIR` (or `~/.cache/decaf/hotspot`) in `server-libra
 is named in Decaf but the logging ones `McLibrary` lists and the Mixin jar `fetch_mixin.sh` pins.
 
 - The jar's `versions.list` must name Minecraft 26.3. On a launch whose shim surface records the
-  game jar it was made from, the listed game jar must be that one. The library digests are not
-  compared with a second source.
+  game jar it was made from, the listed game jar must be that one. The library digests are
+  compared with the jar's own list; the whole jar's digest with `data/launch-26.3-classpath.txt`,
+  which decides whether that index proves what is absent (below).
 - A jar whose classes all have parent-first names goes on the JVM's class path, after `--cp`.
   Any other goes on the mod loader after the mods, in the list's order. Its code is rewritten and
   sandboxed as a mod's own: `oshi` reading `/proc` or starting a process is held to the same rules,
@@ -442,9 +443,10 @@ is named in Decaf but the logging ones `McLibrary` lists and the Mixin jar `fetc
 - The mod loader's copies are presented at `/horizon/game/libraries/<path>`. That folder and
   `/horizon/game/versions` are unknown in the file model.
 
-The option does not give the launch every answer the real one gives. A resource stream of a
-library on the class path is not opened (it is counted), and a resource list or a system class
-loader lookup that may differ is counted ([mixin.md](mixin.md)).
+The option does not give the launch every answer the real one gives. A resource of a library on
+the class path, and a resource list that another jar may add to, is counted
+([sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for)). The option also supplies no names:
+what the launch's class path holds is read from the index, whether the option is given or not.
 
 ### Classes a mod holds too
 
@@ -466,10 +468,10 @@ its own descriptor up by name would read the mod's in real Fabric and is not cau
 
 ### What the launch is known to lack
 
-A lookup that finds nothing, of a class or a resource that the game jar, a library, Loader, ASM
-or Mixin has, is counted and ends the file hold ([mixin.md](mixin.md)). Without the option, or
-without the Mixin jar on `--cp`, a name the JDK and the mods lack may still be one of them: it is
-counted too, and ends the hold.
+One function, `ClassResources.holders`, says which sources of the declared launch may hold a name,
+and it proves a name absent only for the indexed launch: see
+[sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for). A server jar whose digest is not the
+index's leaves every name the mods and the JDK lack counted.
 
 The report's `fabric_server_libraries` records the jar digests and each library's place. They are
 part of the rewrite cache key.

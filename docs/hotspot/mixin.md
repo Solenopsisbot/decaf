@@ -1288,21 +1288,18 @@ Knot hands every class it defines to its transformer, and a mod can replace that
 Knot's loader by reflection. Decaf's loader has other members, so `Class.getDeclaredField` and its
 kind are counted on it, and end the wait like a use of the game.
 
-So does a lookup that finds no class, or no resource, unless the declared launch provably lacks it
-too: the mod goes on another way there. What it has is read from its own inputs (`RealLoads.java`):
-the JDK as the system class loader sees it (application-loader modules such as `jdk.compiler`
-included), the mods' jars, and the game, libraries, Loader, ASM and Mixin that
-`--fabric-server-jar`, `DECAF_FABRIC_RESOLVER_CP` and `--cp` name
-([fabric.md](fabric.md#the-servers-libraries)). A name one of them has is also counted. So is a
-name Decaf cannot judge: without the option, or with no Mixin jar on `--cp`, or on a client, a name
-the JDK and the mods lack may still be one of the others', and ends the wait. A class load is
-counted by the loader, a resource by this check.
+So does a lookup that finds no class, unless the declared launch provably lacks it too: the mod
+goes on another way there. `RealLoads.java` asks `ClassResources.holders`, the one judge of which
+sources of the launch may hold a name
+([sandbox.md](sandbox.md#resources-a-mod-asks-its-loader-for)). A name that a jar surely has
+(a mod's, a server library's, the JDK's, the game's) is counted too. One that only may be there
+ends the wait; a miss of the mod loader is counted by the loader as every miss is. Without the
+proof that section describes, every name the mods and the JDK lack is one that may be there. A
+`getMessage` of a mod's own `ClassNotFoundException` subclass is its own code and is not called to
+read the name: the lookup is treated as unread.
 
-Two answers that are not empty are counted too. `ClassLoader#getResources` is exact only when the
-declared launch has no copy but the mods'. A `getSystemResource*` answer comes from Decaf's system
-loader, which never sees a mod's files and may hold another file of the name. A `getMessage` of a
-mod's own `ClassNotFoundException` subclass is its own code and is not called to read the name: the
-lookup is treated as unread.
+A resource request is judged by the same method where it is answered. It ends the wait when it is
+refused or left to the host.
 
 ### The end of the game's bootstrap
 

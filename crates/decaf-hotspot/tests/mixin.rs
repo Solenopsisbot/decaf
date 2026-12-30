@@ -21785,11 +21785,13 @@ public class Main {
     );
 }
 
-/// What a mod's resource lookups count. Knot's `getResource` asks its own class path (the mods,
-/// then the game and the libraries) and then the application class loader, which has the JDK's
-/// modules and the launcher's Loader, ASM and Mixin jars (`KnotClassLoader` bytecode, Loader
-/// 0.20.1). `getResources` lists every copy on Knot's own path. So a null or a short list is a
-/// wrong answer wherever the declared launch has the name, or may have it.
+/// What a mod's resource lookups count on a launch nothing proves. A stand-in server jar is not
+/// the one the launch index was made from (`loader/launch_classpath.rs`), and these facts are not
+/// the pinned surface's, so no name is absent: the server jar gives its libraries and no proof,
+/// with it or without. Every name the mods lack and every list is counted. The proven launch,
+/// which answers null and short lists exactly, is `resource_requests_answer_as_knot_or_count`
+/// (`tests/fabric_roots.rs`). Until the index was the one source, the stand-in jar's own list
+/// proved names absent here; it cannot tell what the real launch's jar holds.
 #[test]
 fn lookups_the_declared_launch_answers_are_counted() {
     let work = work("resource-counts");
@@ -21807,40 +21809,53 @@ fn lookups_the_declared_launch_answers_are_counted() {
             "META-INF/versions/21/net/minecraft/world/Versioned.class",
         ],
     );
+    // A refusal cannot be caught, so each lookup is an entrypoint of its own.
     rt.compile(&[(
         "demo/Main.java",
         r#"package demo;
 import java.util.Collections;
 public class Main {
     static final ClassLoader LOADER = Main.class.getClassLoader();
-    static void gone(String name) {
-        if (LOADER.getResource(name) != null) throw new AssertionError(name);
-    }
-    static int copies(String name) throws java.io.IOException {
-        return Collections.list(LOADER.getResources(name)).size();
-    }
-    public static void run() throws Exception {
-        // The launcher's Mixin jar, a JDK module of the application loader, a multi-release
-        // copy in the game, and a name no jar has.
-        gone("org/spongepowered/asm/mixin/Mixin.class");
-        gone("com/sun/tools/javac/Main.class");
-        gone("net/minecraft/world/Versioned.class");
-        gone("nobody/at/all.txt");
-        // A mod and the game hold it, only the mod does, and nobody does.
-        if (copies("shared.txt") != 1) throw new AssertionError("shared");
-        if (copies("own.txt") != 1) throw new AssertionError("own");
-        if (copies("nobody/at/all.txt") != 0) throw new AssertionError("nobody");
-        ClassLoader.getSystemResource("own.txt");
-        LOADER.getResourceAsStream("nobody/at/all.txt");
-        Main.class.getResourceAsStream("/nobody/at/all.txt");
-        LOADER.resources("nobody/at/all.txt");
+    // The launcher's Mixin jar, a JDK module of the application loader, a multi-release copy in
+    // the game, and a name no jar has.
+    public static void mixin() { LOADER.getResource("org/spongepowered/asm/mixin/Mixin.class"); }
+    public static void javac() { LOADER.getResource("com/sun/tools/javac/Main.class"); }
+    public static void versioned() { LOADER.getResource("net/minecraft/world/Versioned.class"); }
+    public static void nobody() { LOADER.getResource("nobody/at/all.txt"); }
+    // A mod and the game hold it, only the mod does, and nobody does.
+    public static void shared() throws Exception { Collections.list(LOADER.getResources("shared.txt")); }
+    public static void own() throws Exception { Collections.list(LOADER.getResources("own.txt")); }
+    public static void none() throws Exception { Collections.list(LOADER.getResources("nobody/at/all.txt")); }
+    public static void system() { ClassLoader.getSystemResource("own.txt"); }
+    public static void stream() { LOADER.getResourceAsStream("nobody/at/all.txt"); }
+    public static void classStream() { Main.class.getResourceAsStream("/nobody/at/all.txt"); }
+    public static void resources() { LOADER.resources("nobody/at/all.txt"); }
+    // A mod's one copy is still served.
+    public static void served() throws Exception {
+        try (var in = LOADER.getResourceAsStream("own.txt")) {
+            if (!new String(in.readAllBytes()).equals("mod")) throw new AssertionError();
+        }
     }
 }"#,
     )]);
+    let methods = [
+        "mixin",
+        "javac",
+        "versioned",
+        "nobody",
+        "shared",
+        "own",
+        "none",
+        "system",
+        "stream",
+        "classStream",
+        "resources",
+        "served",
+    ];
     let jar = rt.jar(
         "resources.jar",
         json!({"schemaVersion":1,"id":"resources","version":"1",
-               "entrypoints":{"main":["demo.Main::run"]}}),
+               "entrypoints":{"main": methods.map(|m| format!("demo.Main::{m}"))}}),
         &["demo/Main"],
         vec![
             ("shared.txt", b"mod".to_vec()),
@@ -21866,25 +21881,12 @@ public class Main {
     let url = "(Ljava/lang/String;)Ljava/net/URL;";
     let list = "(Ljava/lang/String;)Ljava/util/Enumeration;";
     let stream = "(Ljava/lang/String;)Ljava/io/InputStream;";
-    for (args, found, listed, missing_stream) in [
-        // With the server jar: Mixin's, the JDK's and the game's name; the shared list; the
-        // system loader's. The two streams of a name no jar has are exact.
-        (
-            &["--fabric-server-jar", server.to_str().unwrap()][..],
-            3,
-            1,
-            0,
-        ),
-        // Without it any name the JDK and the mods lack may be a library's, and any list may
-        // be short.
-        (&[][..], 4, 3, 1),
+    for args in [
+        &["--fabric-server-jar", server.to_str().unwrap()][..],
+        &[][..],
     ] {
         let report = launch(args);
-        assert_eq!(
-            report["entrypoint_results"][0]["returned"], true,
-            "{report}"
-        );
-        let count = |member: &str| {
+        let count = |member: String| {
             report["unknown_host_calls"]
                 .as_array()
                 .unwrap()
@@ -21892,30 +21894,32 @@ public class Main {
                 .find(|row| row[0] == member)
                 .map_or(0, |row| row[1].as_u64().unwrap())
         };
+        assert_eq!(count(format!("{loader}getResource{url}")), 4, "{report}");
+        assert_eq!(count(format!("{loader}getResources{list}")), 3, "{report}");
         assert_eq!(
-            count(&format!("{loader}getResource{url}")),
-            found,
-            "{report}"
-        );
-        assert_eq!(
-            count(&format!("{loader}getResources{list}")),
-            listed,
-            "{report}"
-        );
-        assert_eq!(
-            count(&format!("{loader}getSystemResource{url}")),
+            count(format!("{loader}getSystemResource{url}")),
             1,
             "{report}"
         );
-        for member in [
-            format!("{loader}getResourceAsStream{stream}"),
-            format!("java/lang/Class#getResourceAsStream{stream}"),
-        ] {
-            assert_eq!(count(&member), missing_stream, "{member}: {report}");
+        for owner in ["java/lang/ClassLoader", "java/lang/Class"] {
+            let member = format!("{owner}#getResourceAsStream{stream}");
+            assert_eq!(count(member), 1, "{owner}: {report}");
         }
         let resources =
             "java/lang/ClassLoader#resources(Ljava/lang/String;)Ljava/util/stream/Stream;";
-        assert_eq!(count(resources), 1, "{report}");
+        assert_eq!(count(resources.into()), 1, "{report}");
+        // Only the placeholder that is not used and the mod's own file let an entrypoint return.
+        let returned: Vec<bool> = report["entrypoint_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["returned"].as_bool().unwrap())
+            .collect();
+        let expected: Vec<bool> = methods
+            .iter()
+            .map(|m| matches!(*m, "resources" | "served"))
+            .collect();
+        assert_eq!(returned, expected, "{report}");
     }
 }
 
@@ -22011,16 +22015,17 @@ public class Main {
     }
     public static void run() {
         HOOK = () -> open("hook.toml");
-        try {
-            Class.forName("net.minecraft.world.Absent", false,
-                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
-            throw new AssertionError();
-        } catch (ClassNotFoundException expected) {}
         // A class literal loads the class and does not initialize it.
         if (net.minecraft.world.Difficulty.class == null) throw new AssertionError();
         open("before.toml");
         if (net.minecraft.world.Difficulty.EASY == null) throw new AssertionError();
         open("after.toml");
+        // Last: nothing proves a name absent on this stand-in launch, so this would end the hold.
+        try {
+            Class.forName("net.minecraft.world.Absent", false,
+                    net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint.class.getClassLoader());
+            throw new AssertionError();
+        } catch (ClassNotFoundException expected) {}
     }
     // Each has one write before and one after what it does.
     public static void parent() throws Exception {
@@ -22232,32 +22237,29 @@ public class Main {
         ("parent", r#""server":["Pointed"],"#, load),
         ("parent", r#""server":["Exported"],"#, load),
         ("late", "", load),
-        // A library of the real server, a class of its game that Decaf lacks, and a class
-        // nobody has.
+        // A library of the server jar, a class of the game that Decaf lacks, and a class nothing
+        // has: this stand-in launch is no proof of what the real one lacks, so both may be there.
         ("library", "", None),
         (
             "lacking",
             "",
             Some("a lookup of net/minecraft/world/Unsupplied, which Decaf lacks"),
         ),
-        ("unknown", plug, None),
+        (
+            "unknown",
+            plug,
+            Some("a lookup of some/other/Library, which Decaf lacks"),
+        ),
         ("api", "", None),
         (
             "elsewhere",
             "",
             Some("a lookup of demo/Plug, which Decaf lacks"),
         ),
-        (
-            "resource",
-            "",
-            Some("a lookup of the resource data/minecraft/thing.json, which Decaf lacks"),
-        ),
-        (
-            "stream",
-            "",
-            Some("a lookup of the resource data/minecraft/thing.json, which Decaf lacks"),
-        ),
-        ("noResource", "", None),
+        // Nor what a resource request answers, so the call is refused.
+        ("resource", "", Some("an entrypoint that failed")),
+        ("stream", "", Some("an entrypoint that failed")),
+        ("noResource", "", Some("an entrypoint that failed")),
         ("look", "", Some("Class#getDeclaredField on the mod loader")),
         (
             "reflected",
@@ -22281,15 +22283,19 @@ public class Main {
             .iter()
             .map(|row| row["counted"].as_bool().unwrap())
             .collect();
-        // Every write was reached: the entrypoint did not fail part way.
+        // Every write was reached: the entrypoint did not fail part way, but for a refusal.
         let mut expected = vec![false; if method == "late" { 3 } else { 2 }];
         *expected.last_mut().unwrap() = released_by.is_some();
+        if released_by == Some("an entrypoint that failed") {
+            expected = vec![false];
+        }
         assert_eq!(counted, expected, "{method}: {report}");
         // What Decaf lacks of the real launch is counted, not only noted.
         let counted_as = match method {
             "lacking" => Some("\"net/minecraft/world/Unsupplied#<load>"),
             "elsewhere" => Some("\"demo/Plug#<load>"),
-            "resource" => Some("\"java/lang/ClassLoader#getResource("),
+            "unknown" => Some("\"some/other/Library#<load>"),
+            "resource" | "noResource" => Some("\"java/lang/ClassLoader#getResource("),
             "stream" => Some("\"java/lang/Class#getResourceAsStream("),
             _ => None,
         };
@@ -22307,8 +22313,7 @@ public class Main {
         }
     }
 
-    // Without the server jar the real launch's libraries are not known, so any class nothing
-    // here supplies may be one.
+    // Without the server jar, any class nothing here supplies may be a library's.
     for (method, class) in [
         ("missing", "oshi/SystemInfo"),
         ("unknown", "some/other/Library"),
