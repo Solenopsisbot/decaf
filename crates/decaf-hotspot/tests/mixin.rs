@@ -23135,6 +23135,11 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
             false,
         ),
         ("context", Some("#getClassContext".into()), false),
+        (
+            "callingClass",
+            Some("org/slf4j/helpers/Util#getCallingClass".into()),
+            false,
+        ),
         // The read that puts a mod's class transformer into real Knot.
         (
             "delegate",
@@ -23161,7 +23166,7 @@ fn code_that_is_handed_the_mod_loader_is_counted_and_marks_what_runs_after() {
     ] {
         let report = launch(&[method, "look"]);
         // Decaf has no stand-in for a `Class` it does not know, so the launch ends there.
-        if method == "locator" || method == "context" {
+        if ["locator", "context", "callingClass"].contains(&method) {
             let refused = counted.as_deref().unwrap();
             assert!(report["failed"].to_string().contains(refused), "{report}");
         } else {
@@ -23332,6 +23337,9 @@ public class Main {
         is(LOADER.getUnnamedModule().getClassLoader(), own.getClass().getModule().getClassLoader());
     }
 
+    public static void callingClass() {
+        org.slf4j.helpers.Util.getCallingClass();
+    }
     public static void look() {
         try { java.nio.file.Files.newOutputStream(java.nio.file.Path.of("config/after.toml")); }
         catch (Throwable ignored) {}
