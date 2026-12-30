@@ -1266,6 +1266,10 @@ fn fast_route(id: i32) -> Option<Fast> {
         .map(|&(_, fast)| fast)
 }
 
+fn fast_route_count() -> usize {
+    FAST_ROUTES.read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThreadContext {
     Outside,

@@ -571,6 +571,9 @@ fn driver(
             "bare" => bare(&args, &mut owner),
             "bridge-bench" => create_vm(&mut owner, &args.cp)
                 .and_then(|(vm, _)| with_bridge(vm, |env| bridge::bench::measure(env, args.n))),
+            "shim-bench" => create_vm(&mut owner, &args.cp).and_then(|(vm, _)| {
+                with_bridge(vm, |env| bridge::bench::measure_shapes(env, args.n))
+            }),
             "run" if args.kind.starts_with("neoforge") => loader::neoforge::run(&args, &mut owner),
             "run" if !args.links.is_empty() => Err("--link requires --kind neoforge".into()),
             "run" => loader::run(&args, &mut owner, &mut attachment, &mut game_overlay),

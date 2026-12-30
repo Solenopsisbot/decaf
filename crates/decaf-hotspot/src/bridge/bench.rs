@@ -396,6 +396,210 @@ pub(crate) fn measure(env: &mut JNIEnv, iterations: i32) -> Result<Json, String>
     }))
 }
 
+fn setup_shapes<'local>(
+    env: &mut JNIEnv<'local>,
+) -> Result<(Installation, JLongArray<'local>), String> {
+    let mut host = StdHost::with_counted_history();
+    let virtual_ = RouteKind::Virtual;
+    let static_ = RouteKind::Static;
+    let mut table = vec![
+        // 0: No argument, primitive return
+        route("net/minecraft/core/BlockPos", "getX", "()I", virtual_),
+        // 1: Primitives (3 int args -> int)
+        route("java/util/Objects", "checkFromToIndex", "(III)I", static_),
+        // 2: Primitives (3 long args -> long)
+        route("java/util/Objects", "checkFromToIndex", "(JJJ)J", static_),
+        // 3: One object arg, primitive return
+        route(
+            "net/minecraft/core/Registry",
+            "containsKey",
+            "(Lnet/minecraft/resources/Identifier;)Z",
+            virtual_,
+        ),
+        // 4: Several objects (2 object args -> boolean)
+        route(
+            "java/util/Objects",
+            "equals",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            static_,
+        ),
+        // 5: Several objects (receiver + 2 object args -> existing object)
+        route(
+            "java/util/Map",
+            "getOrDefault",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            virtual_,
+        ),
+        // 6: Returned object (cached stored String)
+        route(
+            "net/minecraft/resources/Identifier",
+            "getPath",
+            "()Ljava/lang/String;",
+            virtual_,
+        ),
+        // 7: Returned object (newly minted shim object)
+        route(
+            "net/minecraft/resources/Identifier",
+            "fromNamespaceAndPath",
+            "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+            static_,
+        ),
+        // 8: Fast-route hit (Optionull.mapOrDefault) and fast-route table padding below
+        route(
+            "net/minecraft/Optionull",
+            "mapOrDefault",
+            "(Ljava/lang/Object;Ljava/util/function/Function;Ljava/lang/Object;)Ljava/lang/Object;",
+            static_,
+        ),
+        route(
+            "net/minecraft/util/Util",
+            "make",
+            "(Ljava/util/function/Supplier;)Ljava/lang/Object;",
+            static_,
+        ),
+        route(
+            "net/minecraft/util/Util",
+            "make",
+            "(Ljava/lang/Object;Ljava/util/function/Consumer;)Ljava/lang/Object;",
+            static_,
+        ),
+    ];
+    // Populate realistic FAST_ROUTES entries (ListTag + CompoundTag = 31 more -> 34 total)
+    // so FAST_ROUTES lookup reflects a real Fabric session.
+    for &(name, desc, _) in super::LIST_TAG_OPS {
+        table.push(route(super::LIST_TAG, name, desc, virtual_));
+    }
+    for &(name, desc, _) in super::COMPOUND_TAG_OPS {
+        table.push(route(super::COMPOUND_TAG, name, desc, virtual_));
+    }
+
+    let handle = |kind, name: &str| Value::Host(HostRef::new(kind, name));
+    let mut values: Vec<Value> = Vec::new();
+    // Indices 0..8: 8 distinct BlockPos handles
+    for i in 1..=8 {
+        values.push(handle(HostKind::GameValue, &format!("block-pos/{i},2,3")));
+    }
+    // Index 8: Registry
+    values.push(handle(HostKind::Registry, "2minecraft:entity_type"));
+    // Indices 9..16: 7 distinct Identifier handles (1 registry + 7 ids = 8 total objects)
+    let id_names = [
+        "minecraft:pig",
+        "minecraft:cow",
+        "minecraft:sheep",
+        "minecraft:chicken",
+        "minecraft:wolf",
+        "minecraft:cat",
+        "minecraft:fox",
+    ];
+    for name in id_names {
+        values.push(handle(HostKind::Identifier, name));
+    }
+    // Index 16: singletonMap(minecraft:pig, block-pos/1,2,3)
+    let map_val = host
+        .invoke(
+            &route(
+                "java/util/Collections",
+                "singletonMap",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;",
+                static_,
+            )
+            .member,
+            &[values[9].clone(), values[0].clone()],
+        )
+        .map_err(|e| e.to_string())?;
+    values.push(map_val);
+
+    let mut facts = Facts::default();
+    facts.set_full_surface_digest(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    facts.insert_class("net/minecraft/resources/Identifier", Shim::default());
+    facts.insert_class("net/minecraft/core/Vec3i", Shim::default());
+
+    let mut state = State::try_new(host, facts)?.with_routes(table)?;
+    state.backend.host_only = false;
+    let installation = install(state);
+    let mut ids = vec![0i64; values.len()];
+    for (i, value) in values.into_iter().enumerate() {
+        let obj = env
+            .call_static_method(
+                PROBE,
+                "shapeRoot",
+                "(I)Ljava/lang/Object;",
+                &[JValue::Int(i as i32)],
+            )
+            .and_then(|v| v.l())
+            .map_err(|e| e.to_string())?;
+        ids[i] =
+            with(|state| state.adopt(env, &obj, value)).map_err(|_| "adopt shape bench operand")?;
+    }
+    let out = env
+        .new_long_array(ids.len() as i32)
+        .map_err(|e| e.to_string())?;
+    env.set_long_array_region(&out, 0, &ids)
+        .map_err(|e| e.to_string())?;
+    Ok((installation, out))
+}
+
+/// Micro-benchmark of one shim crossing for each shape (no argument, primitives, one object,
+/// several objects, a returned object) across both boxed and lane ABIs and 1-2 vs 8-object
+/// working sets, runnable without the game jar or pack.
+pub(crate) fn measure_shapes(env: &mut JNIEnv, iterations: i32) -> Result<Json, String> {
+    let (_session, ids) = setup_shapes(env)?;
+    let out = env
+        .call_static_method(
+            PROBE,
+            "measureShapes",
+            "([JI)[D",
+            &[JValue::Object(&ids), JValue::Int(iterations)],
+        )
+        .map_err(|_| crate::java_error(env))?
+        .l()
+        .map_err(|e| e.to_string())?;
+    let mut times = [0.0; 23];
+    env.get_double_array_region(JDoubleArray::from(out), 0, &mut times)
+        .map_err(|e| e.to_string())?;
+    let names = [
+        "no_arg_boxed_1obj",
+        "no_arg_boxed_8obj",
+        "no_arg_lane_1obj",
+        "no_arg_lane_8obj",
+        "no_arg_lane_cached",
+        "prim_3int_boxed",
+        "prim_3int_lane",
+        "prim_3long_boxed",
+        "prim_3long_lane",
+        "one_obj_boxed_2obj",
+        "one_obj_boxed_8obj",
+        "one_obj_lane_2obj",
+        "one_obj_lane_8obj",
+        "two_obj_boxed_2obj",
+        "two_obj_boxed_7obj",
+        "two_obj_lane_2obj",
+        "two_obj_lane_7obj",
+        "three_obj_ret_existing_boxed",
+        "three_obj_ret_existing_lane",
+        "ret_stored_str_boxed",
+        "ret_stored_str_lane",
+        "ret_new_obj_boxed",
+        "ret_new_obj_lane",
+    ];
+    let mut map = serde_json::Map::new();
+    for (name, ns) in names.iter().zip(times) {
+        map.insert((*name).into(), json!((ns * 10.0).round() / 10.0));
+    }
+    Ok(with(|s| {
+        json!({
+            "iterations": iterations,
+            "fast_routes": super::fast_route_count(),
+            "shapes_ns": map,
+            "host_calls": s.backend.host_calls,
+            "counted": s.backend.host().unknown_host_call_count(),
+            "refusals": s.refusals.len(),
+        })
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::retrying;
