@@ -36,6 +36,8 @@
 //! (`String.compareTo` over UTF-16 units); anything else is refused with a
 //! named reason rather than ordered arbitrarily.
 
+use std::borrow::Cow;
+
 use crate::runtime::jdk_model::MAX_SPLITERATOR_ELEMENTS;
 use crate::runtime::{Boxed, MethodRef, NativeError, Value, expect_ref};
 
@@ -268,12 +270,17 @@ pub(crate) fn natural_compare(a: &Value, b: &Value) -> Result<i32, NativeError> 
     // Each boxed bridge casts its argument to the same final class. Keep the
     // logical Integer representation (`Value::Int`) paired with Boxed::Integer,
     // but reject cross-class comparisons with Java's ClassCastException.
-    let class = |value: &Value| match value {
-        // A String that spells a runtime marker remains a String. Runtime
-        // enum values are recognized by jar_compare from their owned handle
-        // or recorded marker, never by this text classifier.
-        Value::Ref(Some(_)) => Some("java/lang/String".into()),
-        _ => crate::runtime::class_of_value(value),
+    // The common names are borrowed: a fastutil tree's pick compares every key.
+    let class = |value: &Value| -> Option<Cow<'static, str>> {
+        match value {
+            // A String that spells a runtime marker remains a String. Runtime
+            // enum values are recognized by jar_compare from their owned handle
+            // or recorded marker, never by this text classifier.
+            Value::Ref(Some(_)) => Some("java/lang/String".into()),
+            Value::Int(_) => Some("java/lang/Integer".into()),
+            Value::Boxed(boxed) => Some(boxed.class().into()),
+            _ => crate::runtime::class_of_value(value).map(Cow::Owned),
+        }
     };
     let own_class = class(a);
     let other_class = class(b);

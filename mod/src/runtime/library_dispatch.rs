@@ -1262,6 +1262,7 @@ impl<H: Host> Runtime<'_, H> {
                     r.owner == LINKED_OBJECT2BOOLEAN_MAP && r.descriptor == "()V",
                 );
             }
+            self.note_natural_tree(r, &receiver, args);
             // A comparator or a hash strategy stays with the collection, however
             // few entries it is given, and neither is modelled. A `null`
             // comparator is natural order.

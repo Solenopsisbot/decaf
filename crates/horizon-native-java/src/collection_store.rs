@@ -43,6 +43,9 @@ pub struct CollectionStore {
     read_watches: Vec<(String, Cell<bool>)>,
     /// The lists whose keys an index holds elsewhere (`value_keys.rs`).
     indexed: HashMap<String, Indexed>,
+    /// The fastutil trees made in natural key order (`fastutil_order.rs`).
+    /// The list itself stays in insertion order.
+    natural_trees: HashSet<String>,
 }
 
 /// What an index last saw of its list.
@@ -136,6 +139,7 @@ impl CollectionStore {
         self.capacities.remove(marker);
         self.identity_epochs.remove(marker);
         self.indexed.remove(marker);
+        self.natural_trees.remove(marker);
         self.map.remove(marker)
     }
 
@@ -184,6 +188,19 @@ impl CollectionStore {
 
     pub(crate) fn set_capacity(&mut self, marker: String, capacity: usize, vector: bool) {
         self.capacities.insert(marker, (capacity, vector));
+    }
+
+    /// Whether `marker` is a fastutil tree in natural key order.
+    pub(crate) fn set_natural_tree(&mut self, marker: &str, natural: bool) {
+        if natural {
+            self.natural_trees.insert(marker.to_owned());
+        } else {
+            self.natural_trees.remove(marker);
+        }
+    }
+
+    pub(crate) fn is_natural_tree(&self, marker: &str) -> bool {
+        self.natural_trees.contains(marker)
     }
 
     /// The list of `marker`. Shadows the map's `get`, so that a watch sees it.
@@ -275,5 +292,7 @@ impl CollectionStore {
             .retain(|marker, _| self.map.contains_key(marker));
         self.indexed
             .retain(|marker, _| self.map.contains_key(marker));
+        // A set nothing was added to has a mark and no list.
+        self.natural_trees.retain(|marker| keep(marker));
     }
 }

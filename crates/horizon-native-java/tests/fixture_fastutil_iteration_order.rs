@@ -117,9 +117,27 @@ fn check(fixture: &javac_fixture::Fixture) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The picks of a natural-order tree's first or last key, which the order does
+/// not decide (`fixture_fastutil_tree_picks.rs`).
+const NATURAL_TREE_PICKS: [&str; 13] = [
+    "first",
+    "firstInt",
+    "firstIntKey",
+    "firstKey",
+    "getFirst",
+    "getLast",
+    "last",
+    "lastInt",
+    "lastIntKey",
+    "lastKey",
+    "sequencedFirst",
+    "sortedMapFirstKey",
+    "viewGetFirst",
+];
+
 /// A pick of one element by the order is answered as any other counted call:
-/// Java's answer is never built on. A `same` row takes no pick and answers as
-/// Java does.
+/// Java's answer is never built on. A `same` row takes no pick and, like a
+/// natural tree's first or last key, answers as Java does.
 fn check_picks(fixture: &javac_fixture::Fixture) {
     let mut failures = Vec::new();
     for (name, expected) in PICKS_JAVA25
@@ -136,7 +154,7 @@ fn check_picks(fixture: &javac_fixture::Fixture) {
             &mut host,
         );
         let answers = matches!(&answer, Ok(Value::Ref(Some(text))) if text == expected);
-        let as_expected = if name.starts_with("same") {
+        let as_expected = if name.starts_with("same") || NATURAL_TREE_PICKS.contains(&name) {
             answers && host.neutral_answers() == 0
         } else {
             !answers && host.neutral_answers() > 0

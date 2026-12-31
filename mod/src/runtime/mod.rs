@@ -3593,6 +3593,14 @@ pub trait Host {
         false
     }
 
+    /// Record whether the fastutil tree set or map `tree` is in natural key order
+    /// (`fastutil_order.rs`). A host that keeps no record answers no pick of one.
+    fn set_natural_tree(&mut self, _tree: &Value, _natural: bool) {}
+
+    fn is_natural_tree(&self, _tree: &Value) -> bool {
+        false
+    }
+
     /// Whether an iterator was already made from the fastutil entry set `set` since its entries
     /// were last made, and record that one is now (`iterated`) or that its entries are new
     /// (`!iterated`, which answers `false`). Every iterator over one host copy of the set hands
@@ -10819,6 +10827,16 @@ impl Host for StdHost {
 
     fn is_exact_fastutil_map(&self, map: &Value) -> bool {
         expect_ref(map).is_some_and(|marker| self.exact_fastutil_maps.contains(marker))
+    }
+
+    fn set_natural_tree(&mut self, tree: &Value, natural: bool) {
+        if let Some(marker) = expect_ref(tree) {
+            self.mutable_collections.set_natural_tree(marker, natural);
+        }
+    }
+
+    fn is_natural_tree(&self, tree: &Value) -> bool {
+        expect_ref(tree).is_some_and(|marker| self.mutable_collections.is_natural_tree(marker))
     }
 
     fn note_fastutil_entry_set_iterated(&mut self, set: &Value, iterated: bool) -> bool {
@@ -32436,9 +32454,9 @@ impl<H: Host> Runtime<'_, H> {
                 Some((receiver, rest))
                     if callback.target.name != "<init>" && values.len() > declared =>
                 {
-                    self.count_fastutil_order(&callback.target, Some(receiver), rest)?
+                    self.count_fastutil_order(&callback.target, Some(receiver), rest, false)?
                 }
-                _ => self.count_fastutil_order(&callback.target, None, &values)?,
+                _ => self.count_fastutil_order(&callback.target, None, &values, false)?,
             };
             if picked.is_some() {
                 return Ok(picked);

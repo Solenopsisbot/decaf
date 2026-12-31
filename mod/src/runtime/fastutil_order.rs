@@ -20,6 +20,18 @@
 //! same pick (`stream_pipeline.rs`). `iterator().next()` is a loop's call and
 //! stays with the walks.
 //!
+//! One pick has a value without the order's help: the first or last key of an RB
+//! or AVL tree in natural order is the least or greatest key it holds. Such a
+//! tree (its own class, made with no argument or a `null` comparator) is marked
+//! when it is made (`CollectionStore`), and answers when every key has an order
+//! the runtime knows: all plain `String`s, or all boxes of one class. A keyed
+//! call given `null` or a key of another class drops the mark: Java may reject
+//! it, and the model runs on without the throw.
+//!
+//! Only a call instruction is answered. A method reference's or handle's answer
+//! is not always boxed on its way out (`Optional.map(CharRBTreeSet::lastChar)`),
+//! so those picks stay counted.
+//!
 //! Every other call on such a collection, or given one, counts unless one
 //! decision says it is free of the order ([`Runtime::free_of_order`]): the
 //! member does not read the elements at all, or it only looks up, compares,
@@ -30,13 +42,96 @@
 //! A stream reads the collection at its terminal, the host's copy at the call:
 //! a change in between is counted (`stream_pipeline.rs`).
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::runtime::object_methods::CollectionKind;
 use crate::runtime::{
-    MAX_SUPERCLASS_WALK, MethodRef, NativeError, Runtime, Value, callback_marker, expect_ref,
-    jar_object,
+    Boxed, MAX_SUPERCLASS_WALK, MethodRef, NativeError, Runtime, Value, callback_marker,
+    descriptor_arguments, expect_ref, jar_object,
 };
+
+/// The key types of fastutil's trees: the name in the class, the package, and
+/// the box class and primitive descriptor of a primitive key. `None` for
+/// `Object` trees, whose keys say their class.
+type TreeKey = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const TREE_KEYS: [TreeKey; 8] = [
+    ("Byte", "bytes", Some(("java/lang/Byte", "B"))),
+    ("Char", "chars", Some(("java/lang/Character", "C"))),
+    ("Short", "shorts", Some(("java/lang/Short", "S"))),
+    ("Int", "ints", Some(("java/lang/Integer", "I"))),
+    ("Long", "longs", Some(("java/lang/Long", "J"))),
+    ("Float", "floats", Some(("java/lang/Float", "F"))),
+    ("Double", "doubles", Some(("java/lang/Double", "D"))),
+    ("Object", "objects", None),
+];
+
+/// The key type of the fastutil RB or AVL tree `class`, and whether it is a map.
+/// A `2Reference` map is left out.
+fn fastutil_tree(class: &str) -> Option<(TreeKey, bool)> {
+    let (package, name) = class
+        .strip_prefix("it/unimi/dsi/fastutil/")?
+        .split_once('/')?;
+    let key = TREE_KEYS.into_iter().find(|key| key.1 == package)?;
+    let rest = name.strip_prefix(key.0)?;
+    if matches!(rest, "RBTreeSet" | "AVLTreeSet") {
+        return Some((key, false));
+    }
+    let value = rest.strip_prefix('2')?;
+    let value = value
+        .strip_suffix("RBTreeMap")
+        .or_else(|| value.strip_suffix("AVLTreeMap"))?;
+    (value == "Boolean" || TREE_KEYS.iter().any(|key| key.0 == value)).then_some((key, true))
+}
+
+/// Which end of the tree `r` picks, as how the wanted key compares to the
+/// others: `first`/`last` and their primitive forms, a map's `...Key`, a set's
+/// `getFirst`/`getLast`.
+fn tree_end(r: &MethodRef, key: TreeKey, map: bool) -> Option<Ordering> {
+    let name = if map {
+        r.name.strip_suffix("Key")?
+    } else {
+        match r.name.as_str() {
+            "getFirst" => "first",
+            "getLast" => "last",
+            name => name,
+        }
+    };
+    let (end, form) = match name.strip_prefix("first") {
+        Some(form) => (Ordering::Less, form),
+        None => (Ordering::Greater, name.strip_prefix("last")?),
+    };
+    let returned = r.descriptor.strip_prefix("()")?;
+    let fits = match key.2 {
+        _ if form.is_empty() => returned.starts_with('L'),
+        Some((_, primitive)) => form == key.0 && returned == primitive,
+        None => false,
+    };
+    fits.then_some(end)
+}
+
+/// Whether `value` is a `NaN` key.
+fn is_nan(value: &Value) -> bool {
+    match value {
+        Value::Float(value) => value.is_nan(),
+        Value::Boxed(Boxed::Float(bits)) => f32::from_bits(*bits).is_nan(),
+        _ => false,
+    }
+}
+
+/// `compareTo` of two keys of one class. Java puts every `NaN` above the other
+/// keys, whatever its sign bit.
+fn compare_keys(a: &Value, b: &Value) -> Result<Ordering, NativeError> {
+    Ok(match (is_nan(a), is_nan(b)) {
+        (false, false) => crate::runtime::jdk_stream::natural_compare(a, b)?.cmp(&0),
+        (a, b) => a.cmp(&b),
+    })
+}
 
 /// Whether `class` is a fastutil set or map that iterates in an order other than
 /// insertion order.
@@ -329,6 +424,139 @@ impl<H: crate::runtime::Host> Runtime<'_, H> {
             root = self.root_map_of_view(jar_object::stored_value(&source)).0;
         }
         root
+    }
+
+    /// Mark the tree `receiver` that the constructor `r` makes in natural order.
+    /// A jar's subclass is not one: it may override what a pick reads.
+    pub(crate) fn note_natural_tree(&mut self, r: &MethodRef, receiver: &Value, args: &[Value]) {
+        let natural = r.descriptor == "()V"
+            || r.descriptor == "(Ljava/util/Comparator;)V" && args == [Value::Ref(None)];
+        let own = expect_ref(receiver).and_then(|marker| jar_object::marker_class(marker))
+            == Some(r.owner.as_str());
+        if !natural || !own || fastutil_tree(&r.owner).is_none() {
+            return;
+        }
+        self.host.set_natural_tree(receiver, true);
+    }
+
+    /// Unmark `tree` when the keyed call `r` on it, or on a view of it, is
+    /// given `null` or a key of another class than it holds. A primitive
+    /// parameter is neither.
+    fn check_tree_key(&mut self, r: &MethodRef, receiver: &Value, tree: &Value, args: &[Value]) {
+        let Some(key) = args.first() else {
+            return;
+        };
+        if !self.host.is_natural_tree(tree)
+            || receiver_reading(&r.name, self.is_view(receiver, "values")) != Reading::Key
+            || !descriptor_arguments(&r.descriptor)
+                .first()
+                .is_some_and(|parameter| parameter.starts_with(['L', '[']))
+        {
+            return;
+        }
+        let marker = expect_ref(tree);
+        let held = marker
+            .and_then(|marker| jar_object::marker_class(marker))
+            .and_then(fastutil_tree)
+            .and_then(|(key, _)| key.2.map(|(class, _)| class))
+            .or_else(|| {
+                let first = self.host.collection_slice(marker?)?.first()?;
+                self.key_class(first)
+            });
+        let fits = self
+            .key_class(key)
+            .is_some_and(|class| held.is_none_or(|held| held == class));
+        if !fits {
+            self.host.set_natural_tree(tree, false);
+        }
+    }
+
+    /// The box class of a key whose natural order is known. A `String` with
+    /// U+FFFD may stand for a lone surrogate, which orders elsewhere.
+    fn key_class(&self, key: &Value) -> Option<&'static str> {
+        if self.is_counted_string(key) {
+            return None;
+        }
+        match key {
+            Value::Int(_) => Some("java/lang/Integer"),
+            Value::Long(_) => Some("java/lang/Long"),
+            Value::Float(_) => Some("java/lang/Double"),
+            Value::Boxed(boxed) => Some(boxed.class()),
+            Value::Ref(Some(text))
+                if crate::runtime::value_class::is_plain_string(text) && !text.contains('\u{fffd}') =>
+            {
+                Some("java/lang/String")
+            }
+            _ => None,
+        }
+    }
+
+    /// The key `r` picks from a marked tree, or from the `keySet()` of a marked
+    /// map: the least or greatest it holds, or Java's `NoSuchElementException`
+    /// when it holds none. `None` when `r` is no such pick, or a key's order is
+    /// not known.
+    fn natural_tree_pick(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+    ) -> Result<Option<Value>, NativeError> {
+        let Some(marker) = expect_ref(receiver) else {
+            return Ok(None);
+        };
+        // A `keySet()` is read from its map, which is what the host keeps current.
+        let keys_of = (self.host.view_copy_kind(marker).as_deref() == Some("keySet"))
+            .then(|| self.host.view_copy_source(marker))
+            .flatten()
+            .map(|source| jar_object::stored_value(&source));
+        let tree = keys_of.as_ref().unwrap_or(receiver);
+        if !self.host.is_natural_tree(tree) {
+            return Ok(None);
+        }
+        let Some(marker) = expect_ref(tree) else {
+            return Ok(None);
+        };
+        let Some((key, map)) = jar_object::marker_class(marker).and_then(fastutil_tree) else {
+            return Ok(None);
+        };
+        // A map's `keySet()` picks as a set does.
+        let Some(end) = tree_end(r, key, map && keys_of.is_none()) else {
+            return Ok(None);
+        };
+        if self.collection_uncertain(tree) {
+            return Ok(None);
+        }
+        // Borrowed: a pick reads every key and keeps one.
+        let Some(entries) = self.host.collection_slice(marker) else {
+            return Ok(None);
+        };
+        let mut class = key.2.map(|(class, _)| class);
+        let mut picked: Option<&Value> = None;
+        for candidate in entries.iter().step_by(if map { 2 } else { 1 }) {
+            let Some(own) = self.key_class(candidate) else {
+                return Ok(None);
+            };
+            if *class.get_or_insert(own) != own {
+                return Ok(None);
+            }
+            if let Some(held) = picked
+                && compare_keys(candidate, held)? != end
+            {
+                continue;
+            }
+            picked = Some(candidate);
+        }
+        match picked {
+            // A primitive form hands out the key unboxed.
+            Some(picked) => Ok(Some(crate::runtime::lambda_boxing::unbox_result(
+                &r.descriptor,
+                picked.clone(),
+            ))),
+            None => Err(NativeError::UncaughtException {
+                class: "java/util/NoSuchElementException".into(),
+                message: None,
+                frame: None,
+            }),
+        }
     }
 
     /// The unordered fastutil collection `value` is, or is a view or wrapper
@@ -681,7 +909,7 @@ impl<H: crate::runtime::Host> Runtime<'_, H> {
         args: &[Value],
         replaced: bool,
     ) -> Result<Option<Value>, NativeError> {
-        if !replaced && let Some(value) = self.count_fastutil_order(r, receiver, args)? {
+        if !replaced && let Some(value) = self.count_fastutil_order(r, receiver, args, true)? {
             return Ok(Some(value));
         }
         self.count_identity_set_operand(r, receiver, args)
@@ -689,14 +917,16 @@ impl<H: crate::runtime::Host> Runtime<'_, H> {
 
     /// Count `r` where it shows the order of an unordered fastutil collection:
     /// a member of one, or a library call given one. A member that answers the
-    /// element the order picks ([`picks_by_order`]) is not run: its counted answer
-    /// is returned.
+    /// element the order picks ([`picks_by_order`]) is not run: its answer is
+    /// returned, the key of a natural-order tree for a call `instruction`
+    /// ([`Self::natural_tree_pick`]) and a counted one else.
     #[inline(never)]
     pub(crate) fn count_fastutil_order(
         &mut self,
         r: &MethodRef,
         receiver: Option<&Value>,
         args: &[Value],
+        instruction: bool,
     ) -> Result<Option<Value>, NativeError> {
         // The values before the names: most calls are given no such collection.
         let own = receiver.and_then(|value| self.unordered_fastutil(value));
@@ -708,8 +938,21 @@ impl<H: crate::runtime::Host> Runtime<'_, H> {
         if own.is_none() && given.is_empty() {
             return Ok(None);
         }
+        if let (Some((root, _)), Some(receiver)) = (&own, receiver) {
+            self.check_tree_key(r, receiver, root, args);
+        }
+        // A pick has a value for a natural-order tree of any size. Else the
+        // one the order picks is counted, and a collection with no order runs.
+        let picks = own.is_some() && picks_by_order(&r.name) && !self.runs_jar_method(r, receiver);
+        if picks
+            && instruction
+            && let Some(receiver) = receiver
+            && let Some(key) = self.natural_tree_pick(r, receiver)?
+        {
+            return Ok(Some(key));
+        }
         let own = own.filter(|own| self.has_an_order(own));
-        if own.is_some() && picks_by_order(&r.name) && !self.runs_jar_method(r, receiver) {
+        if picks && own.is_some() {
             return self.counted_unknown(r).map(Some);
         }
         let reads = self.operand_reads(r, receiver, args.len());
