@@ -1146,6 +1146,21 @@ impl<H: Host> Runtime<'_, H> {
         Ok(None)
     }
 
+    /// The kind of the collection `value` is, when the host holds it. A
+    /// fastutil object is known by its class's name.
+    fn held_collection_kind(&self, value: &Value) -> Option<crate::runtime::object_methods::CollectionKind> {
+        use crate::runtime::object_methods::CollectionKind;
+        self.host_collection_kind(value).or_else(|| {
+            let class = crate::runtime::jar_object::marker_class(crate::runtime::expect_ref(value)?)?;
+            let kind = match fastutil_kind(class)? {
+                "map" => CollectionKind::Map,
+                "set" => CollectionKind::Set,
+                _ => CollectionKind::List,
+            };
+            self.host.holds_collection(value).then_some(kind)
+        })
+    }
+
     /// The entries a fastutil map constructor is given. A source map is copied
     /// as `putAll` copies it, so the copy answers as a map filled that way
     /// does. Counted: arrays that hold anything, a source that is not a map the
@@ -1153,7 +1168,8 @@ impl<H: Host> Runtime<'_, H> {
     /// (its comparator goes with it, even when it is empty, unless it is a
     /// `TreeMap` known to have none), into a `Reference`
     /// map (it compares by identity) or into a subclass, whose own `put` Java
-    /// would call.
+    /// would call. So is a key or value a primitive side of the map cannot
+    /// hold, which Java's `put` would not cast.
     fn fill_fastutil_map(
         &mut self,
         r: &MethodRef,
@@ -1179,38 +1195,40 @@ impl<H: Host> Runtime<'_, H> {
         if !first.ends_with("Map;") {
             return Ok(());
         }
-        let is_map = self.host_collection_kind(source)
-            == Some(crate::runtime::object_methods::CollectionKind::Map)
-            || crate::runtime::expect_ref(source)
-                .and_then(|marker| crate::runtime::jar_object::marker_class(marker))
-                .and_then(fastutil_kind)
-                == Some("map")
-                && self.host.holds_collection(source);
+        let is_map =
+            self.held_collection_kind(source) == Some(crate::runtime::object_methods::CollectionKind::Map);
         // So does the comparator of a sorted source.
-        let comparator = first.ends_with("SortedMap;") && !self.is_naturally_ordered_map(source);
+        let comparator = first.ends_with("SortedMap;") && !self.is_naturally_ordered(source);
         // Otherwise there is nothing to copy from an empty source. A jar's own
         // map may fill itself as it is read, so only a library one is trusted
         // to be as empty as the host holds it.
-        let library_source = crate::runtime::expect_ref(source)
-            .and_then(|marker| crate::runtime::jar_object::marker_class(marker))
-            .is_some_and(|class| class.starts_with("java/") || class.starts_with("it/unimi/"));
         if is_map
-            && library_source
+            && is_library_object(source)
             && !comparator
             && !self.collection_uncertain(source)
             && self.collection_elements(source)?.is_empty()
         {
             return Ok(());
         }
-        let own_class = crate::runtime::expect_ref(receiver)
-            .and_then(|marker| crate::runtime::jar_object::marker_class(marker))
-            == Some(r.owner.as_str());
         // A load factor may follow the map.
         if !is_map
-            || !own_class
+            || !is_class(receiver, &r.owner)
             || first.ends_with("SortedMap;")
             || r.owner.contains("Reference")
             || parameters[1..].iter().any(|parameter| *parameter != "F")
+        {
+            self.count_and_continue(r)?;
+            return Ok(());
+        }
+        // `Int2ObjectOpenHashMap` names what its keys and values are.
+        let name = r.owner.rsplit('/').next().unwrap_or(&r.owner);
+        if let Some((key, value)) = name.split_once('2')
+            && !self
+                .collection_elements(source)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|[k, v]| fastutil_map_holds(key, k) && fastutil_map_holds(value, v))
         {
             self.count_and_continue(r)?;
             return Ok(());
@@ -1226,6 +1244,152 @@ impl<H: Host> Runtime<'_, H> {
             .is_none()
         {
             self.host.invoke_instance(&put_all, receiver, &call)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the host keeps the set `source` in an order Java does not walk
+    /// it in, with no table to tell: a `Set.copyOf` is as salted as a
+    /// `Set.of`, and a `newKeySet()` is held in insertion order.
+    fn order_not_javas(&mut self, source: &Value) -> bool {
+        // An unmodifiable or synchronized view walks the set behind it.
+        let root = self.root_map_of_view(source.clone()).0;
+        self.host.is_new_key_set(&root)
+            || matches!(
+                self.host_collection_class(&root).as_deref(),
+                Some(
+                    "java/util/ImmutableCollections$SetN" | "java/util/ImmutableCollections$Set12"
+                )
+            )
+    }
+
+    /// The elements a fastutil set or list constructor is given. A source
+    /// collection the host holds is copied as `addAll` (a list) or `add` (a
+    /// set) takes it, so the copy answers as one filled that way does.
+    /// Counted: arrays that hold anything, iterators, a source whose order the
+    /// host does not know, a source a jar class made (it may fill itself as it
+    /// is read) or a counted call may have changed, elements a collection of
+    /// primitives cannot hold, and a copy that would answer differently: elements with their own `equals`, a tree set (the
+    /// host does not sort it, and one made from a sorted set keeps its
+    /// comparator), a `Reference` collection (it compares by identity), a big
+    /// list, or a subclass, whose own `add` Java would call.
+    fn fill_fastutil_collection(
+        &mut self,
+        r: &MethodRef,
+        receiver: &Value,
+        args: &[Value],
+    ) -> Result<(), NativeError> {
+        let parameters = descriptor_arguments(&r.descriptor);
+        let (Some(first), Some(source)) = (parameters.first(), args.first()) else {
+            return Ok(());
+        };
+        if first.starts_with('[') {
+            let array = self.materialize_host_array(source.clone());
+            // The `int`s after the array are `offset, length` or a size.
+            let ints: Vec<i32> = parameters
+                .iter()
+                .zip(args)
+                .filter_map(|(parameter, argument)| match argument {
+                    Value::Int(int) if *parameter == "I" => Some(*int),
+                    _ => None,
+                })
+                .collect();
+            let none_taken = self.owned_array(&array).is_some_and(|array| {
+                let (offset, taken) = match ints[..] {
+                    [offset, length] => (offset, i64::from(length)),
+                    [size] => (0, i64::from(size)),
+                    _ => (0, array.len() as i64),
+                };
+                taken == 0 && usize::try_from(offset).is_ok_and(|offset| offset <= array.len())
+            });
+            if !none_taken {
+                self.count_and_continue(r)?;
+            }
+            return Ok(());
+        }
+        // A capacity is no source, and a `null` comparator or strategy is none.
+        if !first.starts_with('L') || first.ends_with("Comparator;") || first.ends_with("Strategy;")
+        {
+            return Ok(());
+        }
+        // A target that keeps no insertion order shows nothing of its source's:
+        // its own order reads are counted (`fastutil_order.rs`). An unordered
+        // fastutil source of any other target is counted there too, at this call.
+        let keeps_order = !crate::runtime::fastutil_order::unordered_class(&r.owner);
+        let mut unordered = false;
+        let elements = if matches!(
+            self.held_collection_kind(source),
+            Some(
+                crate::runtime::object_methods::CollectionKind::List
+                    | crate::runtime::object_methods::CollectionKind::Set
+            )
+        ) && is_library_object(source)
+            && !self.collection_uncertain(source)
+        {
+            // A hash source is read in the order it iterates, which some runs
+            // do not repeat.
+            self.refresh_set_from_map(source)?;
+            unordered = keeps_order && self.order_arguments(std::slice::from_ref(source))?;
+            let elements = self.collection_elements(source).ok();
+            unordered |= keeps_order
+                && elements.as_ref().is_some_and(|elements| elements.len() > 1)
+                && self.order_not_javas(source);
+            elements
+        } else {
+            None
+        };
+        let comparator = first.ends_with("SortedSet;") && !self.is_naturally_ordered(source);
+        if !comparator && elements.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let class = r.owner.rsplit('/').next().unwrap_or(&r.owner);
+        let set = fastutil_kind(&r.owner) == Some("set");
+        // A load factor may follow the source. The host's fastutil collections
+        // do not find an element by the `equals` of its class, as Java's do.
+        let exact = is_class(receiver, &r.owner)
+            && !self.holds_value_keys(source)
+            && !class.contains("Reference")
+            && !class.contains("Tree")
+            && !class.ends_with("BigList")
+            && parameters[1..].iter().all(|parameter| *parameter == "F");
+        let Some(elements) = elements.filter(|elements| {
+            exact
+                && elements
+                    .iter()
+                    .all(|element| fastutil_holds(class, element))
+        }) else {
+            self.count_and_continue(r)?;
+            return Ok(());
+        };
+        // The host's order may not be the one Java walks the source in.
+        if unordered {
+            self.count_and_continue(r)?;
+        }
+        // A list takes the source whole; a set adds one element at a time, as
+        // its `add` keeps each element once.
+        let (owner, name, descriptor, calls) = if set {
+            ("java/util/Set", "add", "(Ljava/lang/Object;)Z", elements)
+        } else {
+            (
+                "java/util/List",
+                "addAll",
+                "(Ljava/util/Collection;)Z",
+                vec![source.clone()],
+            )
+        };
+        let add = MethodRef {
+            owner: owner.into(),
+            name: name.into(),
+            descriptor: descriptor.into(),
+        };
+        for argument in calls {
+            let mut call = [argument];
+            if self
+                .invoke_collection_dispatch(&add, 0xb9, Some(receiver), &mut call, &[], "", "")?
+                .is_none()
+            {
+                self.host.invoke_instance(&add, receiver, &call)?;
+            }
         }
         Ok(())
     }
@@ -1253,14 +1417,16 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(None);
         };
         if r.name == "<init>" {
-            if kind == "map" && crate::runtime::expect_ref(&receiver).is_some() {
+            if crate::runtime::expect_ref(&receiver).is_some() {
                 self.host.register_mutable_collection(&receiver, kind);
-                // Only a no-arg constructor leaves the host table equal to the Java map
-                // (the copy constructors fill the Java map, never the host's).
-                self.host.mark_exact_fastutil_map(
-                    &receiver,
-                    r.owner == LINKED_OBJECT2BOOLEAN_MAP && r.descriptor == "()V",
-                );
+                if kind == "map" {
+                    // Only a no-arg constructor leaves the host table equal to the Java
+                    // map (the copy constructors fill the Java map, never the host's).
+                    self.host.mark_exact_fastutil_map(
+                        &receiver,
+                        r.owner == LINKED_OBJECT2BOOLEAN_MAP && r.descriptor == "()V",
+                    );
+                }
             }
             // A comparator or a hash strategy stays with the collection, however
             // few entries it is given, and neither is modelled. A `null`
@@ -1275,6 +1441,8 @@ impl<H: Host> Runtime<'_, H> {
                 self.count_and_continue(r)?;
             } else if kind == "map" {
                 self.fill_fastutil_map(r, &receiver, args)?;
+            } else {
+                self.fill_fastutil_collection(r, &receiver, args)?;
             }
             return Ok(Some(Value::Void));
         }
@@ -2726,6 +2894,63 @@ fn unbox_primitive(descriptor: &str, value: &Value) -> Value {
 pub(crate) const LINKED_OBJECT2BOOLEAN_MAP: &str =
     "it/unimi/dsi/fastutil/objects/Object2BooleanLinkedOpenHashMap";
 
+/// Whether `value`'s class is `class` itself, not a subclass of it.
+fn is_class(value: &Value, class: &str) -> bool {
+    crate::runtime::expect_ref(value).and_then(|marker| crate::runtime::jar_object::marker_class(marker))
+        == Some(class)
+}
+
+/// Whether `value` is an object of a JDK or fastutil class, whose contents the
+/// host holds in full.
+fn is_library_object(value: &Value) -> bool {
+    crate::runtime::expect_ref(value)
+        .and_then(|marker| crate::runtime::jar_object::marker_class(marker))
+        .is_some_and(|class| class.starts_with("java/") || class.starts_with("it/unimi/"))
+}
+
+/// The first word of a class name's side: `Int` of `IntArrayList`.
+fn first_word(side: &str) -> &str {
+    side.char_indices()
+        .skip(1)
+        .find(|(_, letter)| letter.is_ascii_uppercase())
+        .map_or(side, |(end, _)| &side[..end])
+}
+
+/// [`fastutil_holds`] for an entry of a map a constructor copies, which may
+/// also be what a method ref returned: that is held unboxed, a `boolean`,
+/// `byte`, `short` or `char` as an `int` in its range and a `float` as a
+/// `double` it can hold. The elements of a set or list are printed, so their
+/// copy does not take these.
+fn fastutil_map_holds(side: &str, element: &Value) -> bool {
+    let unboxed = match (first_word(side), element) {
+        ("Boolean", Value::Int(number)) => matches!(number, 0 | 1),
+        ("Byte", Value::Int(number)) => i8::try_from(*number).is_ok(),
+        ("Short", Value::Int(number)) => i16::try_from(*number).is_ok(),
+        ("Char", Value::Int(number)) => u16::try_from(*number).is_ok(),
+        ("Float", Value::Float(number)) => number.is_nan() || f64::from(*number as f32) == *number,
+        _ => false,
+    };
+    unboxed || fastutil_holds(side, element)
+}
+
+/// Whether fastutil holds `element` as it is where a class name says `side`:
+/// the start of a collection's (`IntArrayList`), or of either side of a map's
+/// (`Int2ObjectOpenHashMap`). A primitive side takes only its own box, and no
+/// `null`; `Object` and `Reference` take anything.
+fn fastutil_holds(side: &str, element: &Value) -> bool {
+    let element = &*crate::runtime::boxed::canonical(element);
+    match first_word(side) {
+        "Int" => matches!(element, Value::Int(_)),
+        "Long" => matches!(element, Value::Long(_)),
+        "Double" => matches!(element, Value::Float(_)),
+        "Float" => matches!(element, Value::Boxed(Boxed::Float(_))),
+        "Short" => matches!(element, Value::Boxed(Boxed::Short(_))),
+        "Byte" => matches!(element, Value::Boxed(Boxed::Byte(_))),
+        "Char" => matches!(element, Value::Boxed(Boxed::Character(_))),
+        "Boolean" => matches!(element, Value::Boxed(Boxed::Boolean(_))),
+        _ => true,
+    }
+}
 /// The `java.util` collection kind (`map`, `list`, `set`) a fastutil
 /// collection class implements, from its name; a fastutil iterator, function
 /// or comparator is none of them.

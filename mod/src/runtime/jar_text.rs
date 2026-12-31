@@ -271,7 +271,11 @@ impl<H: Host> Runtime<'_, H> {
                 .map(Some);
         }
         // A host collection holding objects only the runtime can print (#670).
-        if let Some(text) = self.collection_to_string(value, false, class, method)? {
+        // A jar object whose class declares `toString` is not printed as one:
+        // that method runs below.
+        if !self.jar_declares_to_string(value)
+            && let Some(text) = self.collection_to_string(value, false, class, method)?
+        {
             return Ok(Some(Value::Ref(Some(text))));
         }
         // A host map entry prints `key=value` (`host_entry.rs`).

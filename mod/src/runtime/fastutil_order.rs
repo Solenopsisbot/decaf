@@ -40,7 +40,7 @@ use crate::runtime::{
 
 /// Whether `class` is a fastutil set or map that iterates in an order other than
 /// insertion order.
-fn unordered_class(class: &str) -> bool {
+pub(crate) fn unordered_class(class: &str) -> bool {
     matches!(
         crate::runtime::library_dispatch::fastutil_kind(class),
         Some("map" | "set")
@@ -551,6 +551,11 @@ impl<H: crate::runtime::Host> Runtime<'_, H> {
             casts |= self
                 .fastutil_class(&root)
                 .is_some_and(|class| !class.starts_with("it/unimi/dsi/fastutil/objects/"));
+            // What a constructor fills holds nothing yet, and the host does not
+            // hold it as a collection until the constructor runs.
+            if own && name == "<init>" {
+                continue;
+            }
             let Ok(held) = self.collection_elements(operand) else {
                 return false;
             };

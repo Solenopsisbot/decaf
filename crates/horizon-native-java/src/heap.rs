@@ -746,6 +746,7 @@ impl StdHost {
         self.view_kinds.retain(|key, _| keep(key));
         self.sub_lists.retain(|key, _| keep(key));
         self.detached_sub_lists.retain(|key| keep(key));
+        self.new_key_sets.retain(|key| keep(key));
         // The class a sub-list reports (`getClass`), keyed by the list's own collection: it goes
         // with the list. Unpruned, every `subList` a draw made stayed here for good (#609 round 5:
         // a pouch tooltip's `subList` per make).
@@ -3341,6 +3342,7 @@ mod tests {
             "sub_lists",
             "sub_list_class_names",
             "detached_sub_lists",
+            "new_key_sets",
             "list_iterators",
             "deque_layouts",
             "iterator_sources",

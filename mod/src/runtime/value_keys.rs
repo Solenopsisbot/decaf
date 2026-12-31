@@ -189,7 +189,15 @@ impl<H: Host> Runtime<'_, H> {
     /// Whether an element of the set `set` is found by value.
     pub(crate) fn holds_value_keys(&self, set: &Value) -> bool {
         self.collection_elements(set)
-            .is_ok_and(|elements| elements.iter().any(|element| self.value_key(element)))
+            .is_ok_and(|elements| elements.iter().any(|element| self.found_by_value(element)))
+    }
+
+    /// [`Self::value_key`] for an element: an `Optional` compares what it
+    /// holds, so one holding such a key is found by value too.
+    fn found_by_value(&self, element: &Value) -> bool {
+        self.value_key(element)
+            || crate::runtime::host_optional::optional_present(element)
+                .is_some_and(|held| self.found_by_value(&held))
     }
 
     /// Whether `value`'s `equals` and `hashCode` can run at any time and in

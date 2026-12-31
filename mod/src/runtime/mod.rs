@@ -3323,6 +3323,11 @@ pub trait Host {
         false
     }
 
+    /// Whether `value` is a set `ConcurrentHashMap.newKeySet()` made.
+    fn is_new_key_set(&self, _value: &Value) -> bool {
+        false
+    }
+
     fn is_chm_set(&self, _value: &Value) -> bool {
         false
     }
@@ -4881,6 +4886,9 @@ pub struct StdHost {
     sub_list_class_names: BTreeMap<String, String>,
     /// Live SetFromMap marker -> backing map marker.
     set_from_map_views: BTreeMap<String, String>,
+    /// The sets `ConcurrentHashMap.newKeySet()` made, which the host keeps in
+    /// insertion order and Java walks in hash order.
+    new_key_sets: BTreeSet<String>,
     next_set_from_map: u64,
     /// Chat components changed in place, by marker (`host_component.rs`).
     pub(crate) component_states: host_component::States,
@@ -5387,6 +5395,7 @@ impl StdHost {
             detached_sub_lists: BTreeSet::new(),
             sub_list_class_names: BTreeMap::new(),
             set_from_map_views: BTreeMap::new(),
+            new_key_sets: BTreeSet::new(),
             next_set_from_map: 0,
             component_states: BTreeMap::new(),
             unmodifiable_collections: BTreeMap::new(),
@@ -10349,6 +10358,10 @@ impl Host for StdHost {
         }
     }
 
+    fn is_new_key_set(&self, value: &Value) -> bool {
+        jar_object::object_key(value).is_some_and(|marker| self.new_key_sets.contains(marker))
+    }
+
     fn is_chm_set(&self, value: &Value) -> bool {
         let Some(marker) = crate::runtime::jar_object::object_key(value) else {
             return false;
@@ -13002,7 +13015,13 @@ impl Host for StdHost {
                 "java/util/concurrent/ConcurrentHashMap",
                 "newKeySet",
                 "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;",
-            ) => Ok(self.empty_collection("set")),
+            ) => {
+                let set = self.empty_collection("set");
+                if let Some(marker) = jar_object::object_key(&set) {
+                    self.new_key_sets.insert(marker.to_owned());
+                }
+                Ok(set)
+            }
             ("java/util/Collections", "emptyMap", "()Ljava/util/Map;") => {
                 Ok(self.unmodifiable_from(&r.owner, &r.name, "map", Vec::new()))
             }
@@ -21754,6 +21773,9 @@ pub(crate) struct CollectionShape {
     marker: String,
     values: Vec<Value>,
     is_map: bool,
+    /// Printed between braces: a map, or a fastutil set (`AbstractObjectSet`
+    /// and its primitive kin).
+    braces: bool,
     checks_itself: bool,
 }
 
@@ -21797,11 +21819,13 @@ impl CollectionShape {
                     | "java/util/concurrent/LinkedTransferQueue"
             )
         });
+        let braces = is_map || class.and_then(library_dispatch::fastutil_kind) == Some("set");
         Ok(Self {
             receiver: value.clone(),
             marker,
             values,
             is_map,
+            braces,
             checks_itself,
         })
     }
@@ -21839,6 +21863,8 @@ impl CollectionShape {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{{{pairs}}}")
+        } else if self.braces {
+            format!("{{{}}}", texts.join(", "))
         } else {
             format!("[{}]", texts.join(", "))
         }
@@ -41957,6 +41983,11 @@ impl<H: Host> Runtime<'_, H> {
         let Some(receiver) = receiver else {
             return Ok(None);
         };
+        // A `super.toString()` into a jar class that declares it, or inherits it
+        // from one, runs that method, not the collection printer.
+        if self.class_declares_to_string(&r.owner) {
+            return Ok(None);
+        }
         Ok(self
             .collection_to_string(receiver, is_map_owner(&r.owner), class, method)?
             .map(|text| Value::Ref(Some(text))))
@@ -41979,15 +42010,34 @@ impl<H: Host> Runtime<'_, H> {
         class: &str,
         method: &str,
     ) -> Result<Option<String>, NativeError> {
-        let Some(kind) = self.host_collection_kind(receiver) else {
+        // An unmodifiable view's `toString` is the wrapped collection's.
+        if let Some(source) =
+            expect_ref(receiver).and_then(|marker| self.host.unmodifiable_view_source(marker))
+        {
+            let source = jar_object::stored_value(&source);
+            if self.jar_declares_to_string(&source) {
+                return self
+                    .value_of_text(&source, "Ljava/lang/Object;", class, method)
+                    .map(Some);
+            }
+        }
+        // The host names a set by its class, which a jar subclass of a
+        // fastutil set does not show: printed here, between its braces.
+        let jar_set = self.jar_fastutil_set(receiver);
+        let kind = self.host_collection_kind(receiver);
+        if kind.is_none() && !(jar_set.is_some() && self.host.holds_collection(receiver)) {
             return Ok(None);
-        };
-        let is_map = owner_is_map || kind == object_methods::CollectionKind::Map;
+        }
+        let is_map = owner_is_map || kind == Some(object_methods::CollectionKind::Map);
         // An identity set of two or more keys prints in identity-hash order,
         // wherever it is nested (a map's value, an optional's payload, a
         // record component): counted, never printed in the host's order. So is
-        // a hash collection whose table has no known order.
-        if self.identity_set_order_unknown(receiver) || self.table_order_unknown(receiver)? {
+        // a hash collection whose table has no known order, and a jar set that
+        // does not print what the host holds of it.
+        if jar_set == Some(false)
+            || self.identity_set_order_unknown(receiver)
+            || self.table_order_unknown(receiver)?
+        {
             let unknown = self
                 .host
                 .unknown_operand_call(&crate::runtime::jar_text::object_to_string())?;
@@ -42014,12 +42064,15 @@ impl<H: Host> Runtime<'_, H> {
                     .as_ref()
                     .is_some_and(|r| self.uncertain_reachable(element, r).is_some())
         };
-        if self.host.collection_any(receiver, &mut runtime_prints) != Some(true) {
+        if jar_set.is_none()
+            && self.host.collection_any(receiver, &mut runtime_prints) != Some(true)
+        {
             return Ok(None);
         }
-        let Ok(shape) = CollectionShape::of(&*self.host, receiver, is_map) else {
+        let Ok(mut shape) = CollectionShape::of(&*self.host, receiver, is_map) else {
             return Ok(None);
         };
+        shape.braces |= jar_set.is_some();
         // One level of nested printing: a cycle ends in a `StackOverflowError` (#250).
         let _level = host_recursion::enter()?;
         let mut texts = Vec::with_capacity(shape.values().len());
@@ -42030,6 +42083,53 @@ impl<H: Host> Runtime<'_, H> {
             });
         }
         Ok(Some(shape.join(texts)))
+    }
+
+    /// Whether `value` is a jar object whose class, or a jar superclass of it,
+    /// declares `toString()`: Java prints it with that method, not as the
+    /// collection it extends.
+    pub(crate) fn jar_declares_to_string(&self, value: &Value) -> bool {
+        self.jar_object_class(value)
+            .is_some_and(|class| self.class_declares_to_string(&class))
+    }
+
+    /// Whether `class`, or a jar superclass of it, is a jar class that declares
+    /// `toString()`.
+    fn class_declares_to_string(&self, class: &str) -> bool {
+        self.member_owner(class, "toString", "()Ljava/lang/String;")
+            // A jar may ship fastutil itself.
+            .is_some_and(|(owner, jar_owned)| {
+                jar_owned && library_dispatch::fastutil_kind(&owner).is_none()
+            })
+    }
+
+    /// Whether `receiver` prints an object of a jar class that extends a
+    /// fastutil set (`None`: it does not), and if so whether that prints what
+    /// the host holds of it, as `AbstractObjectSet` does. That `toString` walks
+    /// `iterator` for `size` elements, so it does not when a jar class declares
+    /// either one.
+    fn jar_fastutil_set(&self, receiver: &Value) -> Option<bool> {
+        let marker = expect_ref(receiver)?;
+        // An unmodifiable view prints the set it wraps.
+        let source = self.host.unmodifiable_view_source(marker);
+        let class = jar_object::marker_class(source.as_deref().unwrap_or(marker))?;
+        let mut current = class.to_owned();
+        let mut host_contents = true;
+        for _ in 0..MAX_SUPERCLASS_WALK {
+            if let Some(kind) = library_dispatch::fastutil_kind(&current) {
+                return (kind == "set" && current != class).then_some(host_contents);
+            }
+            let file = self.class(&current)?;
+            // An instance method of no arguments, neither static nor private.
+            host_contents &= !file.methods.iter().any(|method| {
+                matches!(&*method.name, "iterator" | "size")
+                    && method.descriptor.starts_with("()")
+                    && !method.is_static()
+                    && method.access & 0x0002 == 0
+            });
+            current = file.super_name.clone();
+        }
+        None
     }
 
     /// Walk jar superclasses from `class` and return the first non-jar

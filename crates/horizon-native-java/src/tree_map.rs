@@ -689,11 +689,12 @@ impl<H: Host> Runtime<'_, H> {
         TreeKind::of(self.host_collection_class(value)?.as_str())
     }
 
-    /// Whether `value` is a tree or skip-list map the host holds in natural
-    /// order. A view of one, or any other sorted map, is not known to be.
-    pub(crate) fn is_naturally_ordered_map(&self, value: &Value) -> bool {
-        self.tree_kind(value).is_some_and(|tree| tree.map)
-            && expect_ref(value).is_some_and(|map| self.host.collection_comparator(map).is_none())
+    /// Whether `value` is a tree or skip-list map or set the host holds in
+    /// natural order. A view of one, or any other sorted collection, is not
+    /// known to be.
+    pub(crate) fn is_naturally_ordered(&self, value: &Value) -> bool {
+        self.tree_kind(value).is_some()
+            && expect_ref(value).is_some_and(|tree| self.host.collection_comparator(tree).is_none())
     }
 
     /// `compare(a, b)`: the comparator, or `a.compareTo(b)`.
