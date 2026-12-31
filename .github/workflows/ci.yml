@@ -229,6 +229,7 @@ jobs:
             --test fixture_jdk_calls --test fixture_guava_multimap \
             --test fixture_host_fabric_runtime --test fixture_gson_to_json_tree \
             --test fixture_fastutil_sorted_entry_set \
+            --test fixture_fastutil_iteration_order \
             -- --include-ignored
 
   gates:
