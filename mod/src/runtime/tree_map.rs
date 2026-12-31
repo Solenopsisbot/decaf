@@ -1044,25 +1044,19 @@ impl<H: Host> Runtime<'_, H> {
         }
     }
 
-    /// `equals` between two maps when one is sorted: each key is asked of the
-    /// other map (`get`), so a key that only compares equal is found.
-    /// `Ok(None)`: not such a pair.
-    pub(crate) fn sorted_map_equals(
-        &mut self,
-        map: &Value,
-        other: &Value,
-    ) -> Result<Option<bool>, NativeError> {
-        let is_map = |this: &Self, value: &Value| {
-            this.host_collection_kind(value) == Some(CollectionKind::Map)
-        };
-        if !is_map(self, map) || !is_map(self, other) {
-            return Ok(None);
+    /// The comparator of a sorted map; `None` is the natural order's too.
+    fn map_comparator(&self, map: &Value) -> Option<Value> {
+        self.tree_kind(map)
+            .and_then(|_| self.host.collection_comparator(expect_ref(map)?))
+    }
+
+    /// Whether [`Self::sorted_map_equals`] compares `map` with `other`: by
+    /// `get`, as `AbstractMap.equals` does, or as a skip list does.
+    pub(crate) fn compares_as_sorted(&self, map: &Value, other: &Value) -> bool {
+        let is_map = |value: &Value| self.host_collection_kind(value) == Some(CollectionKind::Map);
+        if !is_map(map) || !is_map(other) {
+            return false;
         }
-        let comparator = |this: &Self, value: &Value| {
-            this.tree_kind(value)
-                .and_then(|_| this.host.collection_comparator(expect_ref(value)?))
-        };
-        let concurrent = self.is_skip_list(map);
         // `AbstractMap.equals`: `TreeMap`'s, and a hash map's of a map whose
         // comparator may take one key for another.
         let abstract_equals = match self.host_collection_class(map).as_deref() {
@@ -1077,22 +1071,34 @@ impl<H: Host> Runtime<'_, H> {
                 self.tree_kind(other).is_some()
             }
             // Any other map, `Map.of` and `Hashtable` among them.
-            _ => comparator(self, other).is_some(),
+            _ => self.map_comparator(other).is_some(),
         };
-        if !concurrent && !abstract_equals {
+        self.is_skip_list(map) || abstract_equals
+    }
+
+    /// `equals` between two maps when one is sorted: each key is asked of the
+    /// other map (`get`), so a key that only compares equal is found.
+    /// `Ok(None)`: not such a pair.
+    pub(crate) fn sorted_map_equals(
+        &mut self,
+        map: &Value,
+        other: &Value,
+    ) -> Result<Option<bool>, NativeError> {
+        if !self.compares_as_sorted(map, other) {
             return Ok(None);
         }
+        let concurrent = self.is_skip_list(map);
         if map == other {
             return Ok(Some(true));
         }
-        let ours = comparator(self, map);
+        let ours = self.map_comparator(map);
         let marks =
             |this: &Self| [map, other].map(|side| this.host.collection_generation(marker_of(side)));
         let before = marks(self);
         let equal = if !concurrent {
             self.collection_elements(map)?.len() == self.collection_elements(other)?.len()
                 && self.map_holds(other, map, true)?
-        } else if self.tree_kind(other).is_some() && ours == comparator(self, other) {
+        } else if self.tree_kind(other).is_some() && ours == self.map_comparator(other) {
             self.skip_map_equals_sorted(map, other, &ours)?
         } else {
             self.map_holds(map, other, false)? && self.map_holds(other, map, false)?

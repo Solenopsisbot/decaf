@@ -42,6 +42,11 @@ Their counted neighbours end in `Walk`. A loud value that
 `replace(k, old, new)` or an entry set's `contains` compares stays counted
 (`loudComparedValueWalk`, `referenceEntryWalk`): the host does not run its
 `equals` there.
+The rows from `sizedUnequal` on are about jar overrides (issue 810): a jar
+`size()`, `iterator()`, `get()` or `containsKey()` that Java runs behind
+`equals` or a map's view is run or counted. A set that compares by
+`containsAll` both ways asks no `size()`, and a jar argument of it is walked by
+its own members.
 `demo/Picks.java` holds the calls whose answer is one element that the order
 picks (`first`, `firstKey`, `pollFirstEntry`, `findFirst`, ...). Such a call is
 answered as any other counted call, so it must not answer as `picks.txt`; a

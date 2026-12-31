@@ -698,6 +698,11 @@ impl<H: crate::Host> Runtime<'_, H> {
         receiver: Option<&Value>,
         args: &[Value],
     ) -> Result<Option<Value>, NativeError> {
+        // Every path to a library member comes through here, lambdas and
+        // method handles included.
+        if let Some(answer) = self.count_skipped_overrides(r, receiver, args)? {
+            return Ok(Some(answer));
+        }
         // The values before the names: most calls are given no such collection.
         let own = receiver.and_then(|value| self.unordered_fastutil(value));
         let given: Vec<(usize, (Value, usize))> = args

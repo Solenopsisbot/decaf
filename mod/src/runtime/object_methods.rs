@@ -656,6 +656,13 @@ impl<H: Host> Runtime<'_, H> {
             return Ok(false);
         }
         self.count_fastutil_equals(a, b)?;
+        if self.equals_skips_override(a, b, false) {
+            self.host.unknown_operand_call(&MethodRef {
+                owner: "java/lang/Object".into(),
+                name: "equals".into(),
+                descriptor: EQUALS.into(),
+            })?;
+        }
         // One level of a nested `equals` (#250).
         let _level = crate::runtime::host_recursion::enter()?;
         // A stream is an identity object. Its marker is an internal capability,
@@ -804,7 +811,10 @@ impl<H: Host> Runtime<'_, H> {
                     }
                 }
                 if self.host_collection_kind(a) == Some(CollectionKind::Set)
-                    && self.host_collection_kind(b) == Some(CollectionKind::Set)
+                    && (self.host_collection_kind(b) == Some(CollectionKind::Set)
+                        // A jar `Set` is walked by its own members.
+                        || self.stateless_jar_object(b).is_some()
+                            && self.known_instance_of(b, "java/util/Set") == Some(true))
                 {
                     return self.abstract_set_equals(a, b);
                 }
@@ -878,7 +888,8 @@ impl<H: Host> Runtime<'_, H> {
         a: &Value,
         b: &Value,
     ) -> Result<bool, NativeError> {
-        if identical(a, b) {
+        // A wrapper's `equals` is that of the set behind it.
+        if identical(a, b) || identical(&self.unwrapped(a), b) {
             return Ok(true);
         }
         let is_set = match self.host_collection_kind(b) {
@@ -906,24 +917,38 @@ impl<H: Host> Runtime<'_, H> {
                 &[],
             )
         };
-        let mine = match size(self, a)? {
-            Value::Int(size) => size,
-            other => {
-                return Err(NativeError::Metadata(format!(
-                    "Set.size answered {other:?}"
-                )));
+        use crate::runtime::override_calls::SetEquals;
+        // A set that asks no size compares what the host holds. A jar argument
+        // holds what its own members answer, so those are run instead.
+        let reads = self.set_equals(a);
+        let own = reads != SetEquals::Sized && self.has_set_members(b);
+        let held = (reads != SetEquals::Sized && !own)
+            .then(|| self.host.collection_len(a).zip(self.host.collection_len(b)))
+            .flatten();
+        if let Some((mine, theirs)) = held {
+            if mine != theirs {
+                return Ok(false);
             }
-        };
-        let theirs = match size(self, b)? {
-            Value::Int(size) => size,
-            other => {
-                return Err(NativeError::Metadata(format!(
-                    "Set.size answered {other:?}"
-                )));
+        } else if !own {
+            let mine = match size(self, a)? {
+                Value::Int(size) => size,
+                other => {
+                    return Err(NativeError::Metadata(format!(
+                        "Set.size answered {other:?}"
+                    )));
+                }
+            };
+            let theirs = match size(self, b)? {
+                Value::Int(size) => size,
+                other => {
+                    return Err(NativeError::Metadata(format!(
+                        "Set.size answered {other:?}"
+                    )));
+                }
+            };
+            if mine != theirs {
+                return Ok(false);
             }
-        };
-        if mine != theirs {
-            return Ok(false);
         }
         // `containsAll(b)` asks `a.contains(e)` for `b`'s elements in `b`'s
         // order: an identity set of two or more keys has no reproducible order
@@ -937,111 +962,165 @@ impl<H: Host> Runtime<'_, H> {
             })?;
             return Ok(false);
         }
-        if self.host_collection_kind(b).is_some() {
+        // An identity set finds strings by identity, which the rows the host
+        // holds keep better than what a jar iterator hands out.
+        let own_iterator = self.identity_set_from_map_root(a).is_none()
+            && self
+                .concrete_subclass_hooks(b)
+                .is_some_and(|(_, hooks)| hooks.iter().any(|hook| hook == "iterator"));
+        // Only a jar argument shows which of a copy-on-write set's elements it
+        // was given twice.
+        let mut unmatched = match reads {
+            SetEquals::Iterated if own => Some(self.collection_elements(a)?),
+            _ => None,
+        };
+        if self.host_collection_kind(b).is_some() && !own_iterator {
             // Host-backed JDK/Guava collections already expose their exact
             // iteration order and contents.  Walking those values directly
             // avoids turning an otherwise modelled `iterator()` into a
             // counted call.  A jar Set takes the interpreter path below.
             for element in self.collection_elements(b)? {
-                let found = self.call_virtual(
+                if !self.set_takes(a, &element, &mut unmatched, own)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let iterator = match self.call_virtual(
+                crate::runtime::jdk_call::Site::Interface,
+                "java/util/Set",
+                "iterator",
+                "()Ljava/util/Iterator;",
+                b,
+                &[],
+            ) {
+                Ok(iterator) => iterator,
+                Err(error) => return self.set_equals_threw(error, own),
+            };
+            let iterator = iterator;
+            loop {
+                let has_next = match self.call_virtual(
                     crate::runtime::jdk_call::Site::Interface,
-                    "java/util/Set",
-                    "contains",
-                    "(Ljava/lang/Object;)Z",
-                    a,
-                    std::slice::from_ref(&element),
-                );
-                match found {
-                    Ok(Value::Int(0)) => return Ok(false),
-                    Ok(_) => {}
-                    Err(NativeError::UncaughtException { class, .. })
-                        if class == "java/lang/ClassCastException"
-                            || class == "java/lang/NullPointerException" =>
-                    {
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(error),
+                    "java/util/Iterator",
+                    "hasNext",
+                    "()Z",
+                    &iterator,
+                    &[],
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return self.set_equals_threw(error, own),
+                };
+                if !matches!(has_next, Value::Int(flag) if flag != 0) {
+                    break;
+                }
+                let element = match self.call_virtual(
+                    crate::runtime::jdk_call::Site::Interface,
+                    "java/util/Iterator",
+                    "next",
+                    "()Ljava/lang/Object;",
+                    &iterator,
+                    &[],
+                ) {
+                    Ok(value) => value,
+                    Err(error) => return self.set_equals_threw(error, own),
+                };
+                if !self.set_takes(a, &element, &mut unmatched, own)? {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(rows) = unmatched {
+            return Ok(rows.is_empty());
+        }
+        if !own || reads != SetEquals::Walked {
+            return Ok(true);
+        }
+        // The other way round, for a set that asks no size. A set class's
+        // `containsAll` that the jar keeps is a loop of `contains`; a
+        // copy-on-write set's compares the array it holds.
+        let hooks = self.concrete_subclass_hooks(b);
+        let kept = self.host_collection_kind(b).is_some()
+            && !hooks
+                .as_ref()
+                .is_some_and(|(_, hooks)| hooks.iter().any(|hook| hook == "containsAll"));
+        if kept {
+            let mut array = match hooks {
+                Some((base, _)) if base == "java/util/concurrent/CopyOnWriteArraySet" => {
+                    Some(self.collection_elements(b)?)
+                }
+                _ => None,
+            };
+            for element in self.collection_elements(a)? {
+                if !self.set_takes(b, &element, &mut array, own)? {
+                    return Ok(false);
                 }
             }
             return Ok(true);
         }
-        let iterator = match self.call_virtual(
+        let found = self.call_virtual(
             crate::runtime::jdk_call::Site::Interface,
             "java/util/Set",
-            "iterator",
-            "()Ljava/util/Iterator;",
+            "containsAll",
+            "(Ljava/util/Collection;)Z",
             b,
-            &[],
-        ) {
-            Ok(iterator) => iterator,
-            Err(NativeError::UncaughtException { class, .. })
-                if class == "java/lang/ClassCastException"
-                    || class == "java/lang/NullPointerException" =>
-            {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
-        let iterator = iterator;
-        loop {
-            let has_next = match self.call_virtual(
-                crate::runtime::jdk_call::Site::Interface,
-                "java/util/Iterator",
-                "hasNext",
-                "()Z",
-                &iterator,
-                &[],
-            ) {
-                Ok(value) => value,
-                Err(NativeError::UncaughtException { class, .. })
-                    if class == "java/lang/ClassCastException"
-                        || class == "java/lang/NullPointerException" =>
-                {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
-            if !matches!(has_next, Value::Int(flag) if flag != 0) {
-                break;
-            }
-            let element = match self.call_virtual(
-                crate::runtime::jdk_call::Site::Interface,
-                "java/util/Iterator",
-                "next",
-                "()Ljava/lang/Object;",
-                &iterator,
-                &[],
-            ) {
-                Ok(value) => value,
-                Err(NativeError::UncaughtException { class, .. })
-                    if class == "java/lang/ClassCastException"
-                        || class == "java/lang/NullPointerException" =>
-                {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
-            let found = self.call_virtual(
-                crate::runtime::jdk_call::Site::Interface,
-                "java/util/Set",
-                "contains",
-                "(Ljava/lang/Object;)Z",
-                a,
-                std::slice::from_ref(&element),
-            );
-            match found {
-                Ok(Value::Int(0)) => return Ok(false),
-                Ok(_) => {}
-                Err(NativeError::UncaughtException { class, .. })
-                    if class == "java/lang/ClassCastException"
-                        || class == "java/lang/NullPointerException" =>
-                {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            }
+            std::slice::from_ref(a),
+        );
+        match found {
+            Ok(found) => Ok(found != Value::Int(0)),
+            Err(error) => self.set_equals_threw(error, own),
         }
-        Ok(true)
+    }
+
+    /// One element of the `containsAll` that `equals` of the set `a` runs:
+    /// `a.contains(element)`. A copy-on-write set, which walks its argument
+    /// alone, instead takes the element of its own that the argument's equals.
+    fn set_takes(
+        &mut self,
+        a: &Value,
+        element: &Value,
+        unmatched: &mut Option<Vec<Value>>,
+        own: bool,
+    ) -> Result<bool, NativeError> {
+        if let Some(rows) = unmatched {
+            for index in 0..rows.len() {
+                if self.objects_equals(element, &rows[index])? {
+                    rows.remove(index);
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let found = self.call_virtual(
+            crate::runtime::jdk_call::Site::Interface,
+            "java/util/Set",
+            "contains",
+            "(Ljava/lang/Object;)Z",
+            a,
+            std::slice::from_ref(element),
+        );
+        match found {
+            Ok(found) => Ok(found != Value::Int(0)),
+            Err(error) => self.set_equals_threw(error, own),
+        }
+    }
+
+    /// The `equals` of a set answers `false` for a `ClassCastException` or
+    /// `NullPointerException`. A `ConcurrentHashMap`'s and a copy-on-write set
+    /// throw it instead, so with a jar argument's `own` members it is counted.
+    fn set_equals_threw(&mut self, error: NativeError, own: bool) -> Result<bool, NativeError> {
+        let NativeError::UncaughtException { class, .. } = &error else {
+            return Err(error);
+        };
+        if class != "java/lang/ClassCastException" && class != "java/lang/NullPointerException" {
+            return Err(error);
+        }
+        if own {
+            self.host.unknown_operand_call(&MethodRef {
+                owner: "java/util/Set".into(),
+                name: "equals".into(),
+                descriptor: EQUALS.into(),
+            })?;
+        }
+        Ok(false)
     }
 
     /// `Objects.equals(a, b)`: `a == b || a != null && a.equals(b)`.

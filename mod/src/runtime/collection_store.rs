@@ -43,6 +43,9 @@ pub struct CollectionStore {
     read_watches: Vec<(String, Cell<bool>)>,
     /// The lists whose keys an index holds elsewhere (`value_keys.rs`).
     indexed: HashMap<String, Indexed>,
+    /// The sets `ConcurrentHashMap.newKeySet()` made, which `equals` another
+    /// set otherwise than a `HashSet` does (`override_calls.rs`).
+    key_sets: HashSet<String>,
 }
 
 /// What an index last saw of its list.
@@ -136,6 +139,7 @@ impl CollectionStore {
         self.capacities.remove(marker);
         self.identity_epochs.remove(marker);
         self.indexed.remove(marker);
+        self.key_sets.remove(marker);
         self.map.remove(marker)
     }
 
@@ -248,6 +252,14 @@ impl CollectionStore {
         self.indexed.get_mut(marker)?.stayed.take()
     }
 
+    pub(crate) fn mark_key_set(&mut self, marker: String) {
+        self.key_sets.insert(marker);
+    }
+
+    pub(crate) fn is_key_set(&self, marker: &str) -> bool {
+        self.key_sets.contains(marker)
+    }
+
     /// Watch `marker`: a mutable access to it moves [`Self::watched_writes`].
     pub(crate) fn watch(&mut self, marker: &str) {
         self.watched.insert(marker.to_owned());
@@ -275,5 +287,6 @@ impl CollectionStore {
             .retain(|marker, _| self.map.contains_key(marker));
         self.indexed
             .retain(|marker, _| self.map.contains_key(marker));
+        self.key_sets.retain(|marker| self.map.contains_key(marker));
     }
 }

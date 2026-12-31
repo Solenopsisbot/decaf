@@ -143,7 +143,7 @@ pub(crate) struct IdentityCollectionTokens {
 
 /// Classification of an identity collection or view over one for exact
 /// `equals`/`hashCode` semantics.
-enum IdentityCollectionKind {
+pub(crate) enum IdentityCollectionKind {
     /// `IdentityHashMap` (directly or through `unmodifiableMap`/`synchronizedMap`).
     Map(Value),
     /// `Sets.newIdentityHashSet()` (`Collections$SetFromMap` standalone, or
@@ -1200,7 +1200,7 @@ impl<H: Host> Runtime<'_, H> {
         None
     }
 
-    fn identity_collection_kind(&self, value: &Value) -> Option<IdentityCollectionKind> {
+    pub(crate) fn identity_collection_kind(&self, value: &Value) -> Option<IdentityCollectionKind> {
         let (root_view, _) = self.root_map_of_view(value.clone());
         match self.host_collection_class(&root_view).as_deref() {
             Some(IDENTITY_MAP) => return Some(IdentityCollectionKind::Map(root_view)),

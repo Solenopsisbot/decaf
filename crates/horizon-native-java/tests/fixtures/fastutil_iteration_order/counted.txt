@@ -106,3 +106,25 @@ nestedFastutilListWalk containsAll
 nestedFastutilValueWalk containsAll
 loudComparedValueWalk replace
 referenceEntryWalk contains
+sizedUnequal
+sizedObjects
+sizedNested
+iteratedList
+sizedMapArgument
+sizedMapOpen
+getMapArgument
+keysContain
+keysContainAll
+keysRemoveAll
+valuesContain
+openKeysContain
+chmKeysContain
+treeKeysSize
+openSetAbstractArgument
+skipEntriesRemoveAll
+chmEntriesArgument
+chmEmptyEntriesArgument
+skipShortEntriesArgument
+wrappedChmEntriesArgument
+identitySeen
+skipSetThrowing
