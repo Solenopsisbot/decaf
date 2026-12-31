@@ -823,6 +823,15 @@ impl Tracing {
 }
 
 impl Host for Tracing {
+    fn session_config_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.inner.session_config_paths()
+    }
+    fn session_folder_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.inner.session_folder_paths()
+    }
+    fn session_files_tainted(&self) -> bool {
+        self.inner.session_files_tainted()
+    }
     fn get_static(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         let out = Host::get_static(&mut self.inner, r)?;
         self.show(r, None, &[], &out);

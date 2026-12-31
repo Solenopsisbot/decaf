@@ -134,8 +134,7 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "countNative".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;)I"
-                    .into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
@@ -783,7 +782,7 @@ extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
 /// thread made them, or -1 without one. While it has not moved, Decaf has skipped nothing.
 extern "system" fn session_skips(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     bridge::worker_boundary(&mut env, -1, |_| {
-        bridge::try_with_context_model(|s| (s.unknown_count() + s.raised.len()) as i64)
+        bridge::try_with_context_model(|s| (s.unknown_count() + s.raised().len()) as i64)
             .unwrap_or(-1)
     })
 }
@@ -843,7 +842,6 @@ extern "system" fn count<'l>(
     name: JString<'l>,
     desc: JString<'l>,
     tier: i32,
-    paths: JObjectArray<'l>,
 ) -> i32 {
     let tier = OperandTier::from_wire(tier);
     counted(
@@ -852,32 +850,7 @@ extern "system" fn count<'l>(
         name,
         desc,
         FileEffect::Classify(tier),
-        |s, env, call| {
-            let mut ctx = s.model_context();
-            if let Some(proof) = ctx.prove_non_mutating(call, tier) {
-                return Ok(horizon_native_java::CountSessionTaint::ProvenNonMutating(
-                    proof,
-                ));
-            }
-            // No path or even one undecodable operand leaves every session file uncertain.
-            // Apply confined taint under the same borrow as the count, or fall back to TaintAll.
-            let names = (|| -> Option<Vec<String>> {
-                if paths.is_null() {
-                    return None;
-                }
-                (0..env.get_array_length(&paths).ok()?)
-                    .map(|i| {
-                        let arg = JString::from(env.get_object_array_element(&paths, i).ok()?);
-                        Some(String::from(env.get_string(&arg).ok()?))
-                    })
-                    .collect()
-            })()
-            .unwrap_or_default();
-            Ok(ctx
-                .taint_confined_file_paths(call, &names)
-                .map(horizon_native_java::CountSessionTaint::Confined)
-                .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll))
-        },
+        |_, _, _| Ok(()),
     )
 }
 
@@ -909,16 +882,14 @@ extern "system" fn count_builder_write<'l>(
                     1 => Some(true),
                     _ => None,
                 },
-            )?;
-            Ok(horizon_native_java::CountSessionTaint::TaintAll)
+            )
         },
     )
 }
 
 /// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself for the
 /// older global unknown-path epoch (`FileEffect::Inert`). Declared session files still taint at
-/// the counter primitive (`CountSessionTaint::TaintAll`), because no `PROVEN_NON_MUTATING` proof
-/// is supplied here.
+/// the counter primitive.
 extern "system" fn count_file_inert<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -926,9 +897,7 @@ extern "system" fn count_file_inert<'l>(
     name: JString<'l>,
     desc: JString<'l>,
 ) -> i32 {
-    counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| {
-        Ok(horizon_native_java::CountSessionTaint::TaintAll)
-    })
+    counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its
@@ -944,9 +913,9 @@ extern "system" fn count_value<'l>(
 ) -> i64 {
     let before = std::cell::Cell::new(-1);
     let shape = counted(env, owner, name, desc, FileEffect::Inert, |s, _, _| {
-        before.set((s.unknown_count() + s.raised.len()) as i64);
+        before.set((s.unknown_count() + s.raised().len()) as i64);
         s.host().note_counted_value();
-        Ok(horizon_native_java::CountSessionTaint::TaintAll)
+        Ok(())
     });
     if shape == -2 { -2 } else { before.get() }
 }
@@ -963,11 +932,7 @@ fn counted<'l>(
     name: JString<'l>,
     desc: JString<'l>,
     effect: FileEffect,
-    before: impl FnOnce(
-        &mut bridge::State,
-        &mut JNIEnv<'l>,
-        &MethodRef,
-    ) -> Result<horizon_native_java::CountSessionTaint, bridge::Fail>,
+    before: impl FnOnce(&mut bridge::State, &mut JNIEnv<'l>, &MethodRef) -> Result<(), bridge::Fail>,
 ) -> i32 {
     let t0 = crate::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = bridge::worker_boundary(&mut env, 0, |env| {
@@ -977,16 +942,7 @@ fn counted<'l>(
         let answer = match bridge::try_with_context_model(|s| {
             // A failed receiver lookup must not bypass the normal count or its effects.
             let preparation = before(s, env, &call);
-            let taint = preparation
-                .as_ref()
-                .copied()
-                .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll);
-            let answer = s.host().unknown_operand_call_with_taint(&call, taint);
-            if let horizon_native_java::CountSessionTaint::ProvenNonMutating(proof) = taint {
-                s.record_non_mutating_placeholder_proof(&call, proof);
-            } else {
-                s.clear_non_mutating_placeholder_proof();
-            }
+            let answer = s.host().unknown_operand_call(&call);
             s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
             match effect {
@@ -995,7 +951,7 @@ fn counted<'l>(
             }
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
-            preparation.map(|_| answer)
+            preparation.map(|()| answer)
         })
         .and_then(|counted| counted)
         {
@@ -1081,9 +1037,9 @@ extern "system" fn count_audited<'l>(
                 property_set != 0,
                 rows.as_deref(),
             );
-            // Counted at the counter primitive (`CountSessionTaint::TaintAll`), so declared
-            // session files are tainted immediately even when `verdict.is_ok()` leaves the
-            // older global epoch alone.
+            // Counted at the single counter primitive, so declared session files are tainted
+            // immediately even when `verdict.is_ok()` leaves the global epoch alone when no
+            // session files are declared.
             let answer = s.host().unknown_operand_call(&call);
             if verdict.is_err() {
                 // Exactly `count`'s path: no Java operands (an entrypoint takes none).
@@ -1215,11 +1171,6 @@ extern "system" fn model<'l>(
                         access.iter().flat_map(|(paths, _)| paths.clone()).collect()
                     });
                     s.model_context().note_counted_call(&call, tier);
-                    if let Some(proof) = s.model_context().prove_non_mutating(&call, tier) {
-                        s.record_non_mutating_placeholder_proof(&call, proof);
-                    } else {
-                        s.clear_non_mutating_placeholder_proof();
-                    }
                 }
                 if let Some(plan) = plan {
                     // Null hands the stat back to Models for its one count. It conveyed no
@@ -1327,23 +1278,10 @@ fn model_answer(
             };
         }
         if under {
-            let paths: Vec<String> = path_operands(call, &values).map(str::to_owned).collect();
-            let text = paths.first().cloned();
-            let taint = {
-                let mut ctx = s.model_context();
-                if let Some(proof) = ctx.prove_non_mutating(call, OperandTier::JdkData) {
-                    horizon_native_java::CountSessionTaint::ProvenNonMutating(proof)
-                } else if change {
-                    ctx.taint_confined_file_paths(call, &paths)
-                        .map(horizon_native_java::CountSessionTaint::Confined)
-                        .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll)
-                } else {
-                    horizon_native_java::CountSessionTaint::TaintAll
-                }
-            };
+            let text = path_operands(call, &values).next().map(str::to_owned);
             return s
                 .host()
-                .unknown_operand_call_with_taint(call, taint)
+                .unknown_operand_call(call)
                 .map(|value| Answer::Value(counted_path(call, text.as_deref(), value)));
         }
         if !retire.is_empty() {
@@ -2270,13 +2208,7 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
                         || (call.name == "readAllBytes" && host.io_is_directory(text))
                 })
             {
-                let taint =
-                    horizon_native_java::NoSessionTaint::prove(call, OperandTier::JdkData, true)
-                        .map(horizon_native_java::CountSessionTaint::ProvenNonMutating)
-                        .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll);
-                return host
-                    .unknown_operand_call_with_taint(call, taint)
-                    .map(Answer::Value);
+                return host.unknown_operand_call(call).map(Answer::Value);
             }
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
                 return file_answer(host, call, counted_path(call, text.as_deref(), value));
@@ -2880,14 +2812,14 @@ mod tests {
                 let method = format!("{route}{suffix}");
                 for _ in 0..2 {
                     let (before, n) =
-                        bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+                        bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
                     let start = read(env, name);
                     let answer = hotspot(env, class, &method);
                     let end = read(env, name);
                     let (counts, refused) = bridge::with(|s| {
                         (
                             delta(&before, s.host().unknown_host_calls()),
-                            s.refusals.len() - n,
+                            s.refusals().len() - n,
                         )
                     });
                     let value = answer
@@ -4154,12 +4086,12 @@ mod tests {
             interpreter.reset_file_marks_for_test();
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
-                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
             let hotspot_answer = shown(&hotspot(env, &probe, method));
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
                     delta(&counted, s.host().unknown_host_calls()),
-                    s.refusals[refusal_count..].to_vec(),
+                    s.refusals()[refusal_count..].to_vec(),
                 )
             });
             // A refusal shows in the row as run, except where it is the expected answer: a
@@ -4265,14 +4197,14 @@ mod tests {
         // placeholders"), as for every #705 call of such a type; the interpreter carries its
         // placeholder, which the probe drops.
         let before = interpreter.unknown_host_calls();
-        let refusal_count = bridge::with(|s| s.refusals.len());
+        let refusal_count = bridge::with(|s| s.refusals().len());
         let refused = hotspot(env, &probe, "channelOfStream");
         assert!(
             refused.as_ref().is_err_and(|e| e
                 .contains("java/io/FileOutputStream#getChannel()Ljava/nio/channels/FileChannel;")),
             "{refused:?}"
         );
-        assert_eq!(bridge::with(|s| s.refusals.len()), refusal_count + 1);
+        assert_eq!(bridge::with(|s| s.refusals().len()), refusal_count + 1);
         assert_eq!(
             jar.invoke_method_with_args(PROBE, "channelOfStream", DESC, None, &[], interpreter)
                 .unwrap(),
@@ -4293,7 +4225,7 @@ mod tests {
         );
         // A mod's own subclass would open the stream through its super constructor, which
         // the model cannot stand in for: refused, as before.
-        let before = bridge::with(|s| s.refusals.len());
+        let before = bridge::with(|s| s.refusals().len());
         let refused = hotspot(env, &probe, "subclassRefused");
         assert!(
             refused
@@ -4301,7 +4233,7 @@ mod tests {
                 .is_err_and(|e| e.contains("java/io/FileOutputStream#<init>")),
             "{refused:?}"
         );
-        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+        assert_eq!(bridge::with(|s| s.refusals().len()), before + 1);
 
         // A null receiver at a boundary site raises the JVM's own NPE at the call, with the
         // message HotSpot gives the class as loaded (entityculling's TRansition): the first
@@ -4494,10 +4426,10 @@ mod tests {
         assert!(!class.is_null(), "fixture must transform and link");
         let class = JClass::from(class);
         system_clocks(&mut env, &class);
-        let before = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+        let before = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
         assert_eq!(hotspot(&mut env, &class, "javaTime"), Ok(Some("ok".into())));
         assert_eq!(
-            bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len())),
+            bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len())),
             before
         );
         let mut interpreter = seeded(&jar);
@@ -4583,7 +4515,7 @@ mod tests {
             interpreter.reset_file_marks_for_test();
             let before = interpreter.unknown_host_calls();
             let (counted, refusal_count) =
-                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
             let actual = hotspot(&mut env, &extra, method);
             let baseline = jar.invoke_method_with_args(
                 "sandboxprobe/Extra",
@@ -4597,7 +4529,7 @@ mod tests {
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
                     delta(&counted, s.host().unknown_host_calls()),
-                    s.refusals[refusal_count..].to_vec(),
+                    s.refusals()[refusal_count..].to_vec(),
                 )
             });
             if method == "inheritedStart" {
@@ -4731,13 +4663,13 @@ mod tests {
             "jdkConverterOfJdk",
             "otherJdkConverter",
         ] {
-            let n = bridge::with(|s| s.refusals.len());
+            let n = bridge::with(|s| s.refusals().len());
             let error = hotspot(&mut env, &class, method).unwrap_err();
             assert!(
                 error.contains("java/lang/invoke/LambdaMetafactory#metafactory("),
                 "{method}: {error}"
             );
-            assert_eq!(bridge::with(|s| s.refusals.len()), n + 1);
+            assert_eq!(bridge::with(|s| s.refusals().len()), n + 1);
         }
         // Without a dispatch owner, only the trusted test hook can create
         // the inline pools used by the dropped-task probes.
@@ -4779,13 +4711,13 @@ mod tests {
                 "submit(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;",
             ),
         ] {
-            let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+            let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
             let actual = hotspot(&mut env, &class, method);
             let key = format!("java/util/concurrent/ExecutorService#{member}");
             let (calls, refused) = bridge::with(|s| {
                 (
                     delta(&before, s.host().unknown_host_calls()),
-                    s.refusals[n..].to_vec(),
+                    s.refusals()[n..].to_vec(),
                 )
             });
             if actual != Err(format!("decaf.rt.Refused: {key}"))
@@ -4796,7 +4728,7 @@ mod tests {
             }
         }
         assert!(observed.is_empty(), "{observed:#?}");
-        let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+        let (before, n) = bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
         assert_eq!(
             hotspot(&mut env, &class, "observeDrop"),
             Ok(Some("13|7|true".into()))
@@ -4804,10 +4736,10 @@ mod tests {
         bridge::with(|s| {
             let calls = delta(&before, s.host().unknown_host_calls());
             assert_eq!(calls.len(), 13, "{calls:?}");
-            assert_eq!(s.refusals.len(), n + 13);
+            assert_eq!(s.refusals().len(), n + 13);
             for (key, count) in calls {
                 assert_eq!(count, 1);
-                assert!(s.refusals[n..].contains(&key), "{key}");
+                assert!(s.refusals()[n..].contains(&key), "{key}");
             }
         });
         // The cast itself refuses before producing a fictitious JDK pool.
@@ -4857,7 +4789,7 @@ mod tests {
         // NullPointerException before any submission effect, so nothing counts.
         for method in ["nullRun", "nullExecutorRun"] {
             let (before, refused) =
-                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
             let context = bridge::try_with_thread_counted().unwrap();
             let actual = hotspot(&mut env, &class, method);
             assert_eq!(
@@ -4875,7 +4807,7 @@ mod tests {
                     delta(&before, s.host().unknown_host_calls()).is_empty(),
                     "{method}"
                 );
-                assert!(s.refusals[refused..].is_empty(), "{method}");
+                assert!(s.refusals()[refused..].is_empty(), "{method}");
             });
         }
         for (method, key, count) in [
@@ -4891,7 +4823,7 @@ mod tests {
         ] {
             let (before, refused) = bridge::with(|s| {
                 s.model_context().reset_file_marks_for_test();
-                (s.host().unknown_host_calls(), s.refusals.len())
+                (s.host().unknown_host_calls(), s.refusals().len())
             });
             let context = bridge::try_with_thread_counted().unwrap();
             let actual = hotspot(&mut env, &class, method);
@@ -4917,7 +4849,7 @@ mod tests {
                 );
                 if method == "discardedRun" {
                     assert_eq!(actual, Ok(Some("discarded".into())));
-                    assert!(s.refusals[refused..].is_empty());
+                    assert!(s.refusals()[refused..].is_empty());
                 } else {
                     let message =
                         format!("{key}: unknown value from counted host call {key} was used");
@@ -4926,7 +4858,7 @@ mod tests {
                         Err(format!("decaf.rt.Refused: {message}")),
                         "{method}"
                     );
-                    assert_eq!(s.refusals[refused..], [message], "{method}");
+                    assert_eq!(s.refusals()[refused..], [message], "{method}");
                 }
             });
         }
@@ -5217,7 +5149,7 @@ mod tests {
             interpreter.reset_file_marks_for_test();
             let before = interpreter.unknown_host_calls();
             let (counted, refused) =
-                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals.len()));
+                bridge::with(|s| (s.host().unknown_host_calls(), s.refusals().len()));
             let actual = hotspot(&mut env, &class, method);
             let reference =
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter);
@@ -5248,7 +5180,7 @@ mod tests {
             let (hotspot_counts, refusals) = bridge::with(|s| {
                 (
                     delta(&counted, s.host().unknown_host_calls()),
-                    s.refusals[refused..].to_vec(),
+                    s.refusals()[refused..].to_vec(),
                 )
             });
             if method == "poolAndLatch" {
@@ -5547,7 +5479,7 @@ mod tests {
             ),
             ("nativeLoad", "java/lang/System#loadLibrary"),
         ] {
-            let before = bridge::with(|s| s.refusals.len());
+            let before = bridge::with(|s| s.refusals().len());
             let actual = hotspot(&mut env, &class, method);
             let baseline_before = interpreter.unknown_host_calls();
             let baseline =
@@ -5558,7 +5490,7 @@ mod tests {
                     .is_err_and(|e| e.contains("decaf.rt.Refused") && e.contains(member)),
                 "{method}: {actual:?}"
             );
-            assert_eq!(bridge::with(|s| s.refusals.len()), before + 1, "{method}");
+            assert_eq!(bridge::with(|s| s.refusals().len()), before + 1, "{method}");
             // Review round 9 (B1): the interpreter no longer answers `new Timer()` silently;
             // an unmodelled JDK constructor is counted (HotSpot refuses it outright).
             let interpreter_counted: &[(String, usize)] = if method == "timer" {
@@ -5640,16 +5572,16 @@ mod tests {
         // before the redesign, when `Boundary.counted` refused at return and
         // logged that refusal.
         let schedule = "java/util/concurrent/ScheduledExecutorService#schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;";
-        let (refusals, raised) = bridge::with(|s| (s.refusals.len(), s.raised.len()));
+        let (refusals, raised) = bridge::with(|s| (s.refusals().len(), s.raised().len()));
         assert_eq!(
             hotspot(&mut env, &class, "parkedScheduler"),
             Err(format!(
                 "decaf.rt.Refused: ifnonnull: unknown value from counted host call {schedule} was used"
             ))
         );
-        assert_eq!(bridge::with(|s| s.refusals.len()), refusals);
+        assert_eq!(bridge::with(|s| s.refusals().len()), refusals);
         assert_eq!(
-            bridge::with(|s| s.raised[raised..].to_vec()),
+            bridge::with(|s| s.raised()[raised..].to_vec()),
             [format!(
                 "ifnonnull: unknown value from counted host call {schedule} was used"
             )]
@@ -5691,7 +5623,7 @@ mod tests {
             delta(&before, bridge::with(|s| s.host().unknown_host_calls())),
             [(format.into(), 1)]
         );
-        let before = bridge::with(|s| s.refusals.len());
+        let before = bridge::with(|s| s.refusals().len());
         let failure = env.call_static_method(
             "sandboxprobe/TrustedShim",
             "caughtDirectRefusal",
@@ -5700,40 +5632,40 @@ mod tests {
         );
         assert!(failure.is_err());
         assert!(crate::java_error(&mut env).contains("sandbox refusal: H5 loader refusal"));
-        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+        assert_eq!(bridge::with(|s| s.refusals().len()), before + 1);
         // realpack-r10 (F1): a handle to a JDK member that does not pass is refused. The
         // interpreter still throws `NoSuchMethodException` for this one (it is frozen), an answer
         // real Java never gives for a member that exists, so HotSpot no longer matches it.
-        let before = bridge::with(|s| s.refusals.len());
+        let before = bridge::with(|s| s.refusals().len());
         let actual = hotspot(&mut env, &class, "handles").unwrap_err();
         assert!(
             actual.contains("java/lang/Runtime#exec([Ljava/lang/String;)Ljava/lang/Process;"),
             "{actual}"
         );
         assert!(!actual.contains("NoSuchMethodException"), "{actual}");
-        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+        assert_eq!(bridge::with(|s| s.refusals().len()), before + 1);
         assert!(matches!(
             jar.invoke_method_with_args(CLASS, "handles", DESC, None, &[], &mut interpreter),
             Err(NativeError::UncaughtException { class, .. }) if class == "java/lang/NoSuchMethodException"
         ));
         // The same for a modelled member, with the mod catching the lookup's failure: the
         // refusal is no `ReflectiveOperationException`, so no fallback runs on a wrong answer.
-        let before = bridge::with(|s| s.refusals.len());
+        let before = bridge::with(|s| s.refusals().len());
         let actual = hotspot(&mut env, &class, "handlesCaught").unwrap_err();
         assert!(
             actual.contains("java/nio/file/Files#getLastModifiedTime("),
             "{actual}"
         );
-        assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+        assert_eq!(bridge::with(|s| s.refusals().len()), before + 1);
         for (method, member) in [
             ("refuseBeansConstructor", "java/beans/Expression#<init>"),
             ("refuseFileHandler", "java/util/logging/FileHandler#<init>"),
             ("refuseFormatter", "java/util/Formatter#<init>"),
             ("refuseRecording", "jdk/jfr/Recording#<init>"),
         ] {
-            let before = bridge::with(|s| s.refusals.len());
+            let before = bridge::with(|s| s.refusals().len());
             assert!(hotspot(&mut env, &class, method).is_err_and(|e| e.contains(member)));
-            assert_eq!(bridge::with(|s| s.refusals.len()), before + 1);
+            assert_eq!(bridge::with(|s| s.refusals().len()), before + 1);
             assert!(
                 jar.invoke_method_with_args(CLASS, method, DESC, None, &[], &mut interpreter)
                     .is_ok()

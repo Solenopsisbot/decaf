@@ -77,6 +77,15 @@ impl Host for Constructs {
         }
         Err(NativeError::UnknownHostCall(r.clone()))
     }
+    fn session_config_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+        None
+    }
+    fn session_folder_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+        None
+    }
+    fn session_files_tainted(&self) -> bool {
+        false
+    }
 }
 
 fn refusal<H: Host>(

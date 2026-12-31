@@ -37,8 +37,8 @@ final class LibraryPolicy {
 
     /**
      * One registered library prefix and its policy family. Session-file taint for counted library
-     * calls is decided solely by Rust's single counter primitive (`session_counter::CountedCalls`
-     * + `io_epoch::PROVEN_NON_MUTATING`), so no second decider exists here.
+     * calls is applied unconditionally by Rust's single counter primitive
+     * (`session_counter::CountedCalls`), so no second decider exists here.
      */
     private record FamilyRow(String prefix, Family family) {}
 

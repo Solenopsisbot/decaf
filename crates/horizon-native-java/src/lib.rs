@@ -132,9 +132,7 @@ pub use fabric_exact::{
     fabric_version_display_class,
 };
 use session_counter::SessionDeclaration;
-pub use session_counter::{
-    ConfinedSessionTaint, CountSessionTaint, CountedCalls, CountedTrace, NoSessionTaint,
-};
+pub use session_counter::{CountedCalls, CountedTrace};
 mod fabric_game_rules;
 mod fabric_json;
 pub use fabric_json::fabric_mod_json;
@@ -3342,17 +3340,7 @@ pub trait Host {
     /// Count `r` as an unknown host call and answer its neutral default:
     /// a model was handed a jar object it holds no state for
     /// (`jar_operands.rs`). A host that counts nothing errors instead.
-    /// Defaults to [`CountSessionTaint::TaintAll`].
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
-        self.unknown_operand_call_with_taint(r, CountSessionTaint::TaintAll)
-    }
-
-    /// [`Self::unknown_operand_call`] with an explicit [`CountSessionTaint`] proof.
-    fn unknown_operand_call_with_taint(
-        &mut self,
-        r: &MethodRef,
-        _taint: CountSessionTaint,
-    ) -> Result<Value, NativeError> {
         Err(NativeError::UnknownHostCall(r.clone()))
     }
 
@@ -4248,16 +4236,12 @@ pub trait Host {
             .is_some_and(|files| files.contains(path))
     }
 
-    fn session_config_paths(&self) -> Option<&BTreeSet<String>> {
-        None
-    }
+    fn session_config_paths(&self) -> Option<&BTreeSet<String>>;
 
     /// Folders the launch declared absent and made Decaf's own for one process. Each one's
     /// whole subtree holds executed Decaf writes only, never what a skipped call may have put
     /// there.
-    fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
-        None
-    }
+    fn session_folder_paths(&self) -> Option<&BTreeSet<String>>;
 
     /// The session folder that is `path` (canonical) or holds it.
     fn session_folder_of(&self, path: &str) -> Option<&str> {
@@ -4271,16 +4255,16 @@ pub trait Host {
     }
 
     /// Whether only the mark at `/` leaves `path` alone: a session file, or anything at or
-    /// below a session folder.
+    /// below a session folder, while the session taint latch is still clear.
     fn session_owned(&self, path: &str) -> bool {
-        self.session_config_file(path) || self.session_folder_of(path).is_some()
+        !self.session_files_tainted()
+            && (self.session_config_file(path) || self.session_folder_of(path).is_some())
     }
 
-    /// Whether an unconfined count, refusal, or Java-side buffered loader count has latched
+    /// Whether any count, refusal, or Java-side buffered loader count has latched
     /// session-file taint at the counter (`session_counter::CountedCalls`).
-    fn session_files_tainted(&self) -> bool {
-        false
-    }
+    /// Required (no default) so every `Host` wrapper must forward it.
+    fn session_files_tainted(&self) -> bool;
 
     /// Observe the counted call that first made the entire file namespace uncertain.
     /// Diagnostic only. Direct path marks need not have a corresponding call.
@@ -4604,6 +4588,57 @@ impl Host for NullHost {
     fn class_precedence_key(&self) -> Option<class_precedence::HostClassPrecedence> {
         Some(class_precedence::HostClassPrecedence::None)
     }
+
+    fn session_config_paths(&self) -> Option<&BTreeSet<String>> {
+        None
+    }
+
+    fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
+        None
+    }
+
+    fn session_files_tainted(&self) -> bool {
+        false
+    }
+}
+
+/// The single read-gate consulted by every path-read, stat, open, listing, delete,
+/// absence check, atomic-move check, and session snapshot (`StdHost::io_file_unknown`,
+/// `Runtime::io_file_unknown`, `Runtime::io_any_file_unknown`, `Runtime::io_unknown_below`).
+///
+/// Once the monotone session taint latch (`host.session_files_tainted()`) is set, the global
+/// unknown-path epoch applies to every path — including declared session config files,
+/// declared session folders, and every parent directory containing one at any depth — and
+/// `host.session_owned(path)` returns `false`.
+pub(crate) fn io_path_content_unknown<H: Host + ?Sized>(
+    io_paths: &BTreeMap<String, String>,
+    host: &H,
+    path: &str,
+) -> bool {
+    if host.session_files_tainted() {
+        return true;
+    }
+    let trimmed = path.trim_end_matches('/');
+    let normalized = if trimmed.is_empty() { "/" } else { trimmed };
+    let mut at = normalized;
+    loop {
+        if at == "/" && host.session_owned(normalized) {
+            return io_paths.contains_key("?unknown-file:/");
+        }
+        if io_paths.contains_key(&format!("?unknown-path:{at}"))
+            || io_paths.contains_key(&format!("?unknown-file:{at}"))
+        {
+            return true;
+        }
+        if at == "/" {
+            return false;
+        }
+        at = match at.rfind('/') {
+            Some(0) => "/",
+            Some(index) => &at[..index],
+            None => return false,
+        };
+    }
 }
 
 /// The `Item.Properties` builder mods chain before `new Item(properties)`.
@@ -4819,7 +4854,6 @@ pub struct FilesSnapshot {
     files: cow_io::IoFiles,
     file_bytes: cow_io::IoFileBytes,
     dirs: cow_io::IoDirs,
-    session_tainted_all: bool,
 }
 
 // Also bounds per-element callbacks on compressed collections.
@@ -5850,7 +5884,7 @@ impl StdHost {
             collections_paused: false,
             allocation_floor: (0, 0),
             suppress_call_log_depth: 0,
-            unknown_host_calls: CountedCalls::default(),
+            unknown_host_calls: CountedCalls::new(),
             nondeterministic: BTreeSet::new(),
             threads: parked_threads::ThreadTable::default(),
             strict_unknown_host_calls: false,
@@ -5983,7 +6017,7 @@ impl StdHost {
     pub fn reset_file_marks_for_test(&mut self) {
         self.io_paths
             .retain(|key, _| !key.starts_with("?unknown-") && !key.starts_with("?open-reader:"));
-        self.unknown_host_calls.restore_session_taint(false);
+        self.unknown_host_calls.clear_session_taint_for_test();
     }
 
     /// Whether `path` (a `Path`'s text) is a directory the model knows, as
@@ -6010,7 +6044,6 @@ impl StdHost {
             files: self.io_files.clone(),
             file_bytes: self.io_file_bytes.clone(),
             dirs: self.io_dirs.clone(),
-            session_tainted_all: self.unknown_host_calls.session_tainted_all(),
         }
     }
 
@@ -6020,6 +6053,9 @@ impl StdHost {
     /// Two kinds of row the undone run made stay: a `File` object's path (no stream, it holds
     /// nothing) and a `?poisoned:` stream (it only ever counts more), since the plugin classes'
     /// interpreted static state may still reach those objects. The JVM never sees them.
+    ///
+    /// Never clears `unknown_host_calls.session_tainted_all`: any counted call during the
+    /// undone run keeps its count and keeps the session taint latch set.
     pub fn restore_files(&mut self, snapshot: FilesSnapshot) {
         let kept: Vec<(String, String)> = std::mem::take(&mut self.io_paths)
             .into_iter()
@@ -6035,8 +6071,6 @@ impl StdHost {
         self.io_files = snapshot.files;
         self.io_file_bytes = snapshot.file_bytes;
         self.io_dirs = snapshot.dirs;
-        self.unknown_host_calls
-            .restore_session_taint(snapshot.session_tainted_all);
     }
 
     /// The names in the directory at `path` (a `File`'s text), in the model's order, once the
@@ -6065,27 +6099,7 @@ impl StdHost {
     /// `?unknown-file:` row alone missed an unknown parent and the epoch.
     pub fn io_file_unknown(&self, path: &str) -> bool {
         let canonical = host_path::sandbox_canonical(path);
-        let trimmed = canonical.trim_end_matches('/');
-        if self.session_owned(trimmed) && self.unknown_host_calls.session_tainted_all() {
-            return true;
-        }
-        let mut at = if trimmed.is_empty() { "/" } else { trimmed };
-        loop {
-            if at == "/" && self.session_owned(trimmed) {
-                return self.io_paths.contains_key("?unknown-file:/");
-            }
-            if self.io_paths.contains_key(&format!("?unknown-file:{at}"))
-                || self.io_paths.contains_key(&format!("?unknown-path:{at}"))
-            {
-                return true;
-            }
-            at = match at.rfind('/') {
-                _ if at == "/" => return false,
-                Some(0) => "/",
-                Some(index) => &at[..index],
-                None => return false,
-            };
-        }
+        io_path_content_unknown(&self.io_paths, self, &canonical)
     }
 
     pub fn unknown_host_call_count(&self) -> usize {
@@ -6103,16 +6117,16 @@ impl StdHost {
         self.unknown_host_calls.take_trace()
     }
 
-    /// Apply session-file taint for a refusal recorded outside `StdHost` (e.g. `decaf-hotspot`'s
-    /// refusal log) unless an explicit [`NoSessionTaint`] proof is supplied.
-    pub fn note_refusal_taint(&mut self, proof: Option<NoSessionTaint>) {
-        self.unknown_host_calls.note_refusal_or_buffered_load(proof);
+    /// Apply session-file taint for a refusal or bridge count recorded outside `StdHost`
+    /// (e.g. `decaf-hotspot`'s refusal log).
+    pub fn note_refusal_taint(&mut self) {
+        self.unknown_host_calls.note_refusal_or_buffered_load();
     }
 
     /// Apply session-file taint immediately when a Java class loader or Mixin weaver buffers a
     /// counted or refused load before returning to mod code.
     pub fn note_buffered_loader_taint(&mut self) {
-        self.unknown_host_calls.note_refusal_or_buffered_load(None);
+        self.unknown_host_calls.note_refusal_or_buffered_load();
     }
 
     /// The rows the `Properties` builder tables hold now: `(item, block, keyed)`, the rows of
@@ -6157,9 +6171,11 @@ impl StdHost {
         }
     }
 
-    /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]).
+    /// Put the counted-call record back to `mark` ([`Self::unknown_calls_mark`]), while never
+    /// clearing a latched session-file taint.
     pub fn rewind_unknown_calls(&mut self, mark: UnknownCallsMark) {
-        self.unknown_host_calls = mark.counted;
+        self.unknown_host_calls
+            .rewind_preserving_session_taint(mark.counted);
         debug_assert_eq!(
             self.unknown_host_calls.total(),
             self.unknown_host_calls.values().sum::<usize>()
@@ -6404,13 +6420,13 @@ impl StdHost {
 
     #[inline(never)]
     #[cold]
-    fn record_counted_host_call_with_taint(&mut self, r: &MethodRef, taint: CountSessionTaint) {
+    fn record_counted_host_call(&mut self, r: &MethodRef) {
         // Every call is counted. The table is bounded by the distinct method
         // references in the jars' constant pools, so it needs no cap; a cap
         // (it was 64 keys) silently dropped every later new method from
         // `unknown_host_call_count()` and the per-phase deltas taken from it.
         let key = format!("{}#{}{}", r.owner, r.name, r.descriptor);
-        self.unknown_host_calls.record_with_taint(key, taint);
+        self.unknown_host_calls.record_tainting(key);
         if let Some(attempts) = &mut self.registry_attempts {
             attempts.count(r, self.unknown_host_calls.total());
         }
@@ -6441,15 +6457,7 @@ impl StdHost {
     }
 
     pub(crate) fn unknown_host_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
-        self.unknown_host_call_with_taint(r, CountSessionTaint::TaintAll)
-    }
-
-    pub(crate) fn unknown_host_call_with_taint(
-        &mut self,
-        r: &MethodRef,
-        taint: CountSessionTaint,
-    ) -> Result<Value, NativeError> {
-        self.record_counted_host_call_with_taint(r, taint);
+        self.record_counted_host_call(r);
         if self.strict_unknown_host_calls {
             Err(NativeError::UnknownHostCall(r.clone()))
         } else if self.emit_unknown_value_markers
@@ -11709,14 +11717,6 @@ impl Host for StdHost {
 
     fn unknown_operand_call(&mut self, r: &MethodRef) -> Result<Value, NativeError> {
         self.unknown_host_call(r)
-    }
-
-    fn unknown_operand_call_with_taint(
-        &mut self,
-        r: &MethodRef,
-        taint: CountSessionTaint,
-    ) -> Result<Value, NativeError> {
-        self.unknown_host_call_with_taint(r, taint)
     }
 
     fn component_states(&self) -> Option<&host_component::States> {
@@ -40084,45 +40084,14 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         format!("?unknown-path:{path}")
     }
 
-    /// Whether `path` or an ancestor of it carries a mark of either kind.
-    fn io_marked_at_or_above(&self, path: &str) -> bool {
-        let path = path.trim_end_matches('/');
-        let path = if path.is_empty() { "/" } else { path };
-        if self.host.session_owned(path) && self.host.session_files_tainted() {
-            return true;
-        }
-        let mut at = path;
-        loop {
-            // As in StdHost::io_file_unknown, only the global comparison mark is
-            // outside an explicitly session-owned path. All local marks still win.
-            if at == "/" && self.host.session_owned(path) {
-                return self.io_paths.contains_key("?unknown-file:/");
-            }
-            if self.io_paths.contains_key(&Self::io_unknown_path_key(at)) {
-                return true;
-            }
-            // A file whose contents are unknown above `path` is a file the model cannot
-            // place `path` under: counted as a whole.
-            if self.io_paths.contains_key(&Self::io_unknown_file_key(at)) {
-                return true;
-            }
-            if at == "/" {
-                return false;
-            }
-            at = match at.rfind('/') {
-                Some(0) => "/",
-                Some(index) => &at[..index],
-                None => return false,
-            };
-        }
-    }
-
     /// Whether `path`'s contents are unknown ([`Self::io_unknown_file_key`]), or the path
     /// itself, or any directory above it ([`Self::io_unknown_path_key`]; the epoch,
-    /// [`Self::io_set_epoch`], is the mark at `/`). Every call that names such a path is
-    /// counted, a write included (round 4, rule 3): no mark ever goes away.
+    /// [`Self::io_set_epoch`], is the mark at `/`), or the host's monotone session taint latch
+    /// is set. Routes through the single shared read-gate [`io_path_content_unknown`]. Every
+    /// call that names such a path is counted, a write included (round 4, rule 3): no mark ever
+    /// goes away.
     pub(crate) fn io_file_unknown(&self, path: &str) -> bool {
-        self.io_marked_at_or_above(path)
+        io_path_content_unknown(&self.io_paths, self.host, path)
     }
 
     /// The `io_paths` row that poisons a stream still open when its invocation ended (round
@@ -40526,8 +40495,11 @@ impl<'jar, H: Host> Runtime<'jar, H> {
             .insert(Self::io_unknown_path_key(path), path.to_owned());
     }
 
-    /// Whether any virtual path carries a mark of either kind.
+    /// Whether any virtual path carries a mark of either kind, or the session taint latch is set.
     fn io_any_file_unknown(&self) -> bool {
+        if self.io_file_unknown("/") {
+            return true;
+        }
         use std::ops::Bound;
         ["?unknown-file:", "?unknown-path:"].iter().any(|prefix| {
             self.io_paths
@@ -40537,9 +40509,13 @@ impl<'jar, H: Host> Runtime<'jar, H> {
         })
     }
 
-    /// Whether a mark of either kind lies strictly below directory `path` (a listing of
-    /// `path` names what a counted call may have created or removed).
+    /// Whether `path` itself is unknown (including via the session taint latch) or a mark of
+    /// either kind lies strictly below directory `path` (a listing or delete of `path` observes
+    /// what a counted call may have created or removed).
     fn io_unknown_below(&self, path: &str) -> bool {
+        if self.io_file_unknown(path) {
+            return true;
+        }
         let below = format!("{}/", path.trim_end_matches('/'));
         self.io_paths.iter().any(|(key, value)| {
             key.starts_with('?')
@@ -69953,6 +69929,15 @@ mandatory = true
     }
 
     impl Host for MarkerHost {
+        fn session_config_paths(&self) -> Option<&BTreeSet<String>> {
+            None
+        }
+        fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
+            None
+        }
+        fn session_files_tainted(&self) -> bool {
+            false
+        }
         fn invoke(&mut self, r: &MethodRef, _: &[Value]) -> Result<Value, NativeError> {
             self.markers.push(format!("{}#{}", r.owner, r.name));
             Ok(Value::default_for(return_desc(&r.descriptor)))
@@ -70757,6 +70742,15 @@ mandatory = true
     }
 
     impl Host for ValueHost {
+        fn session_config_paths(&self) -> Option<&BTreeSet<String>> {
+            None
+        }
+        fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
+            None
+        }
+        fn session_files_tainted(&self) -> bool {
+            false
+        }
         fn invoke(&mut self, r: &MethodRef, _: &[Value]) -> Result<Value, NativeError> {
             self.calls += 1;
             Ok(if r.owner == "demo/Probe" && r.name == "value" {

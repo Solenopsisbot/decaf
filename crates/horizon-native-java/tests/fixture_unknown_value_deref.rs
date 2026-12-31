@@ -350,6 +350,15 @@ fn a_custom_counting_host_cannot_expose_a_neutral_reference() {
         initialized: std::collections::BTreeSet<String>,
     }
     impl Host for CountingHost {
+        fn session_config_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+            None
+        }
+        fn session_folder_paths(&self) -> Option<&std::collections::BTreeSet<String>> {
+            None
+        }
+        fn session_files_tainted(&self) -> bool {
+            false
+        }
         fn invoke(&mut self, r: &MethodRef, _args: &[Value]) -> Result<Value, NativeError> {
             self.unknown_operand_call(r).map(|value| {
                 if r.descriptor.ends_with(")V") {

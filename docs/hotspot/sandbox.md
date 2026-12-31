@@ -466,10 +466,11 @@ marked unknown in the default model, so calls on them are counted. See
    - The text starts with exactly `/horizon/game/./config/` and is at most 4095 bytes as written.
      What follows must pass this rule, so a second `.`, any `..` and an empty segment are counted.
    - The path is a session file, or a session folder or something below one
-     ([fabric.md](fabric.md)). Neither it nor anything above it may be unknown. A global
-     epoch from a skipped callback or a confined counted change to an unrelated path does
-     not make it unknown, whereas any other counted or refused call taints declared session
-     paths unless proven non-mutating ([fabric.md](fabric.md#experimental-session-files)).
+     ([fabric.md](fabric.md)). Neither it nor anything above it may be unknown, and the
+     session taint latch must be clear: any counted call, refusal, bridge count, buffered
+     loader count, or off-thread/outside/reentrant ledger event unconditionally taints all
+     declared session files, folders, and parent directories
+     ([fabric.md](fabric.md#experimental-session-files)).
    - The call is `Files.exists`, `Files.createDirectories` with no attributes, or
      `Files.newOutputStream` with no options or a create-or-truncate set.
 
@@ -511,13 +512,9 @@ marked unknown in the default model, so calls on them are counted. See
    Forge config backups use the single-string `FilenameUtils.removeExtension` and
    `getExtension` methods. Only the pinned Commons IO 2.20.0 parent jar can answer,
    and a mod copy keeps the call counted. Neither method opens the named file.
-   A counted `Files` call taints a `--fabric-session-config` file only where it could have
-   changed it. `copy(Path, Path, ..)` names its target, never its source. `createTempFile` in a
-   directory with an empty attribute array creates a new name there, so it taints only the
-   declared files of that directory that the model does not hold, and those further down
-   whose directory there is missing. Both need exact default
-   paths. Any other operand taints every declared file. The calls stay counted and still set
-   the epoch.
+   Any counted `Files` call (including `copy`, `move`, `createTempFile`, and read-only
+   queries) unconditionally taints all declared `--fabric-session-config` files, session
+   folders, and their parent directories at the single counter primitive.
 
    Under the same dispatch guard, HotSpot handles NightConfig's
    `Files.copy(InputStream, Path, CopyOption...)` with no options. The source must be

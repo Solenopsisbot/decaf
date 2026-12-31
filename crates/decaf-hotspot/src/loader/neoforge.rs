@@ -167,7 +167,7 @@ pub fn run(
             let reentrant = bridge::reentrant_refusals();
             let unknown_calls = s.unknown_calls();
             let unknown_count = s.unknown_count();
-            let counted = unknown_count + s.refusals.len() + outside + reentrant;
+            let counted = unknown_count + s.refusals().len() + outside + reentrant;
             let listeners = s.backend.host().game_listeners(&jar, server);
             let verdict = match s.report_refused() {
                 Some(_) => "refused",
@@ -185,7 +185,7 @@ pub fn run(
                 "host_calls": s.backend.host_calls,
                 "unknown_host_call_count": unknown_count,
                 "unknown_host_calls": unknown_calls,
-                "bridge_refusals": s.refusals.as_slice(),
+                "bridge_refusals": s.refusals(),
                 "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,
                 "reentrant_bridge_refusals": reentrant,

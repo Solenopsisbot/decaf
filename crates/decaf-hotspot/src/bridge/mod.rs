@@ -301,12 +301,12 @@ pub struct State {
     /// Classes and method IDs of the hot upcalls, found once per session.
     upcalls: Vec<Option<Cached>>,
     /// The refusals the verdict counts: one per refusal the host did not already count.
-    pub refusals: RefusalList,
+    refusals: RefusalList,
     /// Every refusal raised to Java, in order, including the ones the host already counted
     /// (a placeholder's use, a counted opaque result). `Boundary.refusalCount`/`refusalAt`
     /// read this, so a stage guard sees a refusal the mod caught, while the verdict counts
     /// it once (`refusals` or the host's count). H2 (docs/hotspot/bridge.md, "Placeholders").
-    pub raised: RefusalList,
+    raised: RefusalList,
     /// The mod command whose source is live now (`command_source.rs`).
     command: Option<command_source::Open>,
     constructor_counts: counted_record::BridgeCounterMap,
@@ -354,12 +354,6 @@ pub struct State {
     report_sealed: bool,
     pub session_id: u64,
     pub ledger: Arc<std::sync::Mutex<SessionLedger>>,
-    /// Single-use [`horizon_native_java::NoSessionTaint`] proof from the immediately preceding
-    /// proven-non-mutating counted call `(call_key, host_count_total, proof)`, consumed only when
-    /// `Placeholders.forCall` immediately throws `new Refused("<call>: unknown value from counted
-    /// host call <call> was used")` because the return type (such as `String`) cannot take a
-    /// placeholder. Any intervening count invalidates it; any other refusal ignores it and taints.
-    last_non_mutating_count: Option<(String, usize, horizon_native_java::NoSessionTaint)>,
 }
 
 /// Unified execution context key (Stage 1 of `docs/hotspot/threads.md`, B8, m21):
@@ -406,30 +400,55 @@ pub struct SessionLedger {
     // None covers the entire multi-session interval. CLI targets only workers
     // of the quiescent pools it is shutting down, even inside a task window.
     teardown_targets: Option<HashSet<u64>>,
-    /// Per-execution-context refusal windows read by `Boundary.refusalCount()` / `refusalAt(int)` (B8).
-    pub context_refusals: HashMap<ExecContextId, Vec<String>>,
     // Unlike the per-task windows, a registry observation must survive
     // destructive reads, task completion and off-thread refusals.
     registry_window: Option<Arc<AtomicBool>>,
-    /// Per-execution-context counted-call totals read by `Counted.total()` (B8).
-    pub context_counted: HashMap<ExecContextId, u64>,
-    /// Attributed off-thread refusals raised during the active session.
-    pub off_thread_refusals: Vec<AttributedEvent>,
-    /// Attributed off-thread counted calls: `(sorted_mod_ids, key) -> count`.
-    pub off_thread_counts: BTreeMap<(Vec<String>, String), usize>,
-    /// Attributed off-thread `Bridge` refusals (`Fail::OffThreadBridge` / bound-worker `WrongThread`).
-    pub off_thread_bridge_refusals: Vec<AttributedEvent>,
-    /// Post-close late events arriving after `close_with_host` / `Installation::drop` (B1''', B2).
-    pub late_events: Vec<AttributedEvent>,
-    /// Events raised specifically during cooperative teardown (`teardown_in_progress == true`, m6).
-    pub teardown_diagnostics: Vec<AttributedEvent>,
-    /// Outside-context refusals (`Fail::WrongThread` / `Fail::Inactive` / `Fail::OffThreadBridge`).
-    pub outside_context_refusals: usize,
-    /// Reentrant bridge refusals (`Fail::Reentrant`) for this session.
-    pub reentrant_refusals: usize,
+    /// All counter and refusal collections, kept private inside `counted_record::LedgerCounters`.
+    counters: counted_record::LedgerCounters,
 }
 
 impl SessionLedger {
+    pub fn context_refusals(&self) -> &HashMap<ExecContextId, Vec<String>> {
+        self.counters.context_refusals()
+    }
+
+    pub fn context_counted(&self) -> &HashMap<ExecContextId, u64> {
+        self.counters.context_counted()
+    }
+
+    pub fn off_thread_refusals(&self) -> &[AttributedEvent] {
+        self.counters.off_thread_refusals()
+    }
+
+    pub fn off_thread_counts(&self) -> &BTreeMap<(Vec<String>, String), usize> {
+        self.counters.off_thread_counts()
+    }
+
+    pub fn off_thread_bridge_refusals(&self) -> &[AttributedEvent] {
+        self.counters.off_thread_bridge_refusals()
+    }
+
+    pub fn late_events(&self) -> &[AttributedEvent] {
+        self.counters.late_events()
+    }
+
+    pub fn outside_context_refusals(&self) -> usize {
+        self.counters.outside_context_refusals()
+    }
+
+    pub fn reentrant_refusals(&self) -> usize {
+        self.counters.reentrant_refusals()
+    }
+
+    pub(super) fn record_off_thread_count(&mut self, mods: Vec<String>, key: String) {
+        self.counters.record_off_thread_count(mods, key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_outside_context_refusal(&mut self) {
+        self.counters.record_outside_context_refusal();
+    }
+
     fn registry_window(&mut self) -> Arc<AtomicBool> {
         Arc::clone(
             self.registry_window
@@ -467,16 +486,8 @@ impl SessionLedger {
             shutdown_note: None,
             teardown_in_progress: false,
             teardown_targets: None,
-            context_refusals: HashMap::new(),
             registry_window: None,
-            context_counted: HashMap::new(),
-            off_thread_refusals: Vec::new(),
-            off_thread_counts: BTreeMap::new(),
-            off_thread_bridge_refusals: Vec::new(),
-            late_events: Vec::new(),
-            teardown_diagnostics: Vec::new(),
-            outside_context_refusals: 0,
-            reentrant_refusals: 0,
+            counters: counted_record::LedgerCounters::new(),
         }
     }
 }
@@ -1313,7 +1324,7 @@ fn record_context_counted(ledger: &std::sync::Mutex<SessionLedger>, session_id: 
     }
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     debug_assert_eq!(l.session_id, session_id);
-    *l.context_counted.entry(exec_ctx).or_insert(0) += delta;
+    l.counters.record_context_counted(exec_ctx, delta);
 }
 
 /// Bind the current OS thread permanently to `(session_id, thread_key)` as a supervised
@@ -1396,8 +1407,7 @@ pub fn exit_task_window(session_id: u64, task_id: u64) -> Option<(u64, Vec<Strin
     let ledger = ledger_for_session(session_id)?;
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     let key = ExecContextId::Task(task_id);
-    let counted = l.context_counted.remove(&key).unwrap_or(0);
-    let refusals = l.context_refusals.remove(&key).unwrap_or_default();
+    let (counted, refusals) = l.counters.take_context_window(key);
     Some((counted, refusals))
 }
 
@@ -1407,8 +1417,8 @@ pub fn read_thread_outcome(session_id: u64, thread_key: u64) -> Option<(u64, Vec
     let ledger = ledger_for_session(session_id)?;
     let l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     let key = ExecContextId::Thread(thread_key);
-    let counted = l.context_counted.get(&key).copied().unwrap_or(0);
-    let refusals = l.context_refusals.get(&key).cloned().unwrap_or_default();
+    let counted = l.context_counted().get(&key).copied().unwrap_or(0);
+    let refusals = l.context_refusals().get(&key).cloned().unwrap_or_default();
     Some((counted, refusals))
 }
 
@@ -1437,16 +1447,12 @@ pub fn merge_context_outcome(session_id: u64, counted_delta: u64, refusals: Vec<
         });
     }
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
-    if counted_delta > 0 {
-        *l.context_counted.entry(exec_ctx).or_insert(0) += counted_delta;
+    if !refusals.is_empty() {
+        l.close_registry_window();
     }
-    if refusals.is_empty() {
-        return 0;
-    }
-    l.close_registry_window();
-    let window = l.context_refusals.entry(exec_ctx).or_default();
-    let start = window.len();
-    window.extend(refusals);
+    let start = l
+        .counters
+        .merge_context_window(exec_ctx, counted_delta, refusals);
     start as i32
 }
 
@@ -1456,7 +1462,7 @@ pub fn attribute_member(state: &State, call: &MethodRef) {
     if let Some((_, mods, _, _)) = off_dispatch_origin() {
         let key = format!("{}#{}{}", call.owner, call.name, call.descriptor);
         let mut ledger = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        *ledger.off_thread_counts.entry((mods, key)).or_default() += 1;
+        ledger.counters.record_off_thread_count(mods, key);
     }
 }
 
@@ -1482,18 +1488,17 @@ pub fn record_attributed_count(
                 name,
                 descriptor,
             };
-            // Always counted through the single counter primitive (`CountSessionTaint::TaintAll`),
-            // so declared session files are tainted immediately even when `file_inert` spares the
-            // older global unknown-path epoch.
+            // Always counted through the single counter primitive, so declared session files
+            // are tainted immediately even when `file_inert` spares the older global epoch
+            // when no session files are declared.
             let _ = state.backend.host().unknown_operand_call(&call);
             if !file_inert {
                 let mut ctx = state.backend.model_context();
                 ctx.note_counted_call(&call, horizon_native_java::OperandTier::Other);
             }
             let mut l = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            *l.off_thread_counts
-                .entry((mod_ids.clone(), key.clone()))
-                .or_insert(0) += 1;
+            l.counters
+                .record_off_thread_count(mod_ids.clone(), key.clone());
             Ok(())
         });
         if !matches!(recorded, Err(Fail::Inactive)) {
@@ -1520,9 +1525,8 @@ fn record_late_count(session_id: u64, mod_ids: Vec<String>, key: String) -> bool
     note_buffered_loader_count();
     if let Some(ledger) = ledger_for_session(session_id) {
         let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
-        *l.off_thread_counts
-            .entry((mod_ids.clone(), key.clone()))
-            .or_insert(0) += 1;
+        l.counters
+            .record_off_thread_count(mod_ids.clone(), key.clone());
         let event = AttributedEvent {
             mod_ids,
             stage: "post-close".into(),
@@ -1532,9 +1536,9 @@ fn record_late_count(session_id: u64, mod_ids: Vec<String>, key: String) -> bool
             post_close: true,
         };
         if l.teardown_diagnostic() {
-            l.teardown_diagnostics.push(event);
+            l.counters.push_teardown_diagnostic(event);
         } else {
-            l.late_events.push(event);
+            l.counters.push_late_event(event);
         }
         return true;
     }
@@ -1927,12 +1931,6 @@ struct Refusal {
 
 impl Refusal {
     fn record(self, state: &mut State) {
-        let proof = if !self.counted {
-            state.take_non_mutating_placeholder_proof(&self.text)
-        } else {
-            state.clear_non_mutating_placeholder_proof();
-            None
-        };
         // A mod that reached for an interface only a woven Mixin gives has asked for a change
         // the host must know of (`StdHost::note_unwoven_interface`). It counts nothing.
         let host = state
@@ -1952,7 +1950,6 @@ impl Refusal {
             self.text,
             self.counted,
             true,
-            proof,
         );
     }
 }
@@ -1972,10 +1969,7 @@ fn log_diagnostic(text: String, counted: bool, attribute: bool) {
     };
     let record_ledger = |l: &mut SessionLedger, active: bool| {
         l.close_registry_window();
-        l.context_refusals
-            .entry(exec_ctx)
-            .or_default()
-            .push(text.clone());
+        l.counters.push_context_refusal(exec_ctx, text.clone());
         if attribute
             && (active || !counted)
             && let Some((_, mod_ids, stage, thread_name)) = &origin
@@ -1989,11 +1983,11 @@ fn log_diagnostic(text: String, counted: bool, attribute: bool) {
                 post_close: l.closed,
             };
             if l.teardown_diagnostic() {
-                l.teardown_diagnostics.push(event);
+                l.counters.push_teardown_diagnostic(event);
             } else if active {
-                l.off_thread_refusals.push(event);
+                l.counters.push_off_thread_refusal(event);
             } else {
-                l.late_events.push(event);
+                l.counters.push_late_event(event);
             }
         }
     };
@@ -2081,7 +2075,7 @@ pub fn reentrant_refusals() -> usize {
         .map_or(0, |l| {
             l.lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .reentrant_refusals
+                .reentrant_refusals()
         })
 }
 
@@ -2093,7 +2087,7 @@ pub fn outside_context_refusals() -> usize {
         .map_or(0, |l| {
             l.lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .outside_context_refusals
+                .outside_context_refusals()
         })
 }
 
@@ -2117,7 +2111,7 @@ pub(crate) fn try_with_thread_counted() -> Result<u64, Fail> {
             .ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .context_counted
+            .context_counted()
             .get(&exec_ctx)
             .copied()
             .unwrap_or(0);
@@ -2169,6 +2163,7 @@ fn with_active_state_uncounted<R>(
             Err(Fail::Inactive)
         }
         Some(state) => {
+            state.sync_buffered_loader_counts();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *state))) {
                 Ok(answer) => answer,
                 Err(payload) => {
@@ -2431,9 +2426,9 @@ pub fn seal_report(state: &mut State, failures: &mut Vec<String>) {
     let mut ledger = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
     ledger.closed = true;
     for event in ledger
-        .off_thread_refusals
+        .off_thread_refusals()
         .iter()
-        .chain(&ledger.off_thread_bridge_refusals)
+        .chain(ledger.off_thread_bridge_refusals())
     {
         append_failures(failures, event);
     }
@@ -2463,8 +2458,8 @@ pub fn session_late_events(session_id: u64) -> Vec<AttributedEvent> {
     ledger
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .late_events
-        .clone()
+        .late_events()
+        .to_vec()
 }
 
 /// The host key a late event lands under (the CLI's `fold_late_events` and the embedded
@@ -2658,12 +2653,12 @@ impl State {
             empty_string_array: None,
             handle_fields: None,
             upcalls: Vec::new(),
-            refusals: RefusalList::default(),
-            raised: RefusalList::default(),
+            refusals: RefusalList::new(),
+            raised: RefusalList::new(),
             command: None,
-            constructor_counts: counted_record::BridgeCounterMap::default(),
+            constructor_counts: counted_record::BridgeCounterMap::new(),
             poisoned: None,
-            poison_counts: counted_record::BridgeCounterMap::default(),
+            poison_counts: counted_record::BridgeCounterMap::new(),
             seen_buffered_loader_counts: BUFFERED_LOADER_COUNTS.load(Ordering::Acquire),
             report_refused: None,
             stored_strings: HashMap::new(),
@@ -2676,38 +2671,17 @@ impl State {
             report_sealed: false,
             session_id,
             ledger: Arc::new(std::sync::Mutex::new(SessionLedger::new(session_id))),
-            last_non_mutating_count: None,
         })
     }
 
-    pub(crate) fn record_non_mutating_placeholder_proof(
-        &mut self,
-        call: &MethodRef,
-        proof: horizon_native_java::NoSessionTaint,
-    ) {
-        let total = self.backend.host().unknown_host_call_count();
-        self.last_non_mutating_count = Some((
-            format!("{}#{}{}", call.owner, call.name, call.descriptor),
-            total,
-            proof,
-        ));
+    /// Read-only view of the verdict-counted refusal list.
+    pub fn refusals(&self) -> &[String] {
+        self.refusals.as_slice()
     }
 
-    pub(crate) fn clear_non_mutating_placeholder_proof(&mut self) {
-        self.last_non_mutating_count = None;
-    }
-
-    fn take_non_mutating_placeholder_proof(
-        &mut self,
-        text: &str,
-    ) -> Option<horizon_native_java::NoSessionTaint> {
-        let (call_key, total, proof) = self.last_non_mutating_count.take()?;
-        if total != self.backend.host().unknown_host_call_count() {
-            return None;
-        }
-        let expected =
-            format!("{call_key}: unknown value from counted host call {call_key} was used");
-        (text == expected).then_some(proof)
+    /// Read-only view of every refusal raised to Java (including already-counted placeholders).
+    pub fn raised(&self) -> &[String] {
+        self.raised.as_slice()
     }
 
     /// Number of refusals raised in `exec_ctx` in this session (per-`ExecContext` window for
@@ -2716,7 +2690,7 @@ impl State {
         self.ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .context_refusals
+            .context_refusals()
             .get(&exec_ctx)
             .map_or(0, Vec::len)
     }
@@ -2727,7 +2701,7 @@ impl State {
         self.ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .context_refusals
+            .context_refusals()
             .get(&exec_ctx)
             .and_then(|v| v.get(index).cloned())
     }
@@ -2890,7 +2864,6 @@ impl State {
             text,
             false,
             false,
-            None,
         );
     }
 
@@ -13567,23 +13540,22 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
                 post_close: l.closed,
             };
             if l.teardown_diagnostic() {
-                l.teardown_diagnostics.push(event);
+                l.counters.push_teardown_diagnostic(event);
             } else {
                 if l.closed {
-                    l.late_events.push(event);
+                    l.counters.push_late_event(event);
                     return Some(message);
                 }
                 if is_reentrant {
-                    l.reentrant_refusals += 1;
+                    l.counters.record_reentrant_refusal();
                 } else {
-                    l.outside_context_refusals += 1;
+                    l.counters.record_outside_context_refusal();
                 }
                 if is_off_thread_bridge {
-                    l.off_thread_bridge_refusals.push(event);
+                    l.counters.push_off_thread_bridge_refusal(event);
                 } else {
-                    l.off_thread_refusals.push(event);
+                    l.counters.push_off_thread_refusal(event);
                 }
-                note_buffered_loader_count();
             }
         }
         return Some(message);
@@ -13592,11 +13564,10 @@ fn context_refusal(fail: &Fail) -> Option<&'static str> {
     let mut l = ledger.lock().unwrap_or_else(|e| e.into_inner());
     l.close_registry_window();
     if is_reentrant {
-        l.reentrant_refusals += 1;
+        l.counters.record_reentrant_refusal();
     } else {
-        l.outside_context_refusals += 1;
+        l.counters.record_outside_context_refusal();
     }
-    note_buffered_loader_count();
     Some(message)
 }
 

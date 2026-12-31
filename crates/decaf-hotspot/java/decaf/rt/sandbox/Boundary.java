@@ -88,13 +88,9 @@ public final class Boundary {
      * ({@link #operandTier}).
      */
     static int count(String owner, String name, String desc, int tier) {
-        return count(owner, name, desc, tier, null);
-    }
-
-    private static int count(String owner, String name, String desc, int tier, String[] paths) {
         // M1: the weaver attributes a count during Mixin selection to its plugin (PluginCalls).
         PluginCalls.counted(owner + "#" + name + desc);
-        int shape = countNative(owner, name, desc, tier, paths);
+        int shape = countNative(owner, name, desc, tier);
         if (shape == LATE_COUNT) throw decaf.rt.Refused.alreadyCounted(owner + "#" + name + desc + ": post-close count");
         return shape;
     }
@@ -102,7 +98,7 @@ public final class Boundary {
     // Only a supervision operation with no host result can ignore a late
     // shape. Every other caller must refuse instead of fabricating an answer.
     private static final int LATE_COUNT = -2;
-    static native int countNative(String owner, String name, String desc, int tier, String[] paths);
+    static native int countNative(String owner, String name, String desc, int tier);
 
     /**
      * Notify Rust immediately (lock-free) when a class loader or Mixin weaver buffers a counted
@@ -1690,7 +1686,7 @@ public final class Boundary {
                     if (result == void.class && memberType.returnType() != void.class) {
                         answer = memberType.returnType();
                     }
-                    yield countedWithOperands(owner, name, desc, answer, args);
+                    yield counted(owner, name, desc, answer, operandTier(owner, name, desc, args));
                 }
                 case REFUSE -> {
                     if (owner.equals("java/lang/invoke/MethodHandleProxies")) GameMixins.combinator(name, args);
@@ -3583,33 +3579,6 @@ public final class Boundary {
         } catch (Exception | LinkageError unavailable) {
             return false;
         }
-    }
-
-    // Preserve the destinations of known file operations even when the
-    // normal whole-file model declined the call. Never ask a mod for a path.
-    static Object countedWithOperands(String owner, String name, String desc, Class<?> result, Object[] args) {
-        String[] paths = null;
-        if (owner.equals("java/nio/file/Files") && (name.equals("move") || name.equals("copy"))) {
-            if (desc.startsWith("(Ljava/nio/file/Path;Ljava/nio/file/Path;")) {
-                paths = Models.plainPaths(args, 0, 2);
-                // A copy only reads its source. Both must be JDK paths before the
-                // effect is confined, since a mod's own Path could run its code.
-                if (paths != null && name.equals("copy")) paths = new String[] {paths[1]};
-            } else if (desc.startsWith("(Ljava/io/InputStream;Ljava/nio/file/Path;")) {
-                paths = Models.plainPaths(args, 1, 1);
-            }
-        } else if (owner.equals("java/nio/file/Files") && name.equals("createTempFile")
-                && desc.startsWith("(Ljava/nio/file/Path;")
-                && args[3] instanceof Object[] attributes && attributes.length == 0) {
-            // The new name is unknown but it is in this directory. An attribute
-            // could be the mod's, so any keeps the unconfined effect.
-            paths = Models.plainPaths(args, 0, 1);
-        } else if (owner.equals("org/apache/commons/io/FileUtils")
-                && name.equals("write") && desc.startsWith("(Ljava/io/File;")) {
-            paths = Models.plainPaths(args, 0, 1);
-        }
-        int shape = count(owner, name, desc, operandTier(owner, name, desc, args), paths);
-        return neutral(shape, owner, name, desc, result);
     }
 
     static Object counted(String owner, String name, String desc, Class<?> result) {

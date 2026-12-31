@@ -1311,237 +1311,20 @@ pub mod ladder {
     }
 }
 
-/// One entry of [`PROVEN_NON_MUTATING`]: an exact JDK 25 `(owner, name, descriptor)` pair
-/// proven unable to change any file's bytes, existence, name, length, or position-dependent
-/// later writes, and unable to run mod or library code that does, provided the call's operand
-/// evidence satisfies `max_tier` and the owner is not shadowed by a jar class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProvenNonMutating {
-    pub owner: &'static str,
-    pub name: &'static str,
-    pub descriptor: &'static str,
-    /// Richest [`OperandTier`] allowed for this entry to remain non-mutating.
-    /// Calls with no operand evidence (`OperandTier::Other`) never match.
-    pub max_tier: OperandTier,
-    /// One-line proof why the real JDK 25 method cannot mutate files or run code that does,
-    /// and why the entry is present.
-    #[allow(dead_code)]
-    pub reason: &'static str,
-}
-
-/// Positive allow-list of exact JDK 25 calls proven non-mutating for declared session config
-/// files and session folders when their operand evidence satisfies `max_tier`.
-///
-/// Every entry was checked against JDK 25 (`Temurin-25.0.4.1+1-LTS` via
-/// `~/jdks/jdk-25/bin/javap -p -s java.nio.file.Files`; project pins `25.0.5+8`).
-/// No descriptor-shape matchers are permitted; every counted or refused call NOT matching an
-/// entry here (or lacking its operand evidence) taints declared session files and folders at
-/// the counter itself (`session_counter::CountedCalls::record_count_primitive`).
-pub const PROVEN_NON_MUTATING: &[ProvenNonMutating] = &[
-    // 1-10. Read-only java/nio/file/Files queries (exact descriptors on final class Files,
-    // gated on OperandTier::JdkData proving the Path is a Decaf/JDK default or zip Path and
-    // every LinkOption is an allowed JDK constant). Needed by session-config tests that read
-    // or stat sibling/unmodelled paths after the global epoch without tainting declared files
-    // (e.g. `nested_session_config_answers_only_the_declared_files`,
-    // `commons_io_reads_a_known_file_from_the_model`, and `io_epoch` unit tests).
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "readString",
-        descriptor: "(Ljava/nio/file/Path;)Ljava/lang/String;",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class; fixed-UTF-8 whole-file read on a proven JDK default/zip Path (tier <= JdkData) cannot run mod Path/FileSystemProvider code or alter any file or channel position.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "readAllBytes",
-        descriptor: "(Ljava/nio/file/Path;)[B",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class; whole-file byte read on a proven JDK default/zip Path (tier <= JdkData) cannot run mod Path/FileSystemProvider code or alter any file or channel position.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "readAllLines",
-        descriptor: "(Ljava/nio/file/Path;)Ljava/util/List;",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class; fixed-UTF-8 whole-file line read on a proven JDK default/zip Path (tier <= JdkData) cannot run mod Path/FileSystemProvider code or alter any file or channel position.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "exists",
-        descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class and final LinkOption enum; read-only stat/lstat on a proven JDK default/zip Path with allowed LinkOptions (tier <= JdkData) cannot run mod code or alter any file.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "notExists",
-        descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class and final LinkOption enum; read-only stat/lstat on a proven JDK default/zip Path with allowed LinkOptions (tier <= JdkData) cannot run mod code or alter any file.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "isDirectory",
-        descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class and final LinkOption enum; read-only directory stat on a proven JDK default/zip Path with allowed LinkOptions (tier <= JdkData) cannot run mod code or alter any file.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "isRegularFile",
-        descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class and final LinkOption enum; read-only regular-file stat on a proven JDK default/zip Path with allowed LinkOptions (tier <= JdkData) cannot run mod code or alter any file.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "isSymbolicLink",
-        descriptor: "(Ljava/nio/file/Path;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class; read-only lstat check on a proven JDK default/zip Path (tier <= JdkData) cannot run mod Path/FileSystemProvider code or alter any file.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "isReadable",
-        descriptor: "(Ljava/nio/file/Path;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class; read-only access check on a proven JDK default/zip Path (tier <= JdkData) cannot run mod Path/FileSystemProvider code or alter any file.",
-    },
-    ProvenNonMutating {
-        owner: "java/nio/file/Files",
-        name: "isExecutable",
-        descriptor: "(Ljava/nio/file/Path;)Z",
-        max_tier: OperandTier::JdkData,
-        reason: "final JDK class; read-only access check on a proven JDK default/zip Path (tier <= JdkData) cannot run mod Path/FileSystemProvider code or alter any file.",
-    },
-];
-
-impl ProvenNonMutating {
-    pub fn matches(&self, r: &MethodRef, tier: OperandTier) -> bool {
-        r.owner == self.owner
-            && r.name == self.name
-            && r.descriptor == self.descriptor
-            && tier <= self.max_tier
-    }
-}
-
-/// Whether `r` with operand evidence `tier` is on [`PROVEN_NON_MUTATING`], the positive list
-/// of exact JDK 25 calls proven unable to change any file (directly or through code they run).
-/// Calls lacking operand evidence (`OperandTier::Other`) always return `false`.
-pub fn is_proven_non_mutating_call(r: &MethodRef, tier: OperandTier) -> bool {
-    PROVEN_NON_MUTATING
-        .iter()
-        .any(|entry| entry.matches(r, tier))
-}
-
-/// Whether a counted or refused call to `r` with operand evidence `tier` must taint declared
-/// session config files and session folders.
-///
-/// Inverted (fail-closed) rule: every counted or refused call taints unless `r` and `tier`
-/// match an entry on [`PROVEN_NON_MUTATING`].
-#[cfg(test)]
-pub fn is_session_mutation_call(r: &MethodRef, tier: OperandTier) -> bool {
-    !is_proven_non_mutating_call(r, tier)
-}
-
 impl<H: Host> Runtime<'_, H> {
-    /// Operand evidence tier for session-file taint proofs. Stricter than [`Self::io_call_tier`]
-    /// on missing arguments (an empty or short `args` slice provides no operand evidence and
-    /// therefore yields [`OperandTier::Other`]) and on `java/nio/file/Path` parameters (which
-    /// must be `null`, a Decaf-made `HostKind::Path`, or an exact non-shadowed JDK `UnixPath` /
-    /// `ZipPath`).
-    pub(crate) fn io_session_tier(
-        &self,
-        r: &MethodRef,
-        receiver: Option<&Value>,
-        args: &[Value],
-    ) -> OperandTier {
-        let params = crate::jdk_string_builder::parameters(&r.descriptor);
-        if args.len() != params.len() {
-            return OperandTier::Other;
-        }
-        for (param, arg) in params.iter().zip(args) {
-            if *param == "Ljava/nio/file/Path;" {
-                let proven_jdk_path = *arg == Value::Ref(None)
-                    || host_path::path_key(arg).is_some()
-                    || jar_object::object_class(arg).is_some_and(|class| {
-                        matches!(class, "sun/nio/fs/UnixPath" | "jdk/nio/zipfs/ZipPath")
-                            && !self.has_class(class)
-                            && !self.linked.contains_key(class)
-                    });
-                if !proven_jdk_path {
-                    return OperandTier::Other;
-                }
-            }
-        }
-        self.io_call_tier(r, receiver, args)
-    }
-
-    // Session files survive a global comparison failure only across operations that cannot
-    // have mutated them. Every counted or refused call taints declared session files and
-    // folders unless `NoSessionTaint::prove` succeeds.
-    pub(crate) fn io_session_mutation(&self, r: &MethodRef, tier: OperandTier) -> bool {
-        if self.host.session_config_paths().is_none() && self.host.session_folder_paths().is_none()
-        {
-            return false;
-        }
-        let jdk_owner = !self.has_class(&r.owner) && !self.linked.contains_key(&r.owner);
-        crate::NoSessionTaint::prove(r, tier, jdk_owner).is_none()
-    }
-
-    /// Apply confined session-file taint for a concrete-target file operation with non-empty
-    /// canonical `paths` and return the [`crate::ConfinedSessionTaint`] token proving the
-    /// confined marks were applied. Returns `None` if `paths` is empty or `r` is not a
-    /// concrete-target file operation (forcing the counter to taint all declared session files).
-    pub(crate) fn io_taint_confined_paths(
-        &mut self,
-        r: &MethodRef,
-        paths: &[String],
-    ) -> Option<crate::ConfinedSessionTaint> {
-        if paths.is_empty() {
-            return None;
-        }
-        if let ("java/nio/file/Files", "createTempFile", [directory]) =
-            (r.owner.as_str(), r.name.as_str(), paths)
-        {
-            self.io_taint_created_in(directory);
-            return Some(crate::ConfinedSessionTaint::new_confined_after_taint());
-        }
-        if Runtime::<StdHost>::io_changes_files(r) {
-            self.io_taint_counted_paths(r, paths);
-            return Some(crate::ConfinedSessionTaint::new_confined_after_taint());
-        }
-        None
-    }
-
-    /// Record a counted file/IO call with its exact operand evidence and confined target paths,
-    /// passing the resulting [`crate::CountSessionTaint`] proof into the host's single counter
-    /// primitive.
+    /// Record a counted file/IO call through the host's single counter primitive.
+    /// Whenever session config files or session folders are declared, every counted call
+    /// unconditionally taints all of them (no positive list, no confined taint).
     pub(crate) fn count_io_call(
         &mut self,
         r: &MethodRef,
-        receiver: Option<&Value>,
-        args: &[Value],
+        _receiver: Option<&Value>,
+        _args: &[Value],
     ) -> Result<Value, NativeError> {
-        let jdk_owner = !self.has_class(&r.owner) && !self.linked.contains_key(&r.owner);
-        let tier = self.io_session_tier(r, receiver, args);
-        let taint = if let Some(proof) = crate::NoSessionTaint::prove(r, tier, jdk_owner) {
-            crate::CountSessionTaint::ProvenNonMutating(proof)
-        } else if Runtime::<StdHost>::io_changes_files(r) {
-            let paths: Vec<_> = self
-                .io_call_path_entries(r, receiver, args)
-                .into_iter()
-                .map(|p| p.canonical)
-                .collect();
-            self.io_taint_confined_paths(r, &paths)
-                .map(crate::CountSessionTaint::Confined)
-                .unwrap_or(crate::CountSessionTaint::TaintAll)
-        } else {
-            crate::CountSessionTaint::TaintAll
-        };
-        self.host.unknown_operand_call_with_taint(r, taint)
+        self.host.unknown_operand_call(r)
     }
 
+    #[cfg(test)]
     pub(crate) fn io_taint_counted_paths(&mut self, r: &MethodRef, paths: &[String]) {
         if !paths.is_empty()
             && matches!(
@@ -1572,6 +1355,7 @@ impl<H: Host> Runtime<'_, H> {
     /// the model does not hold may be the one it created. So may a missing
     /// parent of a declared name further down, which would then be a file.
     /// A session folder is uncertain when the new name is in it, or can be the folder.
+    #[cfg(test)]
     pub(crate) fn io_taint_created_in(&mut self, directory: &str) {
         let folders: Vec<String> = self
             .host
@@ -1649,7 +1433,8 @@ impl<H: Host> Runtime<'_, H> {
         tier: OperandTier,
         source: ladder::Source,
     ) {
-        let already = self.io_file_unknown("/");
+        let already = self.io_paths.contains_key("?unknown-path:/")
+            || self.io_paths.contains_key("?unknown-file:/");
         ladder::note_attempt(cause, tier, already, source);
         if !already {
             trace_epoch(cause, tier);
@@ -2039,18 +1824,6 @@ impl<H: Host> Runtime<'_, H> {
             for inner in wrapped {
                 self.io_poison_stream(&inner);
             }
-        }
-        let session_tier = self.io_session_tier(r, receiver, args);
-        if self.io_session_mutation(r, session_tier) {
-            let paths: Vec<_> = if Runtime::<StdHost>::io_changes_files(r) {
-                self.io_call_path_entries(r, receiver, args)
-                    .into_iter()
-                    .map(|p| p.canonical)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            self.io_taint_counted_paths(r, &paths);
         }
         // A jar or linked class under a JDK name is not the JDK's class.
         let jdk_owner = !self.has_class(&r.owner) && !self.linked.contains_key(&r.owner);
@@ -2597,63 +2370,64 @@ mod tests {
             ),
         ];
 
-        // Interpreter path: every mutating route is flagged by io_session_mutation, proven
-        // non-mutators stay clean, formerly unproved entries now taint, and a counted Guava
-        // CharSink.write taints declared session config files and declared session folders.
-        let mut host = StdHost::new();
-        host.seed_fabric_files(
-            &BTreeMap::from([("foo.json".into(), "old".into())]),
-            &BTreeSet::from(["foo.json".into()]),
-        )
-        .unwrap();
-        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+        // Interpreter path: every counted call (mutating, formerly non-mutating, and read-only
+        // Files calls alike) latches session-file taint at the single counter primitive so a
+        // subsequent real Files.readString of foo.json is counted and never returns stale "old".
+        for (owner, name, desc) in mutating
+            .into_iter()
+            .chain(formerly_non_mutating_now_tainting)
+            .chain(non_mutating)
+        {
+            let mut host = StdHost::new();
+            host.seed_fabric_files(
+                &BTreeMap::from([("foo.json".into(), "old".into())]),
+                &BTreeSet::from(["foo.json".into()]),
+            )
             .unwrap();
-        NativeJar::default()
-            .with_persistent_runtime(&mut host, &[], |rt| {
-                let mut missing = Vec::new();
-                for (owner, name, desc) in mutating
-                    .into_iter()
-                    .chain(formerly_non_mutating_now_tainting)
-                {
-                    if !rt.io_session_mutation(&member(owner, name, desc), OperandTier::Pure) {
-                        missing.push(format!("{owner}#{name}{desc}"));
-                    }
-                }
-                assert!(
-                    missing.is_empty(),
-                    "missing session mutation for {} route(s): {missing:?}",
-                    missing.len()
-                );
-                let mut unexpected = Vec::new();
-                for (owner, name, desc) in non_mutating {
-                    if rt.io_session_mutation(&member(owner, name, desc), OperandTier::JdkData) {
-                        unexpected.push(format!("{owner}#{name}{desc}"));
-                    }
+            host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+                .unwrap();
+            NativeJar::default()
+                .with_persistent_runtime(&mut host, &[], |rt| {
                     assert!(
-                        rt.io_session_mutation(&member(owner, name, desc), OperandTier::Other),
-                        "Files entry without JDK Path evidence must taint: {owner}#{name}{desc}"
+                        !rt.io_any_file_unknown(),
+                        "launch must start with no unknown marks"
                     );
-                }
-                assert!(
-                    unexpected.is_empty(),
-                    "unexpected session mutation for: {unexpected:?}"
-                );
-                assert!(!rt.io_file_unknown("/horizon/game/config/foo.json"));
-                assert!(!rt.io_file_unknown("/horizon/game/packs"));
-                rt.io_counted_call(
-                    &member(
-                        "com/google/common/io/CharSink",
-                        "write",
-                        "(Ljava/lang/CharSequence;)V",
-                    ),
-                    None,
-                    &[],
-                );
-                assert!(rt.io_file_unknown("/horizon/game/config/foo.json"));
-                assert!(rt.io_file_unknown("/horizon/game/packs"));
-                Ok(Value::Void)
-            })
-            .unwrap();
+                    let call = member(owner, name, desc);
+                    let _ = rt.count_io_call(&call, None, &[])?;
+                    assert!(
+                        rt.io_file_unknown("/horizon/game/config/foo.json"),
+                        "config file untainted after {owner}#{name}{desc}"
+                    );
+                    assert!(
+                        rt.io_file_unknown("/horizon/game/packs"),
+                        "session folder untainted after {owner}#{name}{desc}"
+                    );
+                    Ok(Value::Void)
+                })
+                .unwrap();
+            // Execute a real read through the full interpreter dispatch: must be counted, never return "old".
+            let before = host.unknown_host_call_count();
+            let path_val = Value::Host(HostRef::new(
+                HostKind::Path,
+                "/horizon/game/config/foo.json",
+            ));
+            let result = NativeJar::default().invoke_static_site_with_args(
+                "java/nio/file/Files",
+                "readString",
+                "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                &[path_val],
+                &mut host,
+            );
+            assert_ne!(
+                result.ok(),
+                Some(Value::Ref(Some("old".into()))),
+                "stale bytes returned after {owner}#{name}{desc}"
+            );
+            assert!(
+                host.unknown_host_call_count() > before,
+                "readString was not counted after {owner}#{name}{desc}"
+            );
+        }
     }
 
     #[test]
@@ -2717,10 +2491,6 @@ mod tests {
 
         for (owner, name, desc) in review_routes {
             let call = member(owner, name, desc);
-            assert!(
-                is_session_mutation_call(&call, OperandTier::Pure),
-                "review route must taint: {owner}#{name}{desc}"
-            );
             let mut host = StdHost::new();
             host.seed_fabric_files(
                 &BTreeMap::from([("foo.json".into(), "old".into())]),
@@ -2731,7 +2501,8 @@ mod tests {
                 .unwrap();
             NativeJar::default()
                 .with_persistent_runtime(&mut host, &[], |rt| {
-                    rt.io_counted_call(&call, None, &[]);
+                    assert!(!rt.io_any_file_unknown());
+                    let _ = rt.count_io_call(&call, None, &[])?;
                     assert!(
                         rt.io_file_unknown("/horizon/game/config/foo.json"),
                         "config file untainted after {owner}#{name}{desc}"
@@ -2743,6 +2514,20 @@ mod tests {
                     Ok(Value::Void)
                 })
                 .unwrap();
+            let before = host.unknown_host_call_count();
+            let path_val = Value::Host(HostRef::new(
+                HostKind::Path,
+                "/horizon/game/config/foo.json",
+            ));
+            let result = NativeJar::default().invoke_static_site_with_args(
+                "java/nio/file/Files",
+                "readString",
+                "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                &[path_val],
+                &mut host,
+            );
+            assert_ne!(result.ok(), Some(Value::Ref(Some("old".into()))));
+            assert!(host.unknown_host_call_count() > before);
         }
     }
 
@@ -2818,10 +2603,6 @@ mod tests {
 
         for (owner, name, desc) in unknown_calls {
             let call = member(owner, name, desc);
-            assert!(
-                is_session_mutation_call(&call, OperandTier::Pure),
-                "unknown/unproven call must taint: {owner}#{name}{desc}"
-            );
             let mut host = StdHost::new();
             host.seed_fabric_files(
                 &BTreeMap::from([("foo.json".into(), "old".into())]),
@@ -2832,7 +2613,8 @@ mod tests {
                 .unwrap();
             NativeJar::default()
                 .with_persistent_runtime(&mut host, &[], |rt| {
-                    rt.io_counted_call(&call, None, &[]);
+                    assert!(!rt.io_any_file_unknown());
+                    let _ = rt.count_io_call(&call, None, &[])?;
                     assert!(
                         rt.io_file_unknown("/horizon/game/config/foo.json"),
                         "config file untainted after {owner}#{name}{desc}"
@@ -2844,145 +2626,79 @@ mod tests {
                     Ok(Value::Void)
                 })
                 .unwrap();
+            let before = host.unknown_host_call_count();
+            let path_val = Value::Host(HostRef::new(
+                HostKind::Path,
+                "/horizon/game/config/foo.json",
+            ));
+            let result = NativeJar::default().invoke_static_site_with_args(
+                "java/nio/file/Files",
+                "readString",
+                "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                &[path_val],
+                &mut host,
+            );
+            assert_ne!(result.ok(), Some(Value::Ref(Some("old".into()))));
+            assert!(host.unknown_host_call_count() > before);
         }
     }
 
     #[test]
-    fn every_proven_non_mutating_entry_does_not_taint_session_files() {
-        assert!(!PROVEN_NON_MUTATING.is_empty());
-        let mut host = StdHost::new();
-        host.seed_fabric_files(
-            &BTreeMap::from([("foo.json".into(), "old".into())]),
-            &BTreeSet::from(["foo.json".into()]),
-        )
-        .unwrap();
-        host.declare_session_folders(&BTreeSet::from(["packs".into()]))
-            .unwrap();
-        NativeJar::default()
-            .with_persistent_runtime(&mut host, &[], |rt| {
-                let jdk_path = Value::Host(HostRef::new(
-                    HostKind::Path,
-                    "/horizon/game/config/other.json",
-                ));
-                let empty_link_options = rt.new_array_value("[Ljava/nio/file/LinkOption;", vec![]);
-                for entry in PROVEN_NON_MUTATING {
-                    assert!(
-                        !entry.reason.is_empty(),
-                        "missing reason for {}#{}{}",
-                        entry.owner,
-                        entry.name,
-                        entry.descriptor
-                    );
-                    let call = member(entry.owner, entry.name, entry.descriptor);
-                    let args: Vec<Value> = crate::jdk_string_builder::parameters(&call.descriptor)
-                        .into_iter()
-                        .map(|param| match param {
-                            "Ljava/nio/file/Path;" => jdk_path.clone(),
-                            "[Ljava/nio/file/LinkOption;" => empty_link_options.clone(),
-                            other => panic!("unexpected param {other} in PROVEN_NON_MUTATING"),
-                        })
-                        .collect();
-                    let tier = rt.io_session_tier(&call, None, &args);
-                    assert!(
-                        tier <= entry.max_tier,
-                        "expected real operand evidence tier <= {:?}, got {tier:?} for {call:?}",
-                        entry.max_tier
-                    );
-                    assert!(
-                        entry.matches(&call, tier),
-                        "entry does not match itself with real operands: {call:?}"
-                    );
-                    assert!(
-                        !is_session_mutation_call(&call, tier),
-                        "proven non-mutating entry tainted: {call:?}"
-                    );
-                    assert!(
-                        !rt.io_session_mutation(&call, tier),
-                        "runtime flagged proven non-mutating entry: {call:?}"
-                    );
-                    let _ = rt.count_io_call(&call, None, &args)?;
-                    rt.io_counted_call(&call, None, &args);
-                    assert!(
-                        !rt.io_file_unknown("/horizon/game/config/foo.json"),
-                        "config file tainted by proven non-mutating entry {call:?}"
-                    );
-                    assert!(
-                        !rt.io_file_unknown("/horizon/game/packs"),
-                        "session folder tainted by proven non-mutating entry {call:?}"
-                    );
-                }
-                Ok(Value::Void)
-            })
-            .unwrap();
-
-        // Negative cases required by review B1 and B2:
-        // 1. Files.exists without operand evidence (args: &[]) must taint.
-        {
-            let mut host = StdHost::new();
-            host.seed_fabric_files(
-                &BTreeMap::from([("foo.json".into(), "old".into())]),
-                &BTreeSet::from(["foo.json".into()]),
-            )
-            .unwrap();
-            let exists = member(
-                "java/nio/file/Files",
-                "exists",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-            );
-            assert!(is_session_mutation_call(&exists, OperandTier::Other));
-            NativeJar::default()
-                .with_persistent_runtime(&mut host, &[], |rt| {
-                    let _ = rt.count_io_call(&exists, None, &[])?;
-                    assert!(
-                        rt.io_file_unknown("/horizon/game/config/foo.json"),
-                        "Files.exists without operand evidence must taint foo.json"
-                    );
-                    Ok(Value::Void)
-                })
-                .unwrap();
-        }
-        // 2. Files.exists and Files.readString with a mod-implemented Path must taint.
-        for call in [
-            member(
-                "java/nio/file/Files",
-                "exists",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
-            ),
-            member(
+    fn every_counted_files_and_object_call_taints_session_files_and_blocks_real_reads() {
+        // Without a positive allow-list, even the 10 formerly-listed read-only `Files` calls
+        // (including with `ZipPath` or `EvilPath`), plus monitor/object calls, taint declared
+        // session files at the counter and block real reads of the file and its parent directory.
+        let calls = [
+            (
                 "java/nio/file/Files",
                 "readString",
                 "(Ljava/nio/file/Path;)Ljava/lang/String;",
             ),
-        ] {
-            let mut host = StdHost::new();
-            host.seed_fabric_files(
-                &BTreeMap::from([("foo.json".into(), "old".into())]),
-                &BTreeSet::from(["foo.json".into()]),
-            )
-            .unwrap();
-            NativeJar::default()
-                .with_persistent_runtime(&mut host, &[], |rt| {
-                    let evil_path = rt.new_object("demo/EvilPath");
-                    let args = if call.name == "exists" {
-                        vec![
-                            evil_path,
-                            rt.new_array_value("[Ljava/nio/file/LinkOption;", vec![]),
-                        ]
-                    } else {
-                        vec![evil_path]
-                    };
-                    assert_eq!(rt.io_session_tier(&call, None, &args), OperandTier::Other);
-                    let _ = rt.count_io_call(&call, None, &args)?;
-                    assert!(
-                        rt.io_file_unknown("/horizon/game/config/foo.json"),
-                        "mod Path on {call:?} must taint foo.json"
-                    );
-                    Ok(Value::Void)
-                })
-                .unwrap();
-        }
-        // 3. Inherited Object monitor methods and private String#lookupCharset must taint.
-        for (owner, name, desc) in [
+            (
+                "java/nio/file/Files",
+                "readAllBytes",
+                "(Ljava/nio/file/Path;)[B",
+            ),
+            (
+                "java/nio/file/Files",
+                "readAllLines",
+                "(Ljava/nio/file/Path;)Ljava/util/List;",
+            ),
+            (
+                "java/nio/file/Files",
+                "exists",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            ),
+            (
+                "java/nio/file/Files",
+                "notExists",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            ),
+            (
+                "java/nio/file/Files",
+                "isDirectory",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            ),
+            (
+                "java/nio/file/Files",
+                "isRegularFile",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            ),
+            (
+                "java/nio/file/Files",
+                "isSymbolicLink",
+                "(Ljava/nio/file/Path;)Z",
+            ),
+            (
+                "java/nio/file/Files",
+                "isReadable",
+                "(Ljava/nio/file/Path;)Z",
+            ),
+            (
+                "java/nio/file/Files",
+                "isExecutable",
+                "(Ljava/nio/file/Path;)Z",
+            ),
             ("java/lang/String", "notify", "()V"),
             ("java/lang/Integer", "wait", "(J)V"),
             (
@@ -2993,28 +2709,65 @@ mod tests {
             ("java/lang/Boolean", "notifyAll", "()V"),
             ("java/lang/String", "clone", "()Ljava/lang/Object;"),
             ("java/lang/String", "finalize", "()V"),
-        ] {
+        ];
+        for (owner, name, desc) in calls {
             let call = member(owner, name, desc);
-            assert!(
-                is_session_mutation_call(&call, OperandTier::Pure),
-                "must taint: {owner}#{name}{desc}"
-            );
             let mut host = StdHost::new();
             host.seed_fabric_files(
-                &BTreeMap::from([("foo.json".into(), "old".into())]),
-                &BTreeSet::from(["foo.json".into()]),
+                &BTreeMap::from([("mod/foo.json".into(), "old".into())]),
+                &BTreeSet::from(["mod/foo.json".into()]),
             )
             .unwrap();
+            host.declare_session_folders(&BTreeSet::from(["packs".into()]))
+                .unwrap();
             NativeJar::default()
                 .with_persistent_runtime(&mut host, &[], |rt| {
-                    let _ = rt.host.unknown_operand_call(&call)?;
                     assert!(
-                        rt.io_file_unknown("/horizon/game/config/foo.json"),
-                        "{owner}#{name}{desc} must taint foo.json at the counter"
+                        !rt.io_any_file_unknown(),
+                        "must start with no other unknown marks"
                     );
+                    let _ = rt.count_io_call(&call, None, &[])?;
+                    assert!(rt.io_any_file_unknown());
+                    assert!(rt.io_file_unknown("/horizon/game/config/mod/foo.json"));
+                    assert!(rt.io_file_unknown("/horizon/game/config/mod"));
+                    assert!(rt.io_unknown_below("/horizon/game/config/mod"));
+                    assert!(rt.io_file_unknown("/horizon/game/packs"));
                     Ok(Value::Void)
                 })
                 .unwrap();
+
+            // Real read of declared file through full interpreter dispatch: counted, never returns "old".
+            let before = host.unknown_host_call_count();
+            let foo = Value::Host(HostRef::new(
+                HostKind::Path,
+                "/horizon/game/config/mod/foo.json",
+            ));
+            let res = NativeJar::default().invoke_static_site_with_args(
+                "java/nio/file/Files",
+                "readString",
+                "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                &[foo],
+                &mut host,
+            );
+            assert_ne!(res.ok(), Some(Value::Ref(Some("old".into()))));
+            assert!(host.unknown_host_call_count() > before);
+
+            // Real exists-check of parent directory through full dispatch: counted, never returns true (Int(1)).
+            let before = host.unknown_host_call_count();
+            let parent = Value::Host(HostRef::new(HostKind::Path, "/horizon/game/config/mod"));
+            let empty_opts = Value::Host(HostRef::new(
+                HostKind::UnknownArray,
+                "[Ljava/nio/file/LinkOption;#empty",
+            ));
+            let res = NativeJar::default().invoke_static_site_with_args(
+                "java/nio/file/Files",
+                "exists",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                &[parent, empty_opts],
+                &mut host,
+            );
+            assert_ne!(res.ok(), Some(Value::Int(1)));
+            assert!(host.unknown_host_call_count() > before);
         }
     }
 }

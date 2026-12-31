@@ -769,8 +769,8 @@ impl Session {
             ));
             *done = (*done).max(own);
         }
-        extra.extend(state.refusals.iter().skip(moved.refusals).cloned());
-        moved.refusals = state.refusals.len();
+        extra.extend(state.refusals().iter().skip(moved.refusals).cloned());
+        moved.refusals = state.refusals().len();
         let outside = bridge::outside_context_refusals();
         extra.extend(std::iter::repeat_n(
             "native call outside the bridge context".to_owned(),
@@ -787,14 +787,14 @@ impl Session {
         // diagnostic once, even across repeated listener hand-overs.
         {
             let ledger = state.ledger.lock().unwrap_or_else(|e| e.into_inner());
-            for event in ledger.late_events.iter().skip(moved.late) {
+            for event in ledger.late_events().iter().skip(moved.late) {
                 state
                     .backend
                     .host()
                     .note_unknown_game_hook(&bridge::late_event_hook(event));
             }
-            let delta = ledger.late_events.len().saturating_sub(moved.late);
-            moved.late = ledger.late_events.len();
+            let delta = ledger.late_events().len().saturating_sub(moved.late);
+            moved.late = ledger.late_events().len();
             for what in &extra {
                 state
                     .backend

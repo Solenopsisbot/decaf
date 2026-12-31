@@ -540,7 +540,7 @@ impl StdHost {
     /// NeoForge jars' `[[mods]]`, the game (when its version was seeded) and
     /// `neoforge`.
     pub(crate) fn neoforge_mod_infos(&mut self, r: &MethodRef) -> Value {
-        self.record_counted_host_call_with_taint(r, crate::runtime::CountSessionTaint::TaintAll);
+        self.record_counted_host_call(r);
         if self.emit_unknown_value_markers {
             return crate::runtime::unknown_value(r);
         }

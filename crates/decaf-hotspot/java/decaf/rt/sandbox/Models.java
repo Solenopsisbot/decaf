@@ -219,7 +219,7 @@ final class Models {
                 var connection = mod.fabricSources().openJar((URL) args[0]);
                 if (connection != null) return connection;
             }
-            return Boundary.countedWithOperands(owner, name, desc, URLConnection.class, args);
+            return Boundary.counted(owner, name, desc, URLConnection.class, Boundary.operandTier(owner, name, desc, args));
         }
         if (owner.equals("java/net/URI")) {
             String url = (String) Boundary.model(owner, name, desc, new String[] {args[0].toString()});
@@ -358,7 +358,7 @@ final class Models {
         if (owner.equals("java/nio/file/Files") && !Policy.nioModel(name)) {
             // Counted, exactly as the COUNT plan this member had before realpack-r7.
             Class<?> result = java.lang.invoke.MethodType.fromMethodDescriptorString(desc, null).returnType();
-            return Boundary.countedWithOperands(owner, name, desc, result, args);
+            return Boundary.counted(owner, name, desc, result, Boundary.operandTier(owner, name, desc, args));
         }
         if (owner.equals("java/nio/file/Files")) {
             // H6 ("File streams" in docs/hotspot/sandbox.md): the stream factories answer from

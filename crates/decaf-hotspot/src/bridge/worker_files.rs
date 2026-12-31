@@ -985,23 +985,18 @@ impl State {
         );
     }
 
-    fn file_conflict(&mut self, mods: Vec<String>, reason: String, taint_paths: &[String]) {
+    fn file_conflict(&mut self, mods: Vec<String>, reason: String, _taint_paths: &[String]) {
         let call = MethodRef {
             owner: "hotspot".into(),
             name: format!("{reason} ({})", mods.join(",")),
             descriptor: "()V".into(),
         };
-        let taint = self
-            .model_context()
-            .taint_confined_paths(taint_paths)
-            .map(horizon_native_java::CountSessionTaint::Confined)
-            .unwrap_or(horizon_native_java::CountSessionTaint::TaintAll);
-        let _ = self.host().unknown_operand_call_with_taint(&call, taint);
+        let _ = self.host().unknown_operand_call(&call);
         self.model_context()
             .note_counted_call(&call, OperandTier::Other);
         let key = format!("hotspot#{}()V", call.name);
         let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        *ledger.off_thread_counts.entry((mods, key)).or_default() += 1;
+        ledger.record_off_thread_count(mods, key);
     }
 }
 

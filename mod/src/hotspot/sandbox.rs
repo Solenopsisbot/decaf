@@ -134,8 +134,7 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), String> {
             },
             NativeMethod {
                 name: "countNative".into(),
-                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;)I"
-                    .into(),
+                sig: "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I".into(),
                 fn_ptr: count as *mut c_void,
             },
             NativeMethod {
@@ -783,7 +782,7 @@ extern "system" fn counted_calls(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
 /// thread made them, or -1 without one. While it has not moved, Decaf has skipped nothing.
 extern "system" fn session_skips(mut env: JNIEnv<'_>, _: JClass<'_>) -> i64 {
     bridge::worker_boundary(&mut env, -1, |_| {
-        bridge::try_with_context_model(|s| (s.unknown_count() + s.raised.len()) as i64)
+        bridge::try_with_context_model(|s| (s.unknown_count() + s.raised().len()) as i64)
             .unwrap_or(-1)
     })
 }
@@ -843,7 +842,6 @@ extern "system" fn count<'l>(
     name: JString<'l>,
     desc: JString<'l>,
     tier: i32,
-    paths: JObjectArray<'l>,
 ) -> i32 {
     let tier = OperandTier::from_wire(tier);
     counted(
@@ -852,32 +850,7 @@ extern "system" fn count<'l>(
         name,
         desc,
         FileEffect::Classify(tier),
-        |s, env, call| {
-            let mut ctx = s.model_context();
-            if let Some(proof) = ctx.prove_non_mutating(call, tier) {
-                return Ok(crate::runtime::CountSessionTaint::ProvenNonMutating(
-                    proof,
-                ));
-            }
-            // No path or even one undecodable operand leaves every session file uncertain.
-            // Apply confined taint under the same borrow as the count, or fall back to TaintAll.
-            let names = (|| -> Option<Vec<String>> {
-                if paths.is_null() {
-                    return None;
-                }
-                (0..env.get_array_length(&paths).ok()?)
-                    .map(|i| {
-                        let arg = JString::from(env.get_object_array_element(&paths, i).ok()?);
-                        Some(String::from(env.get_string(&arg).ok()?))
-                    })
-                    .collect()
-            })()
-            .unwrap_or_default();
-            Ok(ctx
-                .taint_confined_file_paths(call, &names)
-                .map(crate::runtime::CountSessionTaint::Confined)
-                .unwrap_or(crate::runtime::CountSessionTaint::TaintAll))
-        },
+        |_, _, _| Ok(()),
     )
 }
 
@@ -909,16 +882,14 @@ extern "system" fn count_builder_write<'l>(
                     1 => Some(true),
                     _ => None,
                 },
-            )?;
-            Ok(crate::runtime::CountSessionTaint::TaintAll)
+            )
         },
     )
 }
 
 /// `Boundary.countFileInert`: [`count`] for a call the sandbox argued file-inert itself for the
 /// older global unknown-path epoch (`FileEffect::Inert`). Declared session files still taint at
-/// the counter primitive (`CountSessionTaint::TaintAll`), because no `PROVEN_NON_MUTATING` proof
-/// is supplied here.
+/// the counter primitive.
 extern "system" fn count_file_inert<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -926,9 +897,7 @@ extern "system" fn count_file_inert<'l>(
     name: JString<'l>,
     desc: JString<'l>,
 ) -> i32 {
-    counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| {
-        Ok(crate::runtime::CountSessionTaint::TaintAll)
-    })
+    counted(env, owner, name, desc, FileEffect::Inert, |_, _, _| Ok(()))
 }
 
 /// `Boundary.countValue`: [`count_file_inert`] for a call that then hands the mod a value of its
@@ -944,9 +913,9 @@ extern "system" fn count_value<'l>(
 ) -> i64 {
     let before = std::cell::Cell::new(-1);
     let shape = counted(env, owner, name, desc, FileEffect::Inert, |s, _, _| {
-        before.set((s.unknown_count() + s.raised.len()) as i64);
+        before.set((s.unknown_count() + s.raised().len()) as i64);
         s.host().note_counted_value();
-        Ok(crate::runtime::CountSessionTaint::TaintAll)
+        Ok(())
     });
     if shape == -2 { -2 } else { before.get() }
 }
@@ -963,11 +932,7 @@ fn counted<'l>(
     name: JString<'l>,
     desc: JString<'l>,
     effect: FileEffect,
-    before: impl FnOnce(
-        &mut bridge::State,
-        &mut JNIEnv<'l>,
-        &MethodRef,
-    ) -> Result<crate::runtime::CountSessionTaint, bridge::Fail>,
+    before: impl FnOnce(&mut bridge::State, &mut JNIEnv<'l>, &MethodRef) -> Result<(), bridge::Fail>,
 ) -> i32 {
     let t0 = crate::hotspot::scale::bridge_prof::enabled().then(std::time::Instant::now);
     let out = bridge::worker_boundary(&mut env, 0, |env| {
@@ -977,16 +942,7 @@ fn counted<'l>(
         let answer = match bridge::try_with_context_model(|s| {
             // A failed receiver lookup must not bypass the normal count or its effects.
             let preparation = before(s, env, &call);
-            let taint = preparation
-                .as_ref()
-                .copied()
-                .unwrap_or(crate::runtime::CountSessionTaint::TaintAll);
-            let answer = s.host().unknown_operand_call_with_taint(&call, taint);
-            if let crate::runtime::CountSessionTaint::ProvenNonMutating(proof) = taint {
-                s.record_non_mutating_placeholder_proof(&call, proof);
-            } else {
-                s.clear_non_mutating_placeholder_proof();
-            }
+            let answer = s.host().unknown_operand_call(&call);
             s.note_counted_poi_write(&call);
             bridge::attribute_member(s, &call);
             match effect {
@@ -995,7 +951,7 @@ fn counted<'l>(
             }
             // Realpack-r20: a counted property writer disables the audited Fabric API entries.
             s.fabric_api_audit.note_counted(&call.owner, &call.name);
-            preparation.map(|_| answer)
+            preparation.map(|()| answer)
         })
         .and_then(|counted| counted)
         {
@@ -1081,9 +1037,9 @@ extern "system" fn count_audited<'l>(
                 property_set != 0,
                 rows.as_deref(),
             );
-            // Counted at the counter primitive (`CountSessionTaint::TaintAll`), so declared
-            // session files are tainted immediately even when `verdict.is_ok()` leaves the
-            // older global epoch alone.
+            // Counted at the single counter primitive, so declared session files are tainted
+            // immediately even when `verdict.is_ok()` leaves the global epoch alone when no
+            // session files are declared.
             let answer = s.host().unknown_operand_call(&call);
             if verdict.is_err() {
                 // Exactly `count`'s path: no Java operands (an entrypoint takes none).
@@ -1215,11 +1171,6 @@ extern "system" fn model<'l>(
                         access.iter().flat_map(|(paths, _)| paths.clone()).collect()
                     });
                     s.model_context().note_counted_call(&call, tier);
-                    if let Some(proof) = s.model_context().prove_non_mutating(&call, tier) {
-                        s.record_non_mutating_placeholder_proof(&call, proof);
-                    } else {
-                        s.clear_non_mutating_placeholder_proof();
-                    }
                 }
                 if let Some(plan) = plan {
                     // Null hands the stat back to Models for its one count. It conveyed no
@@ -1327,23 +1278,10 @@ fn model_answer(
             };
         }
         if under {
-            let paths: Vec<String> = path_operands(call, &values).map(str::to_owned).collect();
-            let text = paths.first().cloned();
-            let taint = {
-                let mut ctx = s.model_context();
-                if let Some(proof) = ctx.prove_non_mutating(call, OperandTier::JdkData) {
-                    crate::runtime::CountSessionTaint::ProvenNonMutating(proof)
-                } else if change {
-                    ctx.taint_confined_file_paths(call, &paths)
-                        .map(crate::runtime::CountSessionTaint::Confined)
-                        .unwrap_or(crate::runtime::CountSessionTaint::TaintAll)
-                } else {
-                    crate::runtime::CountSessionTaint::TaintAll
-                }
-            };
+            let text = path_operands(call, &values).next().map(str::to_owned);
             return s
                 .host()
-                .unknown_operand_call_with_taint(call, taint)
+                .unknown_operand_call(call)
                 .map(|value| Answer::Value(counted_path(call, text.as_deref(), value)));
         }
         if !retire.is_empty() {
@@ -2270,13 +2208,7 @@ fn file(host: &mut StdHost, call: &MethodRef, mut args: Vec<Value>) -> Result<An
                         || (call.name == "readAllBytes" && host.io_is_directory(text))
                 })
             {
-                let taint =
-                    crate::runtime::NoSessionTaint::prove(call, OperandTier::JdkData, true)
-                        .map(crate::runtime::CountSessionTaint::ProvenNonMutating)
-                        .unwrap_or(crate::runtime::CountSessionTaint::TaintAll);
-                return host
-                    .unknown_operand_call_with_taint(call, taint)
-                    .map(Answer::Value);
+                return host.unknown_operand_call(call).map(Answer::Value);
             }
             if let Some(value) = vfs_helper(host, call, &path, &args)? {
                 return file_answer(host, call, counted_path(call, text.as_deref(), value));

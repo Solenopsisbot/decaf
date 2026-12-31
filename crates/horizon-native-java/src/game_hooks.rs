@@ -1357,14 +1357,6 @@ impl<H: Host> Host for GameHookHost<'_, H> {
         self.inner.unknown_operand_call(r)
     }
 
-    fn unknown_operand_call_with_taint(
-        &mut self,
-        r: &MethodRef,
-        taint: CountSessionTaint,
-    ) -> Result<Value, NativeError> {
-        self.inner.unknown_operand_call_with_taint(r, taint)
-    }
-
     fn modelled_to_string(&mut self, value: &Value) -> Option<String> {
         self.inner.modelled_to_string(value)
     }
@@ -2166,6 +2158,18 @@ impl<H: Host> Host for GameHookHost<'_, H> {
     ) -> Result<(), NativeError> {
         self.inner
             .store_persistent_class_state_shared(fields, initialized)
+    }
+
+    fn session_config_paths(&self) -> Option<&BTreeSet<String>> {
+        self.inner.session_config_paths()
+    }
+
+    fn session_folder_paths(&self) -> Option<&BTreeSet<String>> {
+        self.inner.session_folder_paths()
+    }
+
+    fn session_files_tainted(&self) -> bool {
+        self.inner.session_files_tainted()
     }
 
     fn persistent_io_state(
@@ -3327,6 +3331,145 @@ mod tests {
                 descriptor: "()I".into(),
             }))
         );
+    }
+
+    #[test]
+    fn game_hook_host_forwards_session_taint_and_blocks_real_reads() {
+        let mut inner = StdHost::new();
+        inner
+            .seed_fabric_files(
+                &BTreeMap::from([("mod/foo.json".into(), "old".into())]),
+                &BTreeSet::from(["mod/foo.json".into()]),
+            )
+            .unwrap();
+        inner
+            .declare_session_folders(&BTreeSet::from(["packs".into()]))
+            .unwrap();
+        let mut context = GameHookContext::default();
+        let model = MixinModel::default();
+        let mut initialized = BTreeSet::new();
+        let mut hook_host = GameHookHost {
+            inner: &mut inner,
+            context: &mut context,
+            model: &model,
+            initialized: &mut initialized,
+        };
+        assert!(hook_host.session_config_paths().is_some());
+        assert!(hook_host.session_folder_paths().is_some());
+        assert!(!hook_host.session_files_tainted());
+        assert!(
+            hook_host
+                .persistent_io_state()
+                .0
+                .keys()
+                .all(|k| !k.starts_with("?unknown-")),
+            "must start with no other unknown marks"
+        );
+
+        // Counter-only taint with no ?unknown-* marks in io_paths:
+        hook_host.inner.note_refusal_taint();
+        assert!(
+            hook_host.session_files_tainted(),
+            "GameHookHost must forward session_files_tainted"
+        );
+
+        let foo = "/horizon/game/config/mod/foo.json";
+        let parent = "/horizon/game/config/mod";
+        let jar = NativeJar::default();
+
+        // 1. Files.readString(mod/foo.json) through GameHookHost
+        let before = hook_host.inner.unknown_host_call_count();
+        let res = jar.invoke_static_site_with_args(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+            &[Value::Host(HostRef::new(HostKind::Path, foo))],
+            &mut hook_host,
+        );
+        assert_ne!(res.ok(), Some(Value::Ref(Some("old".into()))));
+        assert!(hook_host.inner.unknown_host_call_count() > before);
+
+        // 2. Files.exists on declared file and parent directory
+        for target in [foo, parent] {
+            let before = hook_host.inner.unknown_host_call_count();
+            let empty_opts = Value::Host(HostRef::new(
+                HostKind::UnknownArray,
+                "[Ljava/nio/file/LinkOption;#empty",
+            ));
+            let res = jar.invoke_static_site_with_args(
+                "java/nio/file/Files",
+                "exists",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                &[
+                    Value::Host(HostRef::new(HostKind::Path, target)),
+                    empty_opts,
+                ],
+                &mut hook_host,
+            );
+            assert_ne!(res.ok(), Some(Value::Int(1)));
+            assert!(hook_host.inner.unknown_host_call_count() > before);
+        }
+
+        // 3. File.length(mod/foo.json)
+        let before = hook_host.inner.unknown_host_call_count();
+        let file = jar
+            .invoke_virtual_with_args(
+                "java/nio/file/Path",
+                "toFile",
+                "()Ljava/io/File;",
+                Value::Host(HostRef::new(HostKind::Path, foo)),
+                &[],
+                &mut hook_host,
+            )
+            .unwrap();
+        let len_res = jar.invoke_virtual_with_args(
+            "java/io/File",
+            "length",
+            "()J",
+            file,
+            &[],
+            &mut hook_host,
+        );
+        assert_ne!(len_res.ok(), Some(Value::Long(3)));
+        assert!(hook_host.inner.unknown_host_call_count() > before);
+
+        // 4. File.list() on parent dir mod
+        let before = hook_host.inner.unknown_host_call_count();
+        let dir_file = jar
+            .invoke_virtual_with_args(
+                "java/nio/file/Path",
+                "toFile",
+                "()Ljava/io/File;",
+                Value::Host(HostRef::new(HostKind::Path, parent)),
+                &[],
+                &mut hook_host,
+            )
+            .unwrap();
+        let _ = jar.invoke_virtual_with_args(
+            "java/io/File",
+            "list",
+            "()[Ljava/lang/String;",
+            dir_file,
+            &[],
+            &mut hook_host,
+        );
+        assert!(hook_host.inner.unknown_host_call_count() > before);
+
+        // 5. Files.delete(mod)
+        let before = hook_host.inner.unknown_host_call_count();
+        let del_res = jar.invoke_static_site_with_args(
+            "java/nio/file/Files",
+            "delete",
+            "(Ljava/nio/file/Path;)V",
+            &[Value::Host(HostRef::new(HostKind::Path, parent))],
+            &mut hook_host,
+        );
+        assert!(!matches!(
+            del_res,
+            Err(NativeError::UncaughtException { ref class, .. })
+                if class == "java/nio/file/DirectoryNotEmptyException"
+        ));
+        assert!(hook_host.inner.unknown_host_call_count() > before);
     }
 
     fn hook_value(uuid: u128, life: u32) -> Value {

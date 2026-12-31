@@ -51,7 +51,7 @@ final class CommonsFiles {
         if (paths == null || args[0].getClass() != File.class
                 || !StandardCharsets.UTF_8.equals(Charset.defaultCharset())
                 || !Boundary.pinnedCommonsIo(loader, "org.apache.commons.io.FileUtils")) {
-            return Boundary.countedWithOperands(owner, name, desc, result, args);
+            return Boundary.counted(owner, name, desc, result, Boundary.operandTier(owner, name, desc, args));
         }
         return read(((File) args[0]).toPath());
     }

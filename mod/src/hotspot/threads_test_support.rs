@@ -66,7 +66,7 @@ pub fn close_empty_session() -> Result<(usize, usize, usize, StdHost), String> {
     let ((unknown, refusals, outside), host) = bridge::close_with_host(|s| {
         (
             s.backend.host().unknown_host_call_count(),
-            s.refusals.len(),
+            s.refusals().len(),
             bridge::outside_context_refusals(),
         )
     })?;
@@ -93,8 +93,8 @@ pub fn late_events_for(session_id: u64) -> Vec<AttributedEvent> {
     bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
         l.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .late_events
-            .clone()
+            .late_events()
+            .to_vec()
     })
 }
 
@@ -102,7 +102,7 @@ pub fn off_thread_counts_for(session_id: u64) -> Vec<(Vec<String>, String, usize
     bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
         l.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .off_thread_counts
+            .off_thread_counts()
             .iter()
             .map(|((mods, key), &n)| (mods.clone(), key.clone(), n))
             .collect()
@@ -113,8 +113,8 @@ pub fn bridge_events_for(session_id: u64) -> Vec<AttributedEvent> {
     bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
         l.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .off_thread_bridge_refusals
-            .clone()
+            .off_thread_bridge_refusals()
+            .to_vec()
     })
 }
 
@@ -122,8 +122,8 @@ pub fn off_thread_refusals_for(session_id: u64) -> Vec<AttributedEvent> {
     bridge::ledger_for_session(session_id).map_or_else(Vec::new, |l| {
         l.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .off_thread_refusals
-            .clone()
+            .off_thread_refusals()
+            .to_vec()
     })
 }
 

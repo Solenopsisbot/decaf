@@ -2283,7 +2283,7 @@ impl StdHost {
                 return Some(self.unknown_host_call(r));
             }
             if self.build_key_unsettled(r, receiver, args, edits) {
-                self.record_counted_host_call_with_taint(r, crate::CountSessionTaint::TaintAll);
+                self.record_counted_host_call(r);
                 return Some(Err(NativeError::UnknownHostCall(r.clone())));
             }
             return self.entity_type_builder_call(r, receiver, args, numbers);
@@ -2407,7 +2407,7 @@ impl StdHost {
                 || row.whole_builder_tainted
                 || row.uncertain & facet::LOOT != 0
             {
-                self.record_counted_host_call_with_taint(r, crate::CountSessionTaint::TaintAll);
+                self.record_counted_host_call(r);
                 return Some(Err(NativeError::UnknownHostCall(r.clone())));
             }
             if !row.standalone {

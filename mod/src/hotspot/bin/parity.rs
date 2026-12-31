@@ -133,7 +133,7 @@ fn census(
     let outside = super::bridge::outside_context_refusals();
     // A re-entrant call refused by the bridge is counted too.
     let n = state.unknown_count()
-        + state.refusals.len()
+        + state.refusals().len()
         + outside
         + super::bridge::reentrant_refusals();
     let label = match state.report_refused() {
@@ -156,7 +156,7 @@ fn census(
     let registrations = verdict::registration_facts(state.backend.host());
     json!({
         "schema_version": 2, "phases": phases, "stage": stage,
-        "bridge_diagnostics": state.refusals.as_slice(), "outside_context_refusals": outside,
+        "bridge_diagnostics": state.refusals(), "outside_context_refusals": outside,
         "missing_phases": missing,
         "verdict": match label { "ran-hollow" => "hollow", "ran-partial" => "partial", other => other },
         "reason": reason,

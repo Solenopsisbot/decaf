@@ -138,33 +138,15 @@ siblings and descendants get no exception. While only text readers hold the file
 `Files.exists` and further text readers can use the same known session bytes,
 including after a global comparison failure ([sandbox.md](sandbox.md), rule 4).
 
-**Session-file taint rule (fail-closed):** with session files or session folders declared,
-**every counted or refused call taints declared session files and session folders unless
-the call is proven non-mutating** (`io_epoch::is_session_mutation_call`, backed by the
-positive list `io_epoch::PROVEN_NON_MUTATING` and used across the interpreter, HotSpot
-counts, stream verdicts, model counts, and `Refusal::record`; `LibraryPolicy.FamilyRow`
-likewise defaults `mutatesFiles = true`). When a counted file operation names concrete
-plain destinations (`Files.copy`, `Files.move`, `Files.delete`, `Files.createDirectories`,
-`Files.createTempFile` with empty attributes, `FileUtils.write`), taint is confined to the
-affected session files or folders; creating a parent directory cannot replace existing
-files inside it. Every other counted or refused call not on the positive list taints all
-declared session files and session folders.
-
-The positive list (`io_epoch::PROVEN_NON_MUTATING`, 33 entries) admits only JDK 25 methods
-proven unable to change any file's bytes, existence, name, length, or position-dependent
-later writes, and unable to run mod or library code that does (anything that runs a
-callback, loads a class, reflects, invokes a handle, starts a thread or process, or
-touches a stream, channel, logger, config library, serialiser, or native code is excluded):
-
-| Entry | Scope | Proof |
-|---|---|---|
-| `java/lang/Math` | primitive-only params | `final` JDK class; pure arithmetic or private PRNG update, no files or callbacks. |
-| `java/lang/StrictMath` | primitive-only params | `final` JDK class; pure IEEE-754 arithmetic, no files or callbacks. |
-| `java/lang/Boolean`, `Byte`, `Short`, `Character`, `Integer`, `Long`, `Float`, `Double` (8 entries) | primitive / `String` / self-box params (excludes `getBoolean`, `getInteger`, `getLong`, `CharSequence`, `Object`, `Lookup`) | `final` JDK value classes; pure parsing, formatting, comparison, or JDK-internal Unicode table lookup, no files or callbacks. |
-| `java/lang/String` | non-`<init>`, non-`getBytes`, non-`intern`, primitive / `char[]` / `String` params only | `final` JDK class; operates solely on immutable in-memory string data, no charset `ServiceLoader`, no files or callbacks. |
-| `ImmutableCollections$List12`, `ListN`, `Collections$EmptyList`, `SingletonList` (4 entries) | `size()I`, `isEmpty()Z`, `get(I)Ljava/lang/Object;` | `final`/package-private immutable JDK lists; reads fields/array without calling `equals`/`hashCode` or touching files. |
-| `ImmutableCollections$Set12`, `SetN`, `Map1`, `MapN`, `Collections$EmptySet`, `EmptyMap`, `SingletonSet`, `SingletonMap` (8 entries) | `size()I`, `isEmpty()Z` | `final`/package-private immutable JDK sets/maps; reads size without calling `equals`/`hashCode` or touching files. |
-| `java/nio/file/Files` (`readString(Path)`, `readAllBytes(Path)`, `readAllLines(Path)`, `exists(Path, LinkOption[])`, `notExists`, `isDirectory`, `isRegularFile`, `isSymbolicLink`, `isReadable`, `isExecutable` — 10 entries) | exact descriptors (fixed UTF-8 / `LinkOption[]`, no `Charset` or callbacks) | `final` JDK class and `final` `LinkOption` enum; read-only whole-file read or `stat`/`lstat`/`access` on a default/zip `Path` (non-default `Path` refused before counting). |
+**Session-file taint rule (fail-closed, zero exceptions):** with session files or session
+folders declared, **every counted call, refusal, bridge count, buffered Java loader count,
+or off-thread/outside/reentrant ledger event unconditionally latches session-file taint at
+the counter primitive** (`session_counter::CountedCalls` and `bridge::counted_record`).
+There is no positive allow-list and no confined-taint exception. Once the monotone latch is
+set, no production rollback (`restore_files` or `rewind_unknown_calls`) can clear it, and
+the single shared read-gate (`io_path_content_unknown`) treats every path — including every
+declared session file, declared session folder, and any parent directory containing one at
+any depth — as unknown across all read, stat, listing, delete, open, and snapshot routes.
 
 Session changes expire on exit and never update host files.
 

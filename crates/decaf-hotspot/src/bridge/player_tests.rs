@@ -1477,11 +1477,11 @@ fn ledger_contexts() -> (usize, usize, u64, bool) {
         let ledger = s.ledger.lock().unwrap();
         let mine = super::current_exec_context();
         assert_eq!(mine, super::ExecContextId::Thread(0));
-        assert!(ledger.context_refusals.contains_key(&mine));
+        assert!(ledger.context_refusals().contains_key(&mine));
         (
-            ledger.context_refusals.len(),
-            ledger.context_counted.len(),
-            ledger.context_counted.get(&mine).copied().unwrap_or(0),
+            ledger.context_refusals().len(),
+            ledger.context_counted().len(),
+            ledger.context_counted().get(&mine).copied().unwrap_or(0),
             ledger.closed,
         )
     })

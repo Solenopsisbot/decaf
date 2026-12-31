@@ -2,64 +2,13 @@
 //!
 //! Every counted call in `horizon-native-java` and `decaf-hotspot` increments the
 //! counted-call table only through [`CountedCalls::record_count_primitive`]. Whenever
-//! declared session config files or session folders exist for the launch, that primitive
-//! itself marks them unknown unless the caller presents an explicit proof value:
-//! - [`NoSessionTaint`], constructible only by [`NoSessionTaint::prove`] from a matched
-//!   [`crate::runtime::io_epoch::PROVEN_NON_MUTATING`] entry with the operand evidence it needs and a
-//!   non-shadowed JDK owner; or
-//! - [`ConfinedSessionTaint`], constructible only after path-confined taint has already been
-//!   applied to the affected concrete paths.
+//! declared session config files or session folders exist for the launch, every count,
+//! refusal, or buffered loader count unconditionally latches `session_tainted_all = true`
+//! with no proof token and no confined-taint exception. Once latched, no production code
+//! can clear the latch (both `restore_files` and `rewind_unknown_calls` preserve it).
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
-
-use crate::runtime::{MethodRef, OperandTier};
-
-/// Proof that a counted call cannot mutate any declared session config file or session folder.
-///
-/// The private unit field prevents construction outside this module. The only public
-/// constructor is [`NoSessionTaint::prove`], which requires a matched entry on
-/// [`crate::runtime::io_epoch::PROVEN_NON_MUTATING`], operand evidence satisfying its tier bound, and
-/// confirmation that the owner is a genuine JDK class (not shadowed by a jar or linked class).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NoSessionTaint {
-    _private: (),
-}
-
-impl NoSessionTaint {
-    /// Attempt to construct a non-tainting proof for `r` with operand evidence `tier` and
-    /// `jdk_owner` (`true` only when `r.owner` is not defined or linked by a mod jar).
-    pub fn prove(r: &MethodRef, tier: OperandTier, jdk_owner: bool) -> Option<Self> {
-        (jdk_owner && crate::runtime::io_epoch::is_proven_non_mutating_call(r, tier))
-            .then_some(Self { _private: () })
-    }
-}
-
-/// Token proving that path-confined session-file taint for a concrete-target file operation
-/// has already been applied immediately before recording the count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfinedSessionTaint {
-    _private: (),
-}
-
-impl ConfinedSessionTaint {
-    /// Construct after applying non-empty path-confined taint in `io_epoch` or `hotspot_api`.
-    pub(crate) fn new_confined_after_taint() -> Self {
-        Self { _private: () }
-    }
-}
-
-/// How one recorded count affects declared session config files and session folders.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CountSessionTaint {
-    /// Fail-closed default: taint every declared session config file and session folder.
-    TaintAll,
-    /// Proven unable to mutate files by a matched `PROVEN_NON_MUTATING` entry and its operand
-    /// evidence.
-    ProvenNonMutating(NoSessionTaint),
-    /// Confined taint for concrete affected paths was already applied immediately prior.
-    Confined(ConfinedSessionTaint),
-}
 
 /// The two launch-time session opt-in diagnostic markers recorded before any mod code runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,13 +17,16 @@ pub(crate) enum SessionDeclaration {
     Folders,
 }
 
-/// Counted unknown host calls, kept with their running total (`total`) and the session-file
-/// taint latch (`session_tainted_all`).
+/// Counted unknown host calls, kept with their running total (`total`) and the monotone
+/// session-file taint latch (`session_tainted_all`).
 ///
 /// Every increment in both `horizon-native-java` and `decaf-hotspot` passes through the single
 /// private primitive [`Self::record_count_primitive`], so no route can record a count without
-/// applying session-file taint unless it holds a real proof value.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// latching session-file taint whenever session files or folders are declared.
+///
+/// Deliberately does NOT implement `Default`, so `std::mem::take(&mut host.unknown_host_calls)`
+/// is a compile error.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CountedCalls {
     calls: BTreeMap<String, usize>,
     total: usize,
@@ -82,34 +34,40 @@ pub struct CountedCalls {
     trace: Option<CountedTrace>,
     /// True once `seed_fabric_files` or `declare_session_folders` declared session paths.
     session_files_declared: bool,
-    /// Latched true by [`Self::record_count_primitive`] (and refusal/buffered-load hooks)
-    /// whenever a count or refusal occurs without a [`NoSessionTaint`] or
-    /// [`ConfinedSessionTaint`] proof while session files are declared.
+    /// Monotone latch set by [`Self::record_count_primitive`] and
+    /// [`Self::note_refusal_or_buffered_load`] whenever any count, refusal, or buffered loader
+    /// count occurs while session files or folders are declared. Never cleared in production.
     session_tainted_all: bool,
 }
 
 impl CountedCalls {
+    /// Construct an empty counter table (crate-private; no `Default` impl).
+    pub(crate) fn new() -> Self {
+        Self {
+            calls: BTreeMap::new(),
+            total: 0,
+            trace: None,
+            session_files_declared: false,
+            session_tainted_all: false,
+        }
+    }
+
     /// The single private counter primitive.
-    fn record_count_primitive(&mut self, key: String, taint: CountSessionTaint) {
+    fn record_count_primitive(&mut self, key: String, taint_session: bool) {
         if let Some(trace) = &mut self.trace {
             trace.note(&key);
         }
         *self.calls.entry(key).or_default() += 1;
         self.total += 1;
         debug_assert_eq!(self.total, self.calls.values().sum::<usize>());
-        if self.session_files_declared && matches!(taint, CountSessionTaint::TaintAll) {
+        if self.session_files_declared && taint_session {
             self.session_tainted_all = true;
         }
     }
 
-    /// Record a counted call that taints all declared session files (the fail-closed default).
+    /// Record a counted call. Always latches session-file taint when session files are declared.
     pub(crate) fn record_tainting(&mut self, key: impl Into<String>) {
-        self.record_count_primitive(key.into(), CountSessionTaint::TaintAll);
-    }
-
-    /// Record a counted call with an explicit [`CountSessionTaint`] decision.
-    pub(crate) fn record_with_taint(&mut self, key: impl Into<String>, taint: CountSessionTaint) {
-        self.record_count_primitive(key.into(), taint);
+        self.record_count_primitive(key.into(), true);
     }
 
     /// Record one of the two launch-time opt-in declaration markers before any mod code runs.
@@ -125,29 +83,37 @@ impl CountedCalls {
             }
         };
         // Launch-time declaration before any mod code executes.
-        self.record_count_primitive(
-            key.to_owned(),
-            CountSessionTaint::ProvenNonMutating(NoSessionTaint { _private: () }),
-        );
+        self.record_count_primitive(key.to_owned(), false);
     }
 
-    /// Apply session-file taint for a refusal or a Java-side buffered loader count.
-    /// Only an explicit [`NoSessionTaint`] proof avoids tainting when session files exist.
-    pub(crate) fn note_refusal_or_buffered_load(&mut self, proof: Option<NoSessionTaint>) {
-        if self.session_files_declared && proof.is_none() {
+    /// Apply session-file taint for a refusal, bridge count, or Java-side buffered loader count.
+    pub(crate) fn note_refusal_or_buffered_load(&mut self) {
+        if self.session_files_declared {
             self.session_tainted_all = true;
         }
     }
 
-    /// Whether an unconfined count, refusal, or buffered loader count has tainted all declared
+    /// Whether any count, refusal, or buffered loader count has tainted all declared
     /// session config files and session folders.
     pub(crate) fn session_tainted_all(&self) -> bool {
         self.session_tainted_all
     }
 
-    /// Restore the session taint latch from a `FilesSnapshot` (plugin rollback) or test reset.
-    pub(crate) fn restore_session_taint(&mut self, tainted: bool) {
+    /// Rewind the counted-call map for a discarded pure client font probe
+    /// (`StdHost::rewind_unknown_calls`), while strictly preserving `session_files_declared`
+    /// and `session_tainted_all` so no rollback can ever move the latch from set to clear.
+    pub(crate) fn rewind_preserving_session_taint(&mut self, mark: Self) {
+        let declared = self.session_files_declared || mark.session_files_declared;
+        let tainted = self.session_tainted_all || mark.session_tainted_all;
+        *self = mark;
+        self.session_files_declared = declared;
         self.session_tainted_all = tainted;
+    }
+
+    /// Test-only reset for `StdHost::reset_file_marks_for_test` / `HostContext::reset_file_marks_for_test`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn clear_session_taint_for_test(&mut self) {
+        self.session_tainted_all = false;
     }
 
     /// Start collecting counted member names ([`crate::runtime::StdHost::start_counted_trace`]).
@@ -244,9 +210,9 @@ mod tests {
         }
     }
 
-    /// Source-level guard: no code outside `session_counter.rs` may touch the raw counter
-    /// fields, call `record_count_primitive`, construct `NoSessionTaint` / `ConfinedSessionTaint`
-    /// literals, or bypass the counter primitive via the old `.unknown_host_calls.count(` call.
+    /// Source-level guard (secondary to Rust module privacy): no code outside `session_counter.rs`
+    /// may touch raw counter fields, call `record_count_primitive`, overwrite `unknown_host_calls`,
+    /// or reintroduce removed proof/confined-taint mechanisms.
     #[test]
     fn no_code_outside_session_counter_touches_raw_counters_directly() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -260,12 +226,19 @@ mod tests {
             "unknown_host_calls.calls",
             "unknown_host_calls.total =",
             "unknown_host_calls.total +=",
+            ".unknown_host_calls =",
             "session_tainted_all =",
             "session_files_declared =",
-            "NoSessionTaint {",
-            "ConfinedSessionTaint {",
+            "restore_session_taint",
+            "NoSessionTaint",
+            "ConfinedSessionTaint",
+            "CountSessionTaint",
+            "PROVEN_NON_MUTATING",
+            "new_confined_after_taint",
+            "taint_confined_paths",
+            "taint_confined_file_paths",
+            "io_taint_confined_paths",
         ];
-        let confined_allowed = ["session_counter.rs", "io_epoch.rs", "hotspot_api.rs"];
 
         let mut violations = Vec::new();
         for path in files {
@@ -285,15 +258,6 @@ mod tests {
                         ));
                     }
                 }
-                if code.contains("new_confined_after_taint")
-                    && !confined_allowed.contains(&file_name)
-                {
-                    violations.push(format!(
-                        "{}:{}: unexpected `new_confined_after_taint`",
-                        path.display(),
-                        idx + 1
-                    ));
-                }
             }
         }
         assert!(
@@ -304,8 +268,8 @@ mod tests {
     }
 
     #[test]
-    fn record_tainting_latches_session_taint_when_declared() {
-        let mut counter = CountedCalls::default();
+    fn record_tainting_latches_monotone_session_taint_when_declared() {
+        let mut counter = CountedCalls::new();
         counter.record_tainting("demo/Pre#before()V");
         assert!(
             !counter.session_tainted_all(),
@@ -316,49 +280,31 @@ mod tests {
             !counter.session_tainted_all(),
             "launch declaration must not taint the newly declared files"
         );
+        let clean_mark = counter.clone();
         counter.record_tainting("demo/Mod#count()V");
         assert!(
             counter.session_tainted_all(),
-            "any unproved count must latch session taint"
+            "any count must latch session taint"
+        );
+        // Rollback via rewind_preserving_session_taint must NEVER move the latch from set to clear.
+        counter.rewind_preserving_session_taint(clean_mark);
+        assert!(
+            counter.session_tainted_all(),
+            "rewind must preserve a latched session taint"
         );
     }
 
     #[test]
-    fn no_session_taint_proof_requires_jdk_owner_and_operand_evidence() {
-        let exists = MethodRef {
-            owner: "java/nio/file/Files".into(),
-            name: "exists".into(),
-            descriptor: "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z".into(),
-        };
-        assert!(NoSessionTaint::prove(&exists, OperandTier::JdkData, true).is_some());
-        assert!(NoSessionTaint::prove(&exists, OperandTier::Pure, true).is_some());
+    fn refusal_or_buffered_load_latches_session_taint_when_declared() {
+        let mut counter = CountedCalls::new();
+        counter.note_refusal_or_buffered_load();
         assert!(
-            NoSessionTaint::prove(&exists, OperandTier::Other, true).is_none(),
-            "missing or mod Path evidence must refuse proof"
+            !counter.session_tainted_all(),
+            "no session files declared yet"
         );
-        assert!(
-            NoSessionTaint::prove(&exists, OperandTier::JdkData, false).is_none(),
-            "jar-shadowed JDK class must refuse proof"
-        );
-        for bad in [
-            ("java/lang/String", "notify", "()V"),
-            ("java/lang/Integer", "wait", "(J)V"),
-            (
-                "java/lang/String",
-                "lookupCharset",
-                "(Ljava/lang/String;)Ljava/nio/charset/Charset;",
-            ),
-            ("java/lang/System", "gc", "()V"),
-        ] {
-            let r = MethodRef {
-                owner: bad.0.into(),
-                name: bad.1.into(),
-                descriptor: bad.2.into(),
-            };
-            assert!(
-                NoSessionTaint::prove(&r, OperandTier::Pure, true).is_none(),
-                "must not prove {bad:?}"
-            );
-        }
+        counter.record_session_declaration(SessionDeclaration::Folders);
+        assert!(!counter.session_tainted_all());
+        counter.note_refusal_or_buffered_load();
+        assert!(counter.session_tainted_all());
     }
 }

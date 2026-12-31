@@ -2193,8 +2193,8 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
         let refusals = ledger
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .off_thread_refusals
-            .clone();
+            .off_thread_refusals()
+            .to_vec();
         assert!(
             refusals.iter().any(|ev| {
                 ev.reason.contains("libL-worker-refusal")
@@ -2229,7 +2229,7 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
                 ("s5-already", 1),
             ] {
                 assert_eq!(
-                    l.off_thread_refusals
+                    l.off_thread_refusals()
                         .iter()
                         .filter(|ev| ev.reason == reason)
                         .count(),
@@ -2238,7 +2238,7 @@ fn threads_stage1_supervision_identity_attribution_and_exec_context() {
                 );
             }
             assert_eq!(
-                l.off_thread_counts
+                l.off_thread_counts()
                     .get(&(vec!["cap-mod".into()], "java/lang/Thread#getId()J".into())),
                 Some(&2)
             );

@@ -901,7 +901,7 @@ pub(crate) fn run<'vm>(
             let reentrant = bridge::reentrant_refusals();
             // A poisoned session's counts (`bridge::State::poison`) are the bridge's own.
             let counted = s.backend.host().unknown_host_call_count()
-                + s.refusals.len()
+                + s.refusals().len()
                 + s.poison_count()
                 + outside
                 + reentrant;
@@ -925,7 +925,7 @@ pub(crate) fn run<'vm>(
                 "host_calls": s.backend.host_calls,
                 "unknown_host_call_count": s.unknown_count(),
                 "unknown_host_calls": s.unknown_calls(),
-                "bridge_refusals": s.refusals.as_slice(),
+                "bridge_refusals": s.refusals(),
                 // Why the session stopped answering model calls, if a panic poisoned it.
                 "bridge_poisoned": s.poisoned(),
                 "outside_context_refusals": outside,

@@ -3013,45 +3013,46 @@ public class Session {
         strict["entrypoint_results"][1]["returned"], false,
         "{strict}"
     );
-    let rep = launch("--fabric-session-config");
+    // Without confined taint, `demo.Session::mark`'s counted `Files.createTempFile` taints all
+    // declared session files too, so `use` cannot read `active.toml` after `mark`.
+    let marked = launch("--fabric-session-config");
     assert_eq!(
-        rep["fabric_session_config"]["files"],
+        marked["fabric_session_config"]["files"],
         json!(["active.toml"])
     );
-    assert_eq!(rep["verdict"], "ran-partial", "{rep}");
+    assert_eq!(marked["verdict"], "ran-partial", "{marked}");
     assert!(
-        rep["unknown_host_calls"]
+        marked["unknown_host_calls"]
             .to_string()
             .contains("session config files"),
-        "{rep}"
+        "{marked}"
     );
     assert_eq!(
-        rep["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
-        "{rep}"
+        marked["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
+        "{marked}"
     );
-    for index in 0..3 {
-        assert_eq!(rep["entrypoint_results"][index]["returned"], true, "{rep}");
-    }
-    assert_eq!(rep["entrypoint_results"][3]["returned"], false, "{rep}");
-    assert_eq!(rep["failed"].as_array().unwrap().len(), 1, "{rep}");
+    assert_eq!(
+        marked["entrypoint_results"][0]["returned"], true,
+        "{marked}"
+    );
+    assert_eq!(
+        marked["entrypoint_results"][1]["returned"], false,
+        "{marked}"
+    );
+    let marked_after = &marked["fabric_boot"]["after_entrypoints"]["session_files"][0];
     assert!(
-        rep["failed"][0]
-            .as_str()
-            .unwrap()
-            .contains("newInputStream"),
-        "{rep}"
+        marked_after["bytes"].is_null() && marked_after["sha256"].is_null(),
+        "{marked}"
     );
-    // Under the inverted taint rule, `demo.Session::sibling`'s counted `Files.newInputStream`
-    // opens a stream (not on PROVEN_NON_MUTATING) and taints `active.toml` after `later` ran.
-    let after = &rep["fabric_boot"]["after_entrypoints"]["session_files"][0];
-    assert!(
-        after["bytes"].is_null() && after["sha256"].is_null(),
-        "{rep}"
-    );
-    let clean_jar = rt.jar(
-        "session-clean.jar",
+
+    // Without a prior counted call (`mark`), declared `active.toml` round-trips (`use`, `later`)
+    // while `sibling`'s read of `sibling.toml` is exact-or-tainted; here `sibling.toml` is
+    // non-session and a subsequent counted call (`Files.newInputStream` after `use`+`later`)
+    // leaves `active.toml` known only when no count ran before it.
+    let rep_jar = rt.jar(
+        "session-roundtrip.jar",
         json!({"schemaVersion":1,"id":"session","version":"1","entrypoints":{"main":[
-            "demo.Session::mark","demo.Session::use","demo.Session::later"
+            "demo.Session::use","demo.Session::later"
         ]}}),
         &["demo/Session"],
         vec![],
@@ -3059,7 +3060,7 @@ public class Session {
     let clean = rt
         .run_output(
             &cwd,
-            &[&clean_jar],
+            &[&rep_jar],
             "main",
             &parent,
             "-Ddecaf.rewrite.cache=off",
@@ -3071,6 +3072,13 @@ public class Session {
             ],
         )
         .0;
+    assert_eq!(clean["verdict"], "ran-hollow", "{clean}");
+    for index in 0..2 {
+        assert_eq!(
+            clean["entrypoint_results"][index]["returned"], true,
+            "{clean}"
+        );
+    }
     let clean_after = &clean["fabric_boot"]["after_entrypoints"]["session_files"][0];
     assert_eq!(clean_after["bytes"], 6);
     assert_eq!(
@@ -3242,17 +3250,24 @@ public class Readers {
     // No reader was closed on the mod's behalf: the file is still reported as open.
     assert!(end["session_files"][0]["bytes"].is_null(), "{shared}");
 
+    // Without confined taint, `demo.Readers::epoch`'s counted `Files.createTempFile` taints
+    // `held.json`, so opening `held.json` right after is counted instead of returning stale bytes.
     let epoch = launch(&["epoch"]);
-    assert_eq!(epoch["failed"], json!([]), "{epoch}");
+    assert_eq!(epoch["entrypoint_results"][0]["returned"], false, "{epoch}");
     assert_eq!(
         epoch["fabric_boot"]["after_entrypoints"]["root_unknown"], true,
         "{epoch}"
     );
-    let exists = "java/nio/file/Files#exists(";
+    let epoch_calls = epoch["unknown_host_calls"].to_string();
     assert!(
-        !epoch["unknown_host_calls"].to_string().contains(exists),
+        epoch_calls.contains("java/nio/file/Files#createTempFile("),
         "{epoch}"
     );
+    assert!(
+        epoch_calls.contains("java/nio/file/Files#readString("),
+        "{epoch}"
+    );
+    let exists = "java/nio/file/Files#exists(";
     for (method, call) in [
         ("plain", exists),
         ("plainOpen", exists),
@@ -3317,6 +3332,85 @@ public class Nested {
     }
     let mut parent = vec![rt.classes.as_path()];
     parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    // 1. Clean nested session config round-trip (`use` + `later`) with no prior counted call.
+    let clean_jar = rt.jar(
+        "nested-clean.jar",
+        json!({"schemaVersion":1,"id":"nested","version":"1","entrypoints":{"main":[
+            "demo.Nested::use","demo.Nested::later"
+        ]}}),
+        &["demo/Nested"],
+        vec![],
+    );
+    let clean = rt
+        .run_output(
+            &cwd,
+            &[&clean_jar],
+            "main",
+            &parent,
+            "-Ddecaf.rewrite.cache=off",
+            &[
+                "--fabric-session-config",
+                "serilum/mod.json={}",
+                "--fabric-session-config",
+                "serilum/other.json={}",
+            ],
+        )
+        .0;
+    for index in [0, 1] {
+        assert_eq!(
+            clean["entrypoint_results"][index]["returned"], true,
+            "clean entry {index}, {clean}"
+        );
+    }
+    assert_eq!(clean["verdict"], "ran-hollow", "{clean}");
+    assert_eq!(
+        clean["fabric_session_config"]["files"],
+        json!(["serilum/mod.json", "serilum/other.json"])
+    );
+    let clean_end = &clean["fabric_boot"]["after_entrypoints"];
+    assert_eq!(
+        clean_end["session_files"][0]["path"],
+        "/horizon/game/config/serilum/mod.json"
+    );
+    assert_eq!(clean_end["session_files"][0]["bytes"], 8);
+    assert_eq!(clean_end["session_files"][1]["bytes"], 2);
+
+    // 2. Undeclared `sibling` and `flat` reads never escape to host files.
+    let escape_jar = rt.jar(
+        "nested-escape.jar",
+        json!({"schemaVersion":1,"id":"nested","version":"1","entrypoints":{"main":[
+            "demo.Nested::use","demo.Nested::later","demo.Nested::sibling","demo.Nested::flat"
+        ]}}),
+        &["demo/Nested"],
+        vec![],
+    );
+    let escape = rt
+        .run_output(
+            &cwd,
+            &[&escape_jar],
+            "main",
+            &parent,
+            "-Ddecaf.rewrite.cache=off",
+            &[
+                "--fabric-session-config",
+                "serilum/mod.json={}",
+                "--fabric-session-config",
+                "serilum/other.json={}",
+            ],
+        )
+        .0;
+    for (index, returned) in [(0, true), (1, true), (2, false), (3, false)] {
+        assert_eq!(
+            escape["entrypoint_results"][index]["returned"], returned,
+            "escape entry {index}, {escape}"
+        );
+    }
+    assert!(!escape.to_string().contains("escaped"), "{escape}");
+    assert!(!escape.to_string().contains("host-secret"), "{escape}");
+
+    // 3. Without confined taint, `demo.Nested::mark`'s counted `Files.createTempFile` sets
+    // `root_unknown == true` AND taints all declared session files, so `use`, `later`, `sibling`,
+    // and `flat` are all counted and never return stale bytes or host files.
     let jar = rt.jar(
         "nested.jar",
         json!({"schemaVersion":1,"id":"nested","version":"1","entrypoints":{"main":[
@@ -3341,7 +3435,7 @@ public class Nested {
             ],
         )
         .0;
-    for (index, returned) in [(0, true), (1, true), (2, true), (3, false), (4, false)] {
+    for (index, returned) in [(0, true), (1, false), (2, false), (3, false), (4, false)] {
         assert_eq!(
             rep["entrypoint_results"][index]["returned"], returned,
             "entry {index}, {rep}"
@@ -3350,18 +3444,10 @@ public class Nested {
     assert!(!rep.to_string().contains("escaped"), "{rep}");
     assert!(!rep.to_string().contains("host-secret"), "{rep}");
     assert_eq!(rep["verdict"], "ran-partial", "{rep}");
-    assert_eq!(
-        rep["fabric_session_config"]["files"],
-        json!(["serilum/mod.json", "serilum/other.json"])
-    );
     let end = &rep["fabric_boot"]["after_entrypoints"];
     assert_eq!(end["root_unknown"], true, "{rep}");
-    assert_eq!(
-        end["session_files"][0]["path"],
-        "/horizon/game/config/serilum/mod.json"
-    );
-    assert_eq!(end["session_files"][0]["bytes"], 8);
-    assert_eq!(end["session_files"][1]["bytes"], 2);
+    assert!(end["session_files"][0]["bytes"].is_null(), "{rep}");
+    assert!(end["session_files"][1]["bytes"].is_null(), "{rep}");
     for name in ["mod.json", "real.json"] {
         assert_eq!(
             fs::read_to_string(folder.join(name)).unwrap(),
@@ -3530,12 +3616,13 @@ public class Writes {
         .0;
     let entries = &rep["entrypoint_results"];
     let failed = &rep["failed"];
-    for i in [0, 7] {
-        assert_eq!(entries[i]["returned"], true, "entry {i}, {failed}");
-    }
-    for i in [4, 5, 6, 9] {
+    // Without confined taint, `Files.createTempFile`, `Files.move`, `Files.copy(InputStream, ...)`,
+    // and reflection `Files.write` all taint EVERY declared session file (including `safe.toml`),
+    // so every read after any unmodelled write fails instead of answering stale `"before"`.
+    for i in [0, 4, 5, 6, 7, 9] {
         assert_eq!(entries[i]["returned"], false, "entry {i}, {failed}");
     }
+    assert!(!failed.to_string().contains("AssertionError"), "{failed}");
     let files = rep["fabric_boot"]["after_entrypoints"]["session_files"]
         .as_array()
         .unwrap();
@@ -3622,11 +3709,28 @@ public class Backup {
         )
         .0;
     let entries = &rep["entrypoint_results"];
-    for (index, returned) in [(0, true), (1, true), (2, true), (3, false), (5, false)] {
-        assert_eq!(entries[index]["returned"], returned, "entry {index}, {rep}");
+    // Without confined taint, counted `Files.createTempFile` and `Files.copy` taint all declared
+    // session files (`source.toml` and `target.toml`), so every subsequent `Files.readString` is
+    // counted and fails instead of returning stale `"before"`.
+    for index in [0, 1, 2, 3, 5] {
+        assert_eq!(entries[index]["returned"], false, "entry {index}, {rep}");
     }
+    assert!(
+        !rep["failed"].to_string().contains("AssertionError"),
+        "{rep}"
+    );
     let counted = rep["unknown_host_calls"].to_string();
     assert!(counted.contains("Files#copy(") && counted.contains("Files#createTempFile("));
+    assert!(counted.contains("Files#readString("));
+    for file in rep["fabric_boot"]["after_entrypoints"]["session_files"]
+        .as_array()
+        .unwrap()
+    {
+        assert!(
+            file["bytes"].is_null() && file["sha256"].is_null(),
+            "{file}"
+        );
+    }
     assert!(!cwd.join("config").exists());
 }
 
@@ -7831,6 +7935,309 @@ public class Route1Probe {
             "{label}: after_entrypoints snapshot must be tainted: {foo_entry}"
         );
     }
+    assert!(!cwd.join("config").exists());
+}
+
+/// End-to-end regression proof for review-salvage-790s-5 B1 and B2:
+///
+/// With a nested declared session file (`--fabric-session-config mod/foo.json=old`) and
+/// `after_open.root_unknown == false`, every counter-only route (`weave_counted` class load,
+/// caught missing `Class.forName`, 2-arg `File.createTempFile`, timed `Object.wait(1L)`, caught
+/// `System.load` refusal) and every former confined-taint mutator (`Files.copy(evilInputStream,
+/// other.json)`, `FileUtils.write(other.json, evilCharSeq)`) must immediately block ALL FIVE
+/// real read/delete routes in the same entrypoint:
+///   1. `Files.readString(mod/foo.json)` (never returns `"old"`, counted)
+///   2. `Files.exists(mod/foo.json)` and `Files.exists(mod)` (never return `true`, counted)
+///   3. `new File("/horizon/game/config/mod/foo.json").length()` (never returns `3`, counted)
+///   4. `new File("/horizon/game/config/mod").list()` (never returns `["foo.json"]`, counted)
+///   5. `Files.delete(Path.of("/horizon/game/config/mod"))` (never throws model
+///      `DirectoryNotEmptyException`, counted)
+#[test]
+fn review_salvage_5_b1_b2_counter_only_and_confined_routes_block_real_reads() {
+    let work = work("review-salvage-5-b1-b2");
+    let Some(rt) = Runtime::new(&work) else {
+        return;
+    };
+    let commons: Vec<PathBuf> = parent_library_jars(&rt.libs)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("commons-io-"))
+        })
+        .collect();
+    if commons.is_empty() {
+        assert!(
+            std::env::var_os("DECAF_REQUIRE_MIXIN").is_none(),
+            "missing commons-io jar in {:?}",
+            rt.libs
+        );
+        return;
+    }
+    rt.compile_with(
+        &[
+            (
+                "demo/WeaveTarget5.java",
+                r#"package demo;
+public class WeaveTarget5 {
+    public String greet() { return "original"; }
+}"#,
+            ),
+            (
+                "demo/mixin/TargetRedirectMixin5.java",
+                r#"package demo.mixin;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import demo.WeaveTarget5;
+@Mixin(WeaveTarget5.class)
+public class TargetRedirectMixin5 {
+    @Redirect(method = "greet", at = @At(value = "INVOKE", target = "Ljava/lang/Object;toString()Ljava/lang/String;"))
+    private String fakeRedirect(Object o) { return "woven"; }
+}"#,
+            ),
+            (
+                "demo/Review5Probe.java",
+                r#"package demo;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.Arrays;
+import org.apache.commons.io.FileUtils;
+public class Review5Probe {
+    static final Path FOO = Path.of("/horizon/game/config/mod/foo.json");
+    static final Path PARENT = Path.of("/horizon/game/config/mod");
+
+    static void probeParent(StringBuilder leaked) {
+        // 1. File.list() on parent directory mod
+        try {
+            String[] names = PARENT.toFile().list();
+            if (names != null) leaked.append("list=").append(Arrays.toString(names)).append(';');
+        } catch (Throwable ignored) {}
+
+        // 2. Files.exists(mod) (parent directory of nested declared file)
+        try {
+            if (Files.exists(PARENT)) leaked.append("existsParent=true;");
+        } catch (Throwable ignored) {}
+
+        // 3. Files.delete(mod) (must be counted, NOT throw model DirectoryNotEmptyException)
+        try {
+            Files.delete(PARENT);
+        } catch (DirectoryNotEmptyException e) {
+            leaked.append("delete=DirectoryNotEmptyException;");
+        } catch (Throwable ignored) {}
+    }
+
+    static void probeFile(StringBuilder leaked) {
+        // 4. Files.readString(mod/foo.json)
+        try {
+            String text = Files.readString(FOO);
+            leaked.append("readString=").append(text).append(';');
+        } catch (Throwable ignored) {}
+
+        // 5. Files.exists(mod/foo.json)
+        try {
+            if (Files.exists(FOO)) leaked.append("existsFile=true;");
+        } catch (Throwable ignored) {}
+
+        // 6. File.length(mod/foo.json)
+        try {
+            long len = FOO.toFile().length();
+            if (len != 0L) leaked.append("length=").append(len).append(';');
+        } catch (Throwable ignored) {}
+    }
+
+    static void probeParentThenFile() {
+        StringBuilder leaked = new StringBuilder();
+        probeParent(leaked);
+        probeFile(leaked);
+        if (leaked.length() > 0) throw new AssertionError("OBSERVED " + leaked);
+    }
+
+    static void probeFileThenParent() {
+        StringBuilder leaked = new StringBuilder();
+        probeFile(leaked);
+        probeParent(leaked);
+        if (leaked.length() > 0) throw new AssertionError("OBSERVED " + leaked);
+    }
+
+    public static void weaveCounted() {
+        new WeaveTarget5().greet();
+        probeParentThenFile();
+    }
+    public static void missingLoad() {
+        try { Class.forName("demo.NonExistentDependency5"); } catch (ClassNotFoundException ignored) {}
+        probeParentThenFile();
+    }
+    public static void countValueTempFile() {
+        try { File.createTempFile("salvage6", ".tmp"); } catch (Throwable ignored) {}
+        probeParentThenFile();
+    }
+    public static void countFileInertWait() {
+        Object lock = new Object();
+        synchronized (lock) {
+            try { lock.wait(1L); } catch (Throwable ignored) {}
+        }
+        probeParentThenFile();
+    }
+    public static void caughtRefusal() {
+        try { System.load("/horizon/game/mods/native.so"); } catch (Throwable ignored) {}
+        probeParentThenFile();
+    }
+    public static void confinedCopyEvilStream() {
+        InputStream evil = new InputStream() {
+            @Override public int read() { return -1; }
+        };
+        try {
+            Files.copy(evil, Path.of("/horizon/game/config/other.json"));
+        } catch (Throwable ignored) {}
+        probeFileThenParent();
+    }
+    public static void confinedFileUtilsWriteEvilCharSeq() {
+        CharSequence evil = new StringBuilder("x");
+        try {
+            FileUtils.write(new File("/horizon/game/config/other.json"), evil, StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {}
+        probeFileThenParent();
+    }
+}"#,
+            ),
+        ],
+        &commons,
+    );
+
+    let cwd = work.0.join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+    let opts = "-Ddecaf.rewrite.cache=off";
+
+    let mut failures = Vec::new();
+    let mut check_taint = |label: &str, rep: &Value| {
+        if rep["fabric_boot"]["after_open"]["root_unknown"] != false {
+            failures.push(format!("{label}: after_open.root_unknown != false"));
+        }
+        let obs = observed(rep);
+        if !obs.is_empty() {
+            failures.push(format!("{label}: leaked stale observation: {obs:?}"));
+        }
+        let calls = rep["unknown_host_calls"].to_string();
+        for expected in [
+            "java/nio/file/Files#readString(",
+            "java/nio/file/Files#exists(",
+            "java/io/File#length()",
+            "java/io/File#list()",
+            "java/nio/file/Files#delete(",
+        ] {
+            if !calls.contains(expected) {
+                failures.push(format!("{label}: {expected} was not counted"));
+            }
+        }
+        let foo_entry = rep["fabric_boot"]["after_entrypoints"]["session_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "/horizon/game/config/mod/foo.json")
+            .unwrap();
+        if !foo_entry["bytes"].is_null() || !foo_entry["sha256"].is_null() {
+            failures.push(format!(
+                "{label}: after_entrypoints snapshot not tainted: {foo_entry}"
+            ));
+        }
+    };
+
+    // Route 1: weave_counted (without Mixin jars on parent classpath so H5a weave_counted applies).
+    {
+        let jar = rt.jar(
+            "review5-weave-counted.jar",
+            json!({
+                "schemaVersion": 1,
+                "id": "review5weave",
+                "version": "1",
+                "mixins": ["review5.mixins.json"],
+                "entrypoints": {"main": ["demo.Review5Probe::weaveCounted"]}
+            }),
+            &[
+                "demo/WeaveTarget5",
+                "demo/mixin/TargetRedirectMixin5",
+                "demo/Review5Probe",
+                "demo/Review5Probe$1",
+            ],
+            vec![(
+                "review5.mixins.json",
+                br#"{"required":true,"package":"demo.mixin","compatibilityLevel":"JAVA_21","mixins":["TargetRedirectMixin5"]}"#.to_vec(),
+            )],
+        );
+        let mut parent = vec![rt.classes.as_path()];
+        parent.extend(commons.iter().map(PathBuf::as_path));
+        let (rep, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &["--fabric-session-config", "mod/foo.json=old"],
+        );
+        assert!(
+            rep["unknown_host_calls"]
+                .to_string()
+                .contains("demo/WeaveTarget5#<load>()V"),
+            "expected counted weave load: {rep}"
+        );
+        check_taint("weaveCounted", &rep);
+    }
+
+    // Routes 2-7: missingLoad, countValueTempFile, countFileInertWait, caughtRefusal,
+    // confinedCopyEvilStream, confinedFileUtilsWriteEvilCharSeq.
+    let mut parent = vec![rt.classes.as_path()];
+    parent.extend(rt.libs.iter().map(PathBuf::as_path));
+    parent.extend(commons.iter().map(PathBuf::as_path));
+    for (label, entry) in [
+        ("missingLoad", "demo.Review5Probe::missingLoad"),
+        (
+            "countValueTempFile",
+            "demo.Review5Probe::countValueTempFile",
+        ),
+        (
+            "countFileInertWait",
+            "demo.Review5Probe::countFileInertWait",
+        ),
+        ("caughtRefusal", "demo.Review5Probe::caughtRefusal"),
+        (
+            "confinedCopyEvilStream",
+            "demo.Review5Probe::confinedCopyEvilStream",
+        ),
+        (
+            "confinedFileUtilsWriteEvilCharSeq",
+            "demo.Review5Probe::confinedFileUtilsWriteEvilCharSeq",
+        ),
+    ] {
+        let jar = rt.jar(
+            &format!("review5-{label}.jar"),
+            json!({
+                "schemaVersion": 1,
+                "id": "review5",
+                "version": "1",
+                "entrypoints": {"main": [entry]}
+            }),
+            &["demo/Review5Probe", "demo/Review5Probe$1"],
+            vec![],
+        );
+        let (rep, _, _) = rt.run_output(
+            &cwd,
+            &[&jar],
+            "main",
+            &parent,
+            opts,
+            &["--fabric-session-config", "mod/foo.json=old"],
+        );
+        check_taint(label, &rep);
+    }
+    assert!(
+        failures.is_empty(),
+        "review-salvage-5 B1/B2 real-read failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
     assert!(!cwd.join("config").exists());
 }
 

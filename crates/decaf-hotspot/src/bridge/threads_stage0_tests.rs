@@ -1171,8 +1171,8 @@ fn threads_stage0_concurrency_hardening() {
             assert_eq!(s.context_refusal_count(dispatch), window + expected.len());
             assert_eq!(s.context_refusal_count(super::ExecContextId::Task(72)), 0);
             let ledger = s.ledger.lock().unwrap();
-            assert_eq!(ledger.reentrant_refusals, before + 2);
-            let events = &ledger.off_thread_refusals;
+            assert_eq!(ledger.reentrant_refusals(), before + 2);
+            let events = ledger.off_thread_refusals();
             // Include the caught placeholder as a stage failure, keeping
             // the two ordinary host refusals asserted above unchanged.
             assert_eq!(events.len(), 4);
